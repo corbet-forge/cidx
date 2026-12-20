@@ -1,0 +1,2 @@
+# one line `destination source commit` per moved repository (generated); the hook does not refuse a blob in the history of that commit of the source
+org/dest org/src 0000000000000000000000000000000000000000

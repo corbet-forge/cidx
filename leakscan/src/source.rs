@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Sources of content: a directory tree, or the tree of a git revision read through
+//! `git cat-file` (the working tree is never touched).
+
+use std::fs;
+use std::io::{BufRead, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use crate::rules::{ConfigError, Res};
+
+pub type Entry = (String, Vec<u8>);
+
+fn io_err(what: &str, path: &Path, e: std::io::Error) -> ConfigError {
+    ConfigError(format!("{what} {}: {e}", path.display()))
+}
+
+/// Every file and symbolic link below `root` (a link yields the bytes of its target, links are
+/// never followed), `.git` skipped.
+pub fn iter_directory(root: &Path) -> Res<Vec<Entry>> {
+    let mut out = Vec::new();
+    walk(root, root, &mut out)?;
+    Ok(out)
+}
+
+fn walk(root: &Path, dir: &Path, out: &mut Vec<Entry>) -> Res<()> {
+    let listing = fs::read_dir(dir).map_err(|e| io_err("cannot read the directory", dir, e))?;
+    for item in listing {
+        let item = item.map_err(|e| io_err("cannot read the directory", dir, e))?;
+        if item.file_name() == ".git" {
+            continue;
+        }
+        let full = item.path();
+        let meta = fs::symlink_metadata(&full).map_err(|e| io_err("cannot stat", &full, e))?;
+        let rel = || {
+            let rel = full.strip_prefix(root).unwrap_or(&full);
+            String::from_utf8_lossy(rel.as_os_str().as_bytes()).into_owned()
+        };
+        if meta.file_type().is_symlink() {
+            let target =
+                fs::read_link(&full).map_err(|e| io_err("cannot read the link", &full, e))?;
+            out.push((rel(), target.as_os_str().as_bytes().to_vec()));
+        } else if meta.is_dir() {
+            walk(root, &full, out)?;
+        } else if meta.is_file() {
+            let data = fs::read(&full).map_err(|e| io_err("cannot read", &full, e))?;
+            out.push((rel(), data));
+        }
+    }
+    Ok(())
+}
+
+pub fn git(repo: &str, args: &[&str]) -> Res<Output> {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| ConfigError(format!("cannot run git: {e}")))
+}
+
+pub fn rev_exists(repo: &str, rev: &str) -> Res<bool> {
+    let spec = format!("{rev}^{{commit}}");
+    Ok(git(repo, &["rev-parse", "--verify", "--quiet", &spec])?
+        .status
+        .success())
+}
+
+/// Every blob and symbolic link of `rev`, sorted by path.
+pub fn git_tree_entries(repo: &str, rev: &str) -> Res<Vec<Entry>> {
+    let listing = git(repo, &["ls-tree", "-r", "-z", "--full-tree", rev])?;
+    if !listing.status.success() {
+        return Err(ConfigError(format!(
+            "git ls-tree {rev} failed in {repo}: {}",
+            String::from_utf8_lossy(&listing.stderr).trim()
+        )));
+    }
+    let mut wanted: Vec<(String, String)> = Vec::new();
+    for record in listing.stdout.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let tab = record
+            .iter()
+            .position(|&b| b == b'\t')
+            .unwrap_or(record.len());
+        let meta = String::from_utf8_lossy(&record[..tab]).into_owned();
+        let path = record.get(tab + 1..).unwrap_or(&[]);
+        let fields: Vec<&str> = meta.split_whitespace().collect();
+        if fields.len() != 3 {
+            return Err(ConfigError(
+                "git ls-tree returned an unexpected record".to_string(),
+            ));
+        }
+        if fields[1] != "blob" {
+            continue; // submodules and anything that is not file content
+        }
+        wanted.push((
+            String::from_utf8_lossy(path).into_owned(),
+            fields[2].to_string(),
+        ));
+    }
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut child = Command::new("git")
+        .args(["-C", repo, "cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| ConfigError(format!("cannot run git: {e}")))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let mut stdout = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+    let shas: Vec<String> = wanted.iter().map(|(_, sha)| format!("{sha}\n")).collect();
+    let feeder = std::thread::spawn(move || {
+        for sha in shas {
+            if stdin.write_all(sha.as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut out: Vec<Entry> = Vec::with_capacity(wanted.len());
+    let mut failure = None;
+    for (path, _) in &wanted {
+        let mut header = Vec::new();
+        let _ = stdout.read_until(b'\n', &mut header);
+        let header = String::from_utf8_lossy(&header).into_owned();
+        let fields: Vec<&str> = header.split_whitespace().collect();
+        let size = fields.get(2).and_then(|s| s.parse::<usize>().ok());
+        let Some(size) = size.filter(|_| fields.len() == 3) else {
+            failure = Some(ConfigError(format!(
+                "git cat-file returned an unexpected answer for {path}"
+            )));
+            break;
+        };
+        let mut data = vec![0u8; size];
+        if stdout.read_exact(&mut data).is_err() {
+            failure = Some(ConfigError(format!("git cat-file ended early at {path}")));
+            break;
+        }
+        let mut newline = [0u8; 1];
+        let _ = stdout.read(&mut newline);
+        out.push((path.clone(), data));
+    }
+    drop(stdout);
+    let _ = feeder.join();
+    let _ = child.wait();
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    out.sort();
+    Ok(out)
+}

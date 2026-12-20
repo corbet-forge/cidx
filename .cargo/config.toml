@@ -1,0 +1,6 @@
+# The release target is a static x86_64 Linux binary (musl), linked by the toolchain's own rust-lld, so no
+# C compiler is needed and the binary runs on any host, the forge's Forgejo container included.
+# Build it with: cargo build --release --locked --target x86_64-unknown-linux-musl
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld", "-C", "target-feature=+crt-static", "-C", "strip=symbols"]

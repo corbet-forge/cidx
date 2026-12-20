@@ -1,0 +1,5 @@
+# Every value here is invented and matches checks/fixtures/leak/patterns.txt.
+name = value
+host = box-alpha
+address = 203.0.113.7
+home = /home/alice

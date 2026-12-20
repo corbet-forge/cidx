@@ -1,0 +1,36 @@
+[package]
+name = "leakscan"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Finds private values in a directory tree, a git revision or git history, from a pattern file the caller supplies"
+repository = "https://example.invalid/cidx"
+keywords = ["secrets", "leak", "scan", "git"]
+categories = ["command-line-utilities", "development-tools"]
+
+[lib]
+name = "leakscan"
+path = "src/lib.rs"
+
+[[bin]]
+name = "leak-scan"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+fancy-regex = "0.21"
+regex = "1"
+serde = "1"
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"

@@ -1,0 +1,23 @@
+schema = 1
+
+[[program]]
+name = "leakscan"
+kind = "binary"
+product = true
+version = "leakscan/Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["ccid", "check", "--repo", ".", "--check", "leakscan-release-build"]
+
+[program.artifacts]
+linux-x86_64 = "leak-scan-v{version}-x86_64-unknown-linux-musl"
+
+[[program]]
+name = "guard"
+kind = "binary"
+product = true
+version = "guard/Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["ccid", "check", "--repo", ".", "--check", "guard-release-build"]
+
+[program.artifacts]
+linux-x86_64 = "cidx-guard-v{version}-x86_64-unknown-linux-musl"

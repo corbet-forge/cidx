@@ -1,0 +1,41 @@
+schema = 1
+project = "cidx"
+
+[render]
+render_schema = 3
+
+# The one job below gives the verdict of every commit (schema 3 runs only verdict jobs per commit; a workflow holds verdict jobs only)
+[verdict]
+jobs = ["verify"]
+
+# Formatting, Clippy with warnings denied and the tests of every member of the workspace (the tests of `guard` run the shell suite of the old
+# hooks against the program, so `git` and `bash` must be on the runner).
+[checks.test]
+kind = "cargo"
+workspace = true
+
+[jobs.verify]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["test"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
+
+# --- releases -----------------------------------------------------------------------------------------------------------------
+# The releases of cidx are cut by cidr's release flow (.ci/release.toml; forge release only, no registry):
+# one static x86_64 Linux binary per package (leakscan and guard, one [[program]] each, each a product with its own version
+# file), built only when a release is dispatched on main; promotion adds SHA256SUMS. The program names are the crate names; the
+# assets keep the binary names the README gives (leak-scan and cidx-guard).
+# The tags are leakscan-v<version> and guard-v<version>.
+[checks.leakscan-release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build.sh"]]
+# never cached: a cached check sees only its declared environment, and the release run hands over CIDR_RELEASE_*
+cache = false
+
+[checks.guard-release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build.sh"]]
+cache = false
+
+[publish]

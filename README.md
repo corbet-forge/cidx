@@ -1,0 +1,83 @@
+# cidx
+
+<!-- ccid:security:begin (rendered by ccid render; do not edit by hand) -->
+**Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
+<!-- ccid:security:end -->
+
+The guards of what may leave or enter: the scanner that finds private values in a tree, a revision or git history, and the forge's pre-receive guards that refuse a push before its content is on the forge. The letter holds the MECHANISM only; every list of private or policy values stays with the deployment that owns it and is read as input.
+
+| Package | Kind | What |
+|---|---|---|
+| [`leakscan`](leakscan/) | library and program `leak-scan` | finds private values from a pattern file the caller supplies; tree, revision (`--git`), history (`--history`), sweep over a directory of repositories (`--sweep`) |
+| [`guard`](guard/) | library and program `cidx-guard` | the four pre-receive hooks `secret-scan`, `ai-attribution`, `forbidden-commits`, `credential-paths` in one program; `cidx-guard patterns ai` prints one pattern of the policy file |
+
+## leak-scan
+
+It knows no private value. Every pattern comes from a file the caller passes (`--patterns FILE` or `$LEAK_PATTERNS_FILE`), so the file that names private things can stay private while the tool is public. A pattern file without a pattern is refused (exit 2): a scan with nothing to look for must not pass.
+
+```sh
+leak-scan --patterns "$LEAK_PATTERNS_FILE" .                       # a directory
+leak-scan --patterns "$LEAK_PATTERNS_FILE" --git REPO --rev REV     # the tree of REV, the working tree untouched
+leak-scan --patterns "$LEAK_PATTERNS_FILE" --history REPO           # every added line and commit message
+leak-scan --patterns "$LEAK_PATTERNS_FILE" --sweep PARENT           # every repository directly under PARENT (default revision origin/main)
+```
+
+| Mode | Command | Reads |
+|---|---|---|
+| tree | `leak-scan DIR` | the files under `DIR` (not `.git`); a symbolic link counts as its target text |
+| revision | `leak-scan --git REPO --rev REV` | the tree of `REV` through `git cat-file` |
+| history | `leak-scan --history REPO --rev REV` | every line a commit added and every commit message reachable from `REV`: per kind the commits, the lines, and the first and last commit |
+| sweep | `leak-scan --sweep PARENT [--history]` | one summary row per git repository directly under `PARENT` |
+
+Pattern file (UTF-8, one directive per line, `#` starts a comment):
+
+| Line | Meaning |
+|---|---|
+| `<kind> <regex>` | a pattern; `<kind>` is a lowercase word such as `host` or `address`, `<regex>` a regular expression that runs to the end of the line |
+| `@ignore-path <glob>` | files whose path matches are never scanned |
+| `@allow-line <kind> <regex>` | a line that matches is not reported for that kind (licence and authorship lines) |
+
+The expression dialect is that of the [`fancy-regex`](https://crates.io/crates/fancy-regex) crate: the syntax of Python's `re` for everything the patterns use (classes, groups, alternation, look-around, back-references, `(?i)`), with `\Z` accepted for the end of the text.
+
+Allow-list: `.leak-allow` at the root of the scanned tree (or `--allow FILE`), one line per exception: `<path-glob> <kind|*> <reason>`. The reason is mandatory (at least 8 characters) and the file is public text: name paths and kinds, never the private value. An entry that matches nothing is reported as `stale-allow`, so the list cannot rot.
+
+Output is `path:line: kind: excerpt`, sorted, with every matched string and every matched part of a path replaced by `***` (`--reveal` prints them; line 0 means the path itself matched). `--format json` gives the same findings for tools. Exit status: 0 clean, 1 findings, 2 usage or configuration error.
+
+The scan is a text scan, not an information-flow proof: a value that is split, encoded or generated at evaluation time is not detected, and nothing the pattern file does not name is found.
+
+## cidx-guard
+
+Forgejo runs `hooks/pre-receive.d/*` of every repository. The program is linked there under the name of each hook (`secret-scan`, `ai-attribution`, `forbidden-commits`, `credential-paths`) and decides from its own name; `cidx-guard <hook>` does the same by hand. The push arrives on stdin (`<old> <new> <ref>` per updated ref); exit 1 and a message on stderr refuse it, exit 0 accepts. A hook that cannot decide refuses (fail closed).
+
+| Hook | Refuses a push whose new commits |
+|---|---|
+| `secret-scan` | ADD a secret: keys and fixed-shape tokens, a keyword assignment (`generic`), a forbidden file name, a new secrets YAML without `ENC[`. Waivers: the inline marker, `.push-guard-allow`, declared commits, moved history. Never prints a matched value |
+| `ai-attribution` | carry AI attribution in message or identity (branches named after an AI tool are exempt) |
+| `forbidden-commits` | have a commit of the generated list as an ancestor |
+| `credential-paths` | add or change a file inside a runner credential directory |
+
+The policy is data beside the program, read when a hook runs (`$GUARD_DIR`, else the directory of the program): `patterns.sh` (plain `name='value'` assignments, POSIX extended regular expressions), `secret-scan-allow.list`, `moved-from.list`, `forbidden-commits.list`, and the log `findings.log` that `secret-scan` appends to. `cidx-guard patterns ai|ai-branch [--file patterns.sh]` prints one pattern, so a program outside the forge uses the same source instead of a copy. `GUARD_FORBIDDEN_LIST` points `forbidden-commits` at another list (tests only; the installed hook reads the fixed default list path, and refuses every push while that file is missing, so the installer must deliver it before it links the hook).
+
+A pattern that cannot be translated faithfully is an error, never a silent change: an escape with a meaning of its own in grep and awk (a backslash before a letter, a digit, `<` or `>`: `\s`, `\w`, `\b`, `\<`, `\1`) makes the hook refuse the push, a `secret_rules` line with fewer than three fields or a class other than `strict`, `token`, `generic` does the same, and `cidx-guard patterns` exits non-zero. Write a character class instead of an escape.
+
+## Deliberate differences from the shell hooks
+
+The programs reproduce the old shell guards byte for byte on every case the old ones could judge (see below). Where an old guard let a push pass because it could not judge it, this one refuses: a guard that cannot judge must reject.
+
+| Hook | Old shell | Now |
+|---|---|---|
+| `ai-attribution` | read the first 2000 new commits of a ref and let the rest pass; a failing `git` call counted as "no commits" | reads every new commit; a failing `git` call (refs, `rev-list`, `log`) refuses the push with a message |
+| `credential-paths` | skipped an update whose new object is not a commit (an annotated tag of a tree passed unseen) and skipped a ref when a `git` call failed | judges the tree of a tag of a tree; a failing `git` call, or an object it cannot read, refuses the push |
+| `forbidden-commits` | accepted every push when its list was missing ("nothing checked") | refuses every push while the list is missing or unreadable |
+
+## Release target
+
+Both programs are released as static `x86_64-unknown-linux-musl` binaries (`.cargo/config.toml` links them with the toolchain's own `rust-lld`, no C compiler): `cargo build --release --locked --target x86_64-unknown-linux-musl`. The leak scanner is the asset `leak-scan-x86_64-unknown-linux-musl`, the guard `cidx-guard-x86_64-unknown-linux-musl`. The forge host does not share a libc with the build host, so a glibc build is not a release.
+
+## How it is proven
+
+`leakscan/proof/compare.sh` runs the reference program (the Python tool this replaced) and the new one on real repositories and on a synthetic tree and compares stdout, stderr and the exit status byte for byte. `guard/proof/old-suite.sh` runs the unchanged shell test suite of the old hooks against the program, `guard/proof/replay.sh` replays the last commits of real repositories as pushes through both, and `guard/proof/synthetic.sh` does the same for built scenarios. `cargo test` holds the ported cases (`leakscan/tests`, `guard/tests`). `guard/tests/production_shape.rs` runs the production shape end to end: the binary beside the policy files, four symlinks named like the hooks in a bare repository's `pre-receive.d`, a dispatcher script that does what Forgejo's does, no `GUARD_DIR`, and a real `git push` that is accepted when clean and refused for a secret, an AI trailer, a credential directory and a forbidden commit. `CIDX_GUARD_BIN=<path> cargo test -p guard --test production_shape` runs the same file against another binary, such as the musl release build.
+
+## Licence
+
+MIT OR Apache-2.0 (`LICENSES/`).

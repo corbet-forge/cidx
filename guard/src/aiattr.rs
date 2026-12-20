@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! `ai-attribution`: refuse pushes whose NEW commits carry AI attribution in message or
+//! identity. A branch named after an AI tool is exempt; commits reachable only from such
+//! branches count as new for every other ref, so attribution never reaches main through a
+//! merge.
+
+use crate::git::{self, read_updates, ZERO};
+use crate::{ere, guard_dir, shdata};
+
+fn cannot_read(gd: &str) -> i32 {
+    eprintln!(
+        "REJECTED: ai-attribution cannot read its patterns ({gd}/patterns.sh); the push is refused until the guard is repaired."
+    );
+    1
+}
+
+pub fn run(stdin: &str) -> i32 {
+    let gd = guard_dir();
+    let vars = match std::fs::read_to_string(format!("{gd}/patterns.sh"))
+        .ok()
+        .and_then(|t| shdata::parse(&t).ok())
+    {
+        Some(v) => v,
+        None => return cannot_read(&gd),
+    };
+    let (Some(ai_pat), Some(ai_branch)) = (vars.non_empty("ai_pat"), vars.non_empty("ai_branch"))
+    else {
+        return cannot_read(&gd);
+    };
+    let (Ok(pat), Ok(branch)) = (ere::compile_nocase(ai_pat), ere::compile(ai_branch)) else {
+        return cannot_read(&gd);
+    };
+    let mut bad = false;
+    // refs that are not AI branches: commits reachable from them are already checked
+    let Some(refs) = git::stdout(&[
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/heads",
+        "refs/tags",
+    ]) else {
+        return git_failed("listing the refs");
+    };
+    let base_refs: Vec<String> = refs
+        .lines()
+        .filter(|r| !branch.is_match(r))
+        .map(str::to_string)
+        .collect();
+    for update in read_updates(stdin) {
+        if update.new == ZERO {
+            continue;
+        }
+        if !(update.name.starts_with("refs/heads/") || update.name.starts_with("refs/tags/")) {
+            continue;
+        }
+        if branch.is_match(&update.name) {
+            continue;
+        }
+        // commits new to the non-AI refs (an AI branch being merged counts as new); every one is
+        // read, however many there are: a push too big to judge would otherwise pass unchecked
+        let mut args: Vec<&str> = vec!["rev-list", update.new.as_str(), "--not"];
+        args.extend(base_refs.iter().map(String::as_str));
+        let Some(listed) = git::stdout(&args) else {
+            return git_failed(&format!("listing the new commits of {}", update.name));
+        };
+        if listed.trim().is_empty() {
+            continue;
+        }
+        let mut input = listed;
+        if !input.ends_with('\n') {
+            input.push('\n');
+        }
+        let Some(mut child) = git::spawn_with_input(
+            &[
+                "log",
+                "--no-walk=unsorted",
+                "--stdin",
+                "--format=%x01%H%x02%an <%ae>%n%cn <%ce>%n%B",
+            ],
+            input,
+        ) else {
+            return git_failed("starting git log");
+        };
+        let mut raw = Vec::new();
+        if let Some(mut out) = child.stdout.take() {
+            if std::io::Read::read_to_end(&mut out, &mut raw).is_err() {
+                return git_failed("reading git log");
+            }
+        }
+        if !child.wait().is_ok_and(|s| s.success()) {
+            return git_failed(&format!("reading the new commits of {}", update.name));
+        }
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        for chunk in text.split('\u{1}').filter(|c| !c.is_empty()) {
+            let (sha, body) = chunk.split_once('\u{2}').unwrap_or((chunk, ""));
+            if body.lines().any(|line| pat.is_match(line)) {
+                eprintln!(
+                    "REJECTED {sha}: AI attribution (Co-Authored-By AI, Claude-Session, Generated with Claude, noreply@anthropic.com) is not allowed outside AI branches (claude-*, chatgpt-*, codex-*, copilot/*, ...)."
+                );
+                bad = true;
+            }
+        }
+    }
+    i32::from(bad)
+}
+
+/// A hook that cannot read the commits cannot judge them: refuse.
+fn git_failed(what: &str) -> i32 {
+    eprintln!("REJECTED: ai-attribution could not run git ({what}); the push is refused because it cannot be judged.");
+    1
+}

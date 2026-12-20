@@ -1,0 +1,6 @@
+# Neutral values of the same shapes: nothing here may match the patterns.
+host = example.org
+address = 192.0.2.10
+home = /home/user
+author = Example Author
+Copyright (c) 2026 Alice Example
