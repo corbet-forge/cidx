@@ -57,8 +57,7 @@ impl Shape {
     fn new() -> Shape {
         let forge = Forge::new();
         // the data directory of the forge: the program, the policy files and the generated list
-        fs::copy(binary(), forge.guard.join("cidx-guard")).unwrap();
-        executable(&forge.guard.join("cidx-guard"));
+        copy_exec(&binary(), &forge.guard.join("cidx-guard"));
         fs::write(
             forge.guard.join("forbidden-commits.list"),
             "# declared: none\n",
@@ -66,8 +65,7 @@ impl Shape {
         .unwrap();
         let hooks = forge.bare.join("hooks");
         fs::create_dir_all(hooks.join("pre-receive.d")).unwrap();
-        fs::write(hooks.join("pre-receive"), DISPATCHER).unwrap();
-        executable(&hooks.join("pre-receive"));
+        write_exec(&hooks.join("pre-receive"), DISPATCHER);
         for name in HOOKS {
             symlink(
                 forge.guard.join("cidx-guard"),
@@ -101,7 +99,7 @@ impl Shape {
         } else {
             cmd.env_remove("GUARD_FORBIDDEN_LIST");
         }
-        let out = cmd.output().expect("git push runs");
+        let out = cmd.gated_output().expect("git push runs");
         Pushed {
             ok: out.status.success(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -118,7 +116,7 @@ impl Shape {
                 "--verify",
                 &format!("refs/heads/{branch}"),
             ])
-            .output()
+            .gated_output()
             .unwrap()
             .status
             .success()
@@ -137,7 +135,7 @@ fn the_data_directory_is_found_from_the_binary_through_the_symlinks() {
     let out = Command::new(s.forge.guard.join("cidx-guard"))
         .args(["patterns", "ai"])
         .env_remove("GUARD_DIR")
-        .output()
+        .gated_output()
         .unwrap();
     assert!(
         out.status.success(),

@@ -30,7 +30,7 @@ pub fn write_exec(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-trait Gated {
+pub trait Gated {
     fn gated_spawn(&mut self) -> std::io::Result<Child>;
     fn gated_output(&mut self) -> std::io::Result<Output>;
 }
@@ -224,8 +224,11 @@ pub fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_cidx-guard")
 }
 
-pub fn executable(path: &Path) {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+/// Copy a program into place as an executable, under the same exclusive gate as `write_exec`.
+pub fn copy_exec(from: &Path, to: &Path) {
+    let _exclusive = FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
+    fs::copy(from, to).unwrap();
+    fs::set_permissions(to, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// The two halves of an attribution line and of a token, joined here.
