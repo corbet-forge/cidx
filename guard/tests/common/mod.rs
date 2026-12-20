@@ -8,9 +8,48 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{RwLock, RwLockReadGuard};
 
 use tempfile::TempDir;
+
+/// One process-wide lock from writing an executable until the fork. A thread that forks while
+/// another still holds a stub's write handle passes that handle to its child, and the exec of the
+/// stub then fails with ETXTBSY. A writer holds the lock exclusively until the file is closed and
+/// marked executable; every spawn of these tests holds it shared for the fork only.
+static FORK_GATE: RwLock<()> = RwLock::new(());
+
+fn shared() -> RwLockReadGuard<'static, ()> {
+    FORK_GATE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Write a stub executable under the exclusive gate.
+pub fn write_exec(path: &Path, body: &str) {
+    let _exclusive = FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+trait Gated {
+    fn gated_spawn(&mut self) -> std::io::Result<Child>;
+    fn gated_output(&mut self) -> std::io::Result<Output>;
+}
+
+impl Gated for Command {
+    fn gated_spawn(&mut self) -> std::io::Result<Child> {
+        let _shared = shared();
+        self.spawn()
+    }
+
+    fn gated_output(&mut self) -> std::io::Result<Output> {
+        let child = self
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .gated_spawn()?;
+        child.wait_with_output()
+    }
+}
 
 pub const ZERO: &str = "0000000000000000000000000000000000000000";
 
@@ -25,7 +64,7 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
+        .gated_output()
         .expect("git runs");
     assert!(
         out.status.success(),
@@ -154,7 +193,7 @@ impl Forge {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .gated_spawn()
             .expect("the program starts");
         child
             .stdin
@@ -205,7 +244,7 @@ pub fn run_with_stdin(dir: &str, args: &[&str], input: &str) {
         .arg(dir)
         .args(args)
         .stdin(Stdio::piped())
-        .spawn()
+        .gated_spawn()
         .expect("git runs");
     child
         .stdin
@@ -226,7 +265,7 @@ pub fn git_stdin(dir: &Path, args: &[&str], input: &str) -> String {
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .spawn()
+        .gated_spawn()
         .expect("git runs");
     child
         .stdin
