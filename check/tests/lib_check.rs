@@ -168,9 +168,16 @@ fn private_absent_patterns_skipped_unless_required() {
 #[test]
 fn secrets_strict_rules() {
     let (pem, age, gh, _, _, _, _, _) = secret_pieces();
+    // the post-quantum form of an age identity, joined at run time like the other pieces
+    let age_pq = format!(
+        "{}{}",
+        "AGE-SECRET-KEY-PQ-",
+        format_args!("1{}", "Q".repeat(58))
+    );
     for (name, value, kind) in [
         ("pem.txt", pem.as_str(), "private-key"),
         ("age.txt", age.as_str(), "age-key"),
+        ("age-pq.txt", age_pq.as_str(), "age-key"),
         ("gh.txt", gh.as_str(), "github-token"),
     ] {
         let f = Fixture::new();

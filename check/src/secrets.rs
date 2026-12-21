@@ -59,7 +59,8 @@ fn rules() -> &'static Rules {
         Rules {
             strict: vec![
                 make("private-key", r"-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----"),
-                make("age-key", r"AGE-SECRET-KEY-1[0-9A-Z]{50,}"),
+                // X25519, and the post-quantum form that age makes by default from 1.4
+                make("age-key", r"AGE-SECRET-KEY-(PQ-)?1[0-9A-Z]{50,}"),
                 make(
                     "github-token",
                     r"(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})",

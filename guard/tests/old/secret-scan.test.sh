@@ -38,6 +38,7 @@ enforce=(env SECRET_SCAN_MODE=enforce); warn=(env SECRET_SCAN_MODE=warn)
 # fakes, assembled from halves
 pk="-----BEGIN OPENSSH ""PRIVATE KEY-----"
 age="AGE-SECRET-KEY-1""$(printf 'Q%.0s' $(seq 1 58))"
+agepq="AGE-SECRET-KEY-PQ-""1$(printf 'Q%.0s' $(seq 1 58))"
 gh="ghp""_$(printf 'a%.0s' $(seq 1 36))"
 aws="AKIA""IOSFODNN7EXAMPLE"
 goog="AIza""$(printf 'b%.0s' $(seq 1 35))"
@@ -46,7 +47,7 @@ stripe="sk_li""ve_$(printf 'c%.0s' $(seq 1 24))"
 gen="pass""word: Zq8xK2mPv9LrT4wYh7Nc"
 newguard
 
-for pair in "private-key:$pk" "age-key:$age" "github-token:$gh" "aws-key:$aws" "google-api-key:$goog" "slack-token:$slack" "stripe-key:$stripe" "generic-secret:$gen"; do
+for pair in "private-key:$pk" "age-key:$age" "age-key:$agepq" "github-token:$gh" "aws-key:$aws" "google-api-key:$goog" "slack-token:$slack" "stripe-key:$stripe" "generic-secret:$gen"; do
   id=${pair%%:*}; val=${pair#*:}
   s=$(mk "add $id" "app/conf.txt=x = $val")
   DESC="$id is rejected in enforce mode"; check rejects secret-scan "$s" "${enforce[@]}"

@@ -29,7 +29,7 @@ findings_log=findings.log
 # class generic = a keyword assignment, matched on the lower-cased line (so write the regex in lower case), needs >= 10 distinct characters and a digit in
 # the value (a code expression such as settings.x_secret.clone() has none), is not a kebab-case resource name, a dotted code expression (c.env.x_secret,) or SealedSecret ciphertext, and the line is <= 500 characters, and is skipped under testdata/ and fixtures/.
 secret_rules='private-key strict -{5}BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-{5}
-age-key strict AGE-SECRET-KEY-[1][0-9A-Z]{50,}
+age-key strict AGE-SECRET-KEY-(PQ-)?[1][0-9A-Z]{50,}
 github-token strict (gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})
 aws-key token (AKIA|ASIA)[0-9A-Z]{16}
 google-api-key token AIza[0-9A-Za-z_-]{35}
