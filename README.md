@@ -10,6 +10,7 @@ The guards of what may leave or enter: the scanner that finds private values in 
 |---|---|---|
 | [`leakscan`](leakscan/) | library and program `leak-scan` | finds private values from a pattern file the caller supplies; tree, revision (`--git`), history (`--history`), sweep over a directory of repositories (`--sweep`) |
 | [`guard`](guard/) | library and program `cidx-guard` | the four pre-receive hooks `secret-scan`, `ai-attribution`, `forbidden-commits`, `credential-paths` in one program; `cidx-guard patterns ai` prints one pattern of the policy file |
+| [`check`](check/) | library and program `cidx` | unified exchange check (`cidx check`): private values, built-in secrets, and REUSE-compatible licence compliance |
 
 ## leak-scan
 
@@ -70,9 +71,26 @@ The programs reproduce the old shell guards byte for byte on every case the old 
 | `credential-paths` | skipped an update whose new object is not a commit (an annotated tag of a tree passed unseen) and skipped a ref when a `git` call failed | judges the tree of a tag of a tree; a failing `git` call, or an object it cannot read, refuses the push |
 | `forbidden-commits` | accepted every push when its list was missing ("nothing checked") | refuses every push while the list is missing or unreadable |
 
+## cidx check
+
+`cidx check` runs three checks in one pass and reports each part (`pass`, `fail`, or `skipped`) alongside sorted findings:
+
+- `private`: caller-supplied patterns run through `leakscan` (always masked). Without a pattern file it reports `skipped` unless `--require-patterns` is set.
+- `secrets`: built-in generic secret shapes (strict, token, generic, and forbidden file names); matched values are never printed.
+- `licence`: REUSE 3.3 compatible licence coverage.
+
+```sh
+cidx check [PATH]                              # tree mode (default: .)
+cidx check --git REPO [--rev REV]              # revision mode (default: HEAD)
+cidx check --history REPO [--rev REV]          # history mode (default: HEAD)
+cidx check --sweep PARENT [--history] [--rev REV]  # sweep mode (default: origin/main)
+```
+
+Options: `--patterns FILE` (or `$LEAK_PATTERNS_FILE`), `--require-patterns`, `--allow FILE`, `--no-allow`, `--exclude GLOB`, `--allow-licence ID` (repeatable), and `--format text|json`. Exit status: `0` clean, `1` findings, `2` usage or configuration error.
+
 ## Release target
 
-Both programs are released as static `x86_64-unknown-linux-musl` binaries (`.cargo/config.toml` links them with the toolchain's own `rust-lld`, no C compiler): `cargo build --release --locked --target x86_64-unknown-linux-musl`. The leak scanner is the asset `leak-scan-x86_64-unknown-linux-musl`, the guard `cidx-guard-x86_64-unknown-linux-musl`. The forge host does not share a libc with the build host, so a glibc build is not a release.
+All three programs are released as static `x86_64-unknown-linux-musl` binaries (`.cargo/config.toml` links them with the toolchain's own `rust-lld`, no C compiler): `cargo build --release --locked --target x86_64-unknown-linux-musl`. The release assets are `leak-scan-v<version>-x86_64-unknown-linux-musl`, `cidx-guard-v<version>-x86_64-unknown-linux-musl`, and `cidx-v<version>-x86_64-unknown-linux-musl`. The forge host does not share a libc with the build host, so a glibc build is not a release.
 
 ## How it is proven
 
