@@ -10,7 +10,12 @@ description = "Unified exchange check: private values, generic secrets, and REUS
 name = "check"
 path = "src/lib.rs"
 
+[[bin]]
+name = "cidx"
+path = "src/main.rs"
+
 [dependencies]
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 leakscan = { path = "../leakscan" }
 regex = "1"
 serde = { version = "1", features = ["derive"] }

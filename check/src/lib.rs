@@ -21,6 +21,7 @@ use leakscan::rules::{parse_allow, parse_patterns, ConfigError, Res, ALLOW_FILE}
 use leakscan::source::{git_tree_entries, iter_directory, Entry};
 use serde::{Deserialize, Serialize};
 
+pub mod cli;
 pub mod licence;
 pub mod secrets;
 pub mod toml_lite;
