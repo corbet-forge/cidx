@@ -13,7 +13,9 @@ use crate::history::scan_history;
 use crate::pyish::Glob;
 use crate::rules::{load_patterns, parse_allow, AllowEntry, ConfigError, Res, Rules, ALLOW_FILE};
 use crate::scan::{scan_entries, Finding};
-use crate::source::{git_tree_entries, iter_directory, rev_exists, Entry};
+use crate::source::{
+    git_tree_entries, git_tree_links, index_links, iter_directory, rev_exists, Entry,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Format {
@@ -169,6 +171,13 @@ fn scan_one(opts: &Opts, rules: &Rules, entries: Vec<Entry>) -> Res<Scanned> {
     Ok(Scanned { scanned, findings })
 }
 
+/// The files of `rev` and the paths of its submodules.
+fn tree_of(repo: &str, rev: &str) -> Res<Vec<Entry>> {
+    let mut entries = git_tree_entries(repo, rev)?;
+    entries.extend(git_tree_links(repo, rev)?);
+    Ok(entries)
+}
+
 /// The history report of one repository, with the allow-list of its revision.
 fn history_of(repo: &str, opts: &Opts, rules: &Rules) -> Res<Value> {
     let tree_text = crate::source::git(repo, &["show", &format!("{}:{ALLOW_FILE}", opts.rev)])?;
@@ -248,7 +257,7 @@ fn sweep(parent: &str, history: bool, opts: &Opts, rules: &Rules, out: &mut dyn 
             rows.push(Value::Object(row));
             status = status.max(i32::from(hits));
         } else {
-            let result = scan_one(opts, rules, git_tree_entries(&repo, &opts.rev)?)?;
+            let result = scan_one(opts, rules, tree_of(&repo, &opts.rev)?)?;
             rows.push(json!({
                 "repo": name,
                 "scanned": result.scanned,
@@ -403,8 +412,12 @@ fn execute(
         ));
     }
     let entries = match (&git, &root) {
-        (Some(repo), _) => git_tree_entries(repo, &opts.rev)?,
-        (None, Some(root)) => iter_directory(Path::new(root))?,
+        (Some(repo), _) => tree_of(repo, &opts.rev)?,
+        (None, Some(root)) => {
+            let mut entries = iter_directory(Path::new(root))?;
+            entries.extend(index_links(Path::new(root))?);
+            entries
+        }
         (None, None) => Vec::new(),
     };
     let result = scan_one(&opts, &rules, entries)?;

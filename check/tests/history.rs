@@ -473,3 +473,33 @@ fn the_refs_of_a_list_are_read_as_they_stand_in_it() {
     assert_eq!(repo.found(&["--refs", list]).len(), 3, "rev is read too");
     assert_eq!(repo.found(&["--refs", list, "--rev", &head]), found);
 }
+
+#[test]
+fn a_tree_publishes_the_path_and_the_address_of_a_submodule() {
+    let repo = Repo::new();
+    submodule(&repo, &value());
+    let dir = repo.dir.to_str().expect("utf-8");
+    let patterns = repo.tmp.path().join("patterns");
+    fs::write(&patterns, "host zyxhost[0-9]+\n").expect("patterns");
+    let patterns = patterns.to_str().expect("utf-8");
+    // the commit, and the work tree where the submodule is not checked out
+    for target in [vec!["--git", dir], vec![dir]] {
+        let args = [target, vec!["--patterns", patterns]].concat();
+        let findings = found(&report(&args));
+        assert_eq!(findings.len(), 1, "{args:?}: {findings:?}");
+        assert_eq!(findings[0].0, "***");
+        assert!(!format!("{findings:?}").contains(&value()), "{findings:?}");
+    }
+
+    let repo = Repo::new();
+    let address = format!("../{}/lib", value());
+    repo.put(
+        ".gitmodules",
+        &format!("[submodule \"lib\"]\n\tpath = lib\n\turl = {address}\n"),
+    );
+    repo.commit("address");
+    let dir = repo.dir.to_str().expect("utf-8");
+    let findings = found(&report(&["--git", dir, "--patterns", patterns]));
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].0, ".gitmodules");
+}

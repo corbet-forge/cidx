@@ -73,8 +73,58 @@ pub fn rev_exists(repo: &str, rev: &str) -> Res<bool> {
 const HEAD_BYTES: usize = 64 * 1024;
 const HEAD_LINES: usize = 64;
 
+/// The submodule entries of `rev`, as entries without content: a submodule publishes its path,
+/// which no blob holds.
+pub fn git_tree_links(repo: &str, rev: &str) -> Res<Vec<Entry>> {
+    Ok(git_tree_list(repo, rev)?
+        .into_iter()
+        .filter(|(kind, _, _)| kind == "commit")
+        .map(|(_, path, _)| (path, Vec::new()))
+        .collect())
+}
+
+/// The submodule entries in the index of the work tree at `root`, none when it is no work tree:
+/// a submodule that is not checked out is an empty directory, which a walk does not list.
+pub fn index_links(root: &Path) -> Res<Vec<Entry>> {
+    // a `.git` directory without a HEAD is no repository, and git would answer for one above it
+    let dot = root.join(".git");
+    if !dot.is_file() && !dot.join("HEAD").is_file() {
+        return Ok(Vec::new());
+    }
+    let repo = root.to_string_lossy();
+    // the directory's own configuration may not start a program
+    let args = ["-c", "core.fsmonitor=false", "ls-files", "--stage", "-z"];
+    let listing = git(&repo, &args)?;
+    if !listing.status.success() {
+        return Err(ConfigError(format!(
+            "git ls-files failed in {repo}: {}",
+            String::from_utf8_lossy(&listing.stderr).trim()
+        )));
+    }
+    Ok(listing
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|record| record.starts_with(b"160000 "))
+        .filter_map(|record| {
+            let tab = record.iter().position(|&b| b == b'\t')?;
+            let path = String::from_utf8_lossy(&record[tab + 1..]).into_owned();
+            Some((path, Vec::new()))
+        })
+        .collect())
+}
+
 /// Path and blob id of every blob and symbolic link of `rev`.
 fn git_tree_blobs(repo: &str, rev: &str) -> Res<Vec<(String, String)>> {
+    Ok(git_tree_list(repo, rev)?
+        .into_iter()
+        // submodules and anything that is not file content
+        .filter(|(kind, _, _)| kind == "blob")
+        .map(|(_, path, id)| (path, id))
+        .collect())
+}
+
+/// Object type, path and id of every entry of `rev`.
+fn git_tree_list(repo: &str, rev: &str) -> Res<Vec<(String, String, String)>> {
     let listing = git(repo, &["ls-tree", "-r", "-z", "--full-tree", rev])?;
     if !listing.status.success() {
         return Err(ConfigError(format!(
@@ -82,7 +132,7 @@ fn git_tree_blobs(repo: &str, rev: &str) -> Res<Vec<(String, String)>> {
             String::from_utf8_lossy(&listing.stderr).trim()
         )));
     }
-    let mut wanted: Vec<(String, String)> = Vec::new();
+    let mut wanted: Vec<(String, String, String)> = Vec::new();
     for record in listing.stdout.split(|&b| b == 0) {
         if record.is_empty() {
             continue;
@@ -99,10 +149,8 @@ fn git_tree_blobs(repo: &str, rev: &str) -> Res<Vec<(String, String)>> {
                 "git ls-tree returned an unexpected record".to_string(),
             ));
         }
-        if fields[1] != "blob" {
-            continue; // submodules and anything that is not file content
-        }
         wanted.push((
+            fields[1].to_string(),
             String::from_utf8_lossy(path).into_owned(),
             fields[2].to_string(),
         ));

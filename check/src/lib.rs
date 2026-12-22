@@ -20,7 +20,9 @@ use leakscan::history::{private_hits, stale_entries, Found};
 use leakscan::pyish::Glob;
 use leakscan::rules::{load_patterns, parse_allow, ConfigError, Res, ALLOW_FILE};
 use leakscan::scan::{mask_path, Finding};
-use leakscan::source::{git_tree_entries, git_tree_heads, iter_directory, Entry};
+use leakscan::source::{
+    git_tree_entries, git_tree_heads, git_tree_links, index_links, iter_directory, Entry,
+};
 use leakscan::walk::{parse_refs, refs_within, walk};
 use serde::{Deserialize, Serialize};
 
@@ -202,6 +204,7 @@ fn run_private_tree(
 
 fn evaluate(
     entries: &[Entry],
+    links: Vec<Entry>,
     opts: &CheckOptions,
     history_findings: Option<Vec<CheckFinding>>,
 ) -> Res<CheckReport> {
@@ -215,7 +218,16 @@ fn evaluate(
     match (&rules, &history_findings) {
         (Some(r), None) => {
             let mut allow = load_allow(opts, entries)?;
-            let mut fs = run_private_tree(entries, r, &mut allow, &exclude)?;
+            // a submodule publishes its path and no file: only the private part reads it
+            let mut all;
+            let published = if links.is_empty() {
+                entries
+            } else {
+                all = entries.to_vec();
+                all.extend(links);
+                &all
+            };
+            let mut fs = run_private_tree(published, r, &mut allow, &exclude)?;
             findings.append(&mut fs);
         }
         (Some(r), Some(hist_priv)) => {
@@ -262,13 +274,13 @@ fn evaluate(
 /// Check a directory tree.
 pub fn check_tree(root: &Path, opts: &CheckOptions) -> Res<CheckReport> {
     let entries = iter_directory(root)?;
-    evaluate(&entries, opts, None)
+    evaluate(&entries, index_links(root)?, opts, None)
 }
 
 /// Check the tree of a git revision.
 pub fn check_git(repo: &str, rev: &str, opts: &CheckOptions) -> Res<CheckReport> {
     let entries = git_tree_entries(repo, rev)?;
-    evaluate(&entries, opts, None)
+    evaluate(&entries, git_tree_links(repo, rev)?, opts, None)
 }
 
 /// The files of a tree the licence part and the allow-list read whole.
