@@ -85,7 +85,7 @@ The programs reproduce the old shell guards byte for byte on every case the old 
 - `secrets`: built-in generic secret shapes (strict, token, generic, and forbidden file names); matched values are never printed.
 - `licence`: REUSE 3.3 compatible licence coverage.
 
-History mode reads what `leak-scan --history` reads, for private values and secrets alike; the licence part reads the tree of `--rev`. A finding is reported once per path and text, however often it was committed, and its excerpt starts with the full id of the oldest commit that has it.
+History mode reads what `leak-scan --history` reads, for private values and secrets alike; the licence part reads the tree of `--rev`. A finding is reported once per path and text, however often it was committed, and its excerpt starts with the full id of the oldest commit that has it. A gate that publishes a set of branches and tags passes exactly that set with `--refs FILE` (one `<object id> <ref name>` per line, as it took them): their names, tag objects and histories are read by id, so a ref that moves meanwhile changes nothing; `--rev` is read too and gives the tree for the licence part and the allow-list.
 
 ```sh
 cidx check [PATH]                              # tree mode (default: .)

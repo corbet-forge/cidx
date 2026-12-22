@@ -21,7 +21,7 @@ use leakscan::pyish::Glob;
 use leakscan::rules::{load_patterns, parse_allow, ConfigError, Res, ALLOW_FILE};
 use leakscan::scan::{mask_path, Finding};
 use leakscan::source::{git_tree_entries, git_tree_heads, iter_directory, Entry};
-use leakscan::walk::{refs_within, walk};
+use leakscan::walk::{parse_refs, refs_within, walk};
 use serde::{Deserialize, Serialize};
 
 pub mod cli;
@@ -70,6 +70,10 @@ pub struct CheckOptions {
     /// A list of one expression per line (see `leakscan::rules::parse_pattern_list`).
     #[serde(default)]
     pub pattern_list_file: Option<String>,
+    /// History mode: a file of `<object id> <ref name>` lines, the branches and tags to read
+    /// instead of those within the revision.
+    #[serde(default)]
+    pub refs_file: Option<String>,
     pub require_patterns: bool,
     pub allow_file: Option<String>,
     pub no_allow: bool,
@@ -284,14 +288,21 @@ fn history_findings(found: &Found, part: Part) -> impl Iterator<Item = CheckFind
     })
 }
 
-/// Check git history and the branches and tags within `rev`, plus the licence part on the tree
-/// at `rev`.
+/// Check the history of `rev` and of the branches and tags within it (or of those of
+/// `refs_file`), plus the licence part on the tree at `rev`.
 pub fn check_history(repo: &str, rev: &str, opts: &CheckOptions) -> Res<CheckReport> {
     let entries = git_tree_heads(repo, rev, read_whole)?;
     let exclude = exclude_globs(opts);
     let mut allow = load_allow(opts, &entries)?;
     let rules = load_rules(opts)?;
-    let refs = refs_within(repo, rev)?;
+    let refs = match &opts.refs_file {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| ConfigError(format!("cannot read the list of refs: {path}: {e}")))?;
+            parse_refs(&text, path)?
+        }
+        None => refs_within(repo, rev)?,
+    };
 
     let mut private = Found::default();
     let mut secrets = Found::default();

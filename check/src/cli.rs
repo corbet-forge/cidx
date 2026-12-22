@@ -45,6 +45,14 @@ struct CheckArgs {
     /// a list of one expression per line, matched without regard to case
     #[arg(long, value_name = "FILE")]
     pattern_list: Option<String>,
+    /// with --history: the branches and tags to read, one `<object id> <ref name>` per line
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "history",
+        conflicts_with = "sweep"
+    )]
+    refs: Option<String>,
     /// require a pattern file (exit 2 when none is supplied)
     #[arg(long)]
     require_patterns: bool,
@@ -363,6 +371,7 @@ fn execute(
     let opts = CheckOptions {
         patterns_file,
         pattern_list_file,
+        refs_file: args.refs.clone(),
         require_patterns: args.require_patterns,
         allow_file: args.allow.clone(),
         no_allow: args.no_allow,

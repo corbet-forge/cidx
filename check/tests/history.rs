@@ -400,3 +400,37 @@ fn a_list_of_one_expression_per_line_is_read_as_grep_reads_it() {
         .expect("cidx runs");
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn the_refs_of_a_list_are_read_as_they_stand_in_it() {
+    let repo = Repo::new();
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["checkout", "-q", "-b", "side"]);
+    repo.put("a", &format!("{}\n", value()));
+    let side = repo.commit("side");
+    repo.git(&["tag", "-a", "v1", "-m", "release"]);
+    let tag = repo.git(&["rev-parse", "v1"]);
+    repo.git(&["checkout", "-q", "main"]);
+    // not part of main: only a list names it
+    assert!(repo.found(&[]).is_empty());
+    let list = repo.tmp.path().join("refs");
+    let named = format!("fix-{}", value());
+    fs::write(
+        &list,
+        format!("{head} refs/heads/main\n{tag} refs/tags/v1\n{head} refs/heads/{named}\n"),
+    )
+    .expect("list");
+    let list = list.to_str().expect("utf-8");
+    let found = repo.found(&["--refs", list]);
+    let places: Vec<(&str, bool)> = found
+        .iter()
+        .map(|f| (f.0.as_str(), f.2.starts_with(&side)))
+        .collect();
+    assert_eq!(places, [("<ref>", false), ("a", true)], "{found:?}");
+    // a ref that has moved since is not read: the ids of the list are
+    repo.git(&["checkout", "-q", "main"]);
+    repo.put("b", &format!("{}\n", value()));
+    repo.commit("after the list");
+    assert_eq!(repo.found(&["--refs", list]).len(), 3, "rev is read too");
+    assert_eq!(repo.found(&["--refs", list, "--rev", &head]), found);
+}
