@@ -18,14 +18,15 @@ use std::collections::HashSet;
 use std::sync::OnceLock as StdOnceLock;
 
 use leakscan::pyish::Glob;
-use leakscan::rules::{AllowEntry, ConfigError, Res};
+use leakscan::rules::AllowEntry;
 use leakscan::scan::{is_binary, MASK};
 use leakscan::source::Entry;
+use leakscan::walk::{Item, What};
 use regex::Regex;
 
 use crate::{CheckFinding, Part};
 
-const INLINE_MARKER: &str = "push-guard: allow";
+const INLINE_MARKER: &str = leakscan::walk::MARKER;
 
 struct Rules {
     strict: Vec<(&'static str, Regex)>,
@@ -199,153 +200,165 @@ fn yaml_is_encrypted(data: &[u8]) -> bool {
     false
 }
 
-/// Scan one text (a file's content) at `path`. `allow` entries are consulted
-/// for token/generic/file-name classes only, never for strict.
-fn scan_text(path: &str, text: &str, allow: &[AllowEntry]) -> Vec<CheckFinding> {
+/// The findings of one line at `path`. `inline_ok`: this line or the one before carries the
+/// inline waiver. `allow` entries are consulted for token/generic classes only, never for strict.
+fn scan_line(
+    path: &str,
+    line_no: usize,
+    line: &str,
+    inline_ok: bool,
+    allow: &[AllowEntry],
+) -> Vec<CheckFinding> {
     let r = rules();
     let fixture = is_fixture_path(path);
     let mut out: Vec<CheckFinding> = Vec::new();
+    let line = line.trim_end_matches('\r');
+    if line.is_empty() {
+        return out;
+    }
+    // strict
+    if !inline_ok {
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut hit_kinds: Vec<&'static str> = Vec::new();
+        for (kind, rx) in &r.strict {
+            let mut found = false;
+            for m in rx.find_iter(line) {
+                spans.push((m.start(), m.end()));
+                found = true;
+            }
+            if found {
+                hit_kinds.push(kind);
+            }
+        }
+        if !hit_kinds.is_empty() {
+            let excerpt = masked_excerpt(line, &spans);
+            for kind in hit_kinds {
+                out.push(CheckFinding {
+                    path: path.to_string(),
+                    line: line_no,
+                    part: Part::Secrets,
+                    kind: kind.to_string(),
+                    excerpt: excerpt.clone(),
+                });
+            }
+        }
+    }
+    // token
+    if !inline_ok && !fixture {
+        // fixture paths do not waive token class in the brief; only
+        // .leak-allow and the inline marker do. (Fixture skipping is
+        // specified for generic only.)
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut hit_kinds: Vec<&'static str> = Vec::new();
+        for (kind, rx) in &r.token {
+            if allow_matches(allow, path, kind) {
+                continue;
+            }
+            let mut found = false;
+            for m in rx.find_iter(line) {
+                spans.push((m.start(), m.end()));
+                found = true;
+            }
+            if found {
+                hit_kinds.push(kind);
+            }
+        }
+        if !hit_kinds.is_empty() {
+            let excerpt = masked_excerpt(line, &spans);
+            for kind in hit_kinds {
+                out.push(CheckFinding {
+                    path: path.to_string(),
+                    line: line_no,
+                    part: Part::Secrets,
+                    kind: kind.to_string(),
+                    excerpt: excerpt.clone(),
+                });
+            }
+        }
+    } else if !inline_ok && fixture {
+        // token rules still apply under fixtures (only generic is skipped)
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut hit_kinds: Vec<&'static str> = Vec::new();
+        for (kind, rx) in &r.token {
+            if allow_matches(allow, path, kind) {
+                continue;
+            }
+            let mut found = false;
+            for m in rx.find_iter(line) {
+                spans.push((m.start(), m.end()));
+                found = true;
+            }
+            if found {
+                hit_kinds.push(kind);
+            }
+        }
+        if !hit_kinds.is_empty() {
+            let excerpt = masked_excerpt(line, &spans);
+            for kind in hit_kinds {
+                out.push(CheckFinding {
+                    path: path.to_string(),
+                    line: line_no,
+                    part: Part::Secrets,
+                    kind: kind.to_string(),
+                    excerpt: excerpt.clone(),
+                });
+            }
+        }
+    }
+    // generic
+    if !inline_ok
+        && !fixture
+        && !allow_matches(allow, path, "generic-secret")
+        && line.chars().count() <= 500
+    {
+        if let Some(m) = r.generic_rx.find(line) {
+            let matched = m.as_str();
+            // value = text after the first ':' or '=' inside the match
+            let sep = matched.find([':', '=']).unwrap_or(0);
+            let mut value = matched[sep + 1..].trim();
+            // strip one leading punctuation character, like the guard
+            if !value.is_empty() {
+                let first = value.chars().next().expect("a value");
+                if matches!(first, '"' | '\'' | '`') {
+                    value = &value[first.len_utf8()..];
+                }
+            }
+            // trim a trailing quote/comma/semicolon for the shape checks
+            let val_trim = value.trim_matches(|c| c == '"' || c == '\'' || c == ',' || c == ';');
+            let distinct: HashSet<char> = val_trim.chars().collect();
+            let has_digit = val_trim.chars().any(|c| c.is_ascii_digit());
+            let placeholder = val_trim.contains("${");
+            if val_trim.chars().count() >= 20
+                && distinct.len() >= 10
+                && has_digit
+                && !placeholder
+                && !r.sealed.is_match(val_trim)
+                && !r.kebab.is_match(val_trim)
+                && !r.dotted.is_match(val_trim)
+            {
+                let excerpt = masked_excerpt(line, &[(m.start(), m.end())]);
+                out.push(CheckFinding {
+                    path: path.to_string(),
+                    line: line_no,
+                    part: Part::Secrets,
+                    kind: "generic-secret".to_string(),
+                    excerpt,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Scan one text (a file's content) at `path`.
+fn scan_text(path: &str, text: &str, allow: &[AllowEntry]) -> Vec<CheckFinding> {
+    let mut out = Vec::new();
     let mut prev_had_marker = false;
-    for (index, raw) in text.split('\n').enumerate() {
-        let line_no = index + 1;
-        let line = raw.trim_end_matches('\r');
-        let inline_ok = line.contains(INLINE_MARKER) || prev_had_marker;
-        prev_had_marker = line.contains(INLINE_MARKER);
-        if line.is_empty() {
-            continue;
-        }
-        // strict
-        if !inline_ok {
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            let mut hit_kinds: Vec<&'static str> = Vec::new();
-            for (kind, rx) in &r.strict {
-                let mut found = false;
-                for m in rx.find_iter(line) {
-                    spans.push((m.start(), m.end()));
-                    found = true;
-                }
-                if found {
-                    hit_kinds.push(kind);
-                }
-            }
-            if !hit_kinds.is_empty() {
-                let excerpt = masked_excerpt(line, &spans);
-                for kind in hit_kinds {
-                    out.push(CheckFinding {
-                        path: path.to_string(),
-                        line: line_no,
-                        part: Part::Secrets,
-                        kind: kind.to_string(),
-                        excerpt: excerpt.clone(),
-                    });
-                }
-            }
-        }
-        // token
-        if !inline_ok && !fixture {
-            // fixture paths do not waive token class in the brief; only
-            // .leak-allow and the inline marker do. (Fixture skipping is
-            // specified for generic only.)
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            let mut hit_kinds: Vec<&'static str> = Vec::new();
-            for (kind, rx) in &r.token {
-                if allow_matches(allow, path, kind) {
-                    continue;
-                }
-                let mut found = false;
-                for m in rx.find_iter(line) {
-                    spans.push((m.start(), m.end()));
-                    found = true;
-                }
-                if found {
-                    hit_kinds.push(kind);
-                }
-            }
-            if !hit_kinds.is_empty() {
-                let excerpt = masked_excerpt(line, &spans);
-                for kind in hit_kinds {
-                    out.push(CheckFinding {
-                        path: path.to_string(),
-                        line: line_no,
-                        part: Part::Secrets,
-                        kind: kind.to_string(),
-                        excerpt: excerpt.clone(),
-                    });
-                }
-            }
-        } else if !inline_ok && fixture {
-            // token rules still apply under fixtures (only generic is skipped)
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            let mut hit_kinds: Vec<&'static str> = Vec::new();
-            for (kind, rx) in &r.token {
-                if allow_matches(allow, path, kind) {
-                    continue;
-                }
-                let mut found = false;
-                for m in rx.find_iter(line) {
-                    spans.push((m.start(), m.end()));
-                    found = true;
-                }
-                if found {
-                    hit_kinds.push(kind);
-                }
-            }
-            if !hit_kinds.is_empty() {
-                let excerpt = masked_excerpt(line, &spans);
-                for kind in hit_kinds {
-                    out.push(CheckFinding {
-                        path: path.to_string(),
-                        line: line_no,
-                        part: Part::Secrets,
-                        kind: kind.to_string(),
-                        excerpt: excerpt.clone(),
-                    });
-                }
-            }
-        }
-        // generic
-        if !inline_ok
-            && !fixture
-            && !allow_matches(allow, path, "generic-secret")
-            && line.chars().count() <= 500
-        {
-            if let Some(m) = r.generic_rx.find(line) {
-                let matched = m.as_str();
-                // value = text after the first ':' or '=' inside the match
-                let sep = matched.find([':', '=']).unwrap_or(0);
-                let mut value = matched[sep + 1..].trim();
-                // strip one leading punctuation character, like the guard
-                if !value.is_empty() {
-                    let first = value.chars().next().expect("a value");
-                    if matches!(first, '"' | '\'' | '`') {
-                        value = &value[first.len_utf8()..];
-                    }
-                }
-                // trim a trailing quote/comma/semicolon for the shape checks
-                let val_trim =
-                    value.trim_matches(|c| c == '"' || c == '\'' || c == ',' || c == ';');
-                let distinct: HashSet<char> = val_trim.chars().collect();
-                let has_digit = val_trim.chars().any(|c| c.is_ascii_digit());
-                let placeholder = val_trim.contains("${");
-                if val_trim.chars().count() >= 20
-                    && distinct.len() >= 10
-                    && has_digit
-                    && !placeholder
-                    && !r.sealed.is_match(val_trim)
-                    && !r.kebab.is_match(val_trim)
-                    && !r.dotted.is_match(val_trim)
-                {
-                    let excerpt = masked_excerpt(line, &[(m.start(), m.end())]);
-                    out.push(CheckFinding {
-                        path: path.to_string(),
-                        line: line_no,
-                        part: Part::Secrets,
-                        kind: "generic-secret".to_string(),
-                        excerpt,
-                    });
-                }
-            }
-        }
+    for (index, line) in text.split('\n').enumerate() {
+        let marker = line.contains(INLINE_MARKER);
+        let inline_ok = marker || prev_had_marker;
+        out.extend(scan_line(path, index + 1, line, inline_ok, allow));
+        prev_had_marker = marker;
     }
     out
 }
@@ -397,154 +410,33 @@ pub fn scan_entries(
     out
 }
 
-/// Mask a commit-message or added-line text for history findings: reuse the
-/// same line scanner but against a synthetic path.
-fn scan_history_lines(path: &str, lines: &[String], allow: &[AllowEntry]) -> Vec<CheckFinding> {
-    // Join with newlines so the previous-line marker logic works, then scan.
-    let text = lines.join("\n");
-    scan_text(path, &text, allow)
-}
-
-/// Scan every added line and commit message reachable from `rev`.
-pub fn scan_history(repo: &str, rev: &str, allow: &[AllowEntry]) -> Res<Vec<CheckFinding>> {
-    use leakscan::source::git;
-
-    let format = "--format=%x01%H%x00%B%x02";
-    let proc = git(
-        repo,
-        &[
-            "log",
-            "-p",
-            "-U0",
-            "-M",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            format,
-            rev,
-        ],
-    )?;
-    if !proc.status.success() {
-        return Err(ConfigError(format!(
-            "git log {rev} failed in {repo}: {}",
-            String::from_utf8_lossy(&proc.stderr).trim()
-        )));
-    }
-    let text = String::from_utf8_lossy(&proc.stdout).into_owned();
-    let mut out: Vec<CheckFinding> = Vec::new();
-    let mut seen: HashSet<(String, usize, String)> = HashSet::new();
-
-    fn push_all(
-        out: &mut Vec<CheckFinding>,
-        seen: &mut HashSet<(String, usize, String)>,
-        fs: Vec<CheckFinding>,
-    ) {
-        for f in fs {
-            let key = (f.path.clone(), f.line, f.kind.clone());
-            if seen.insert(key) {
-                out.push(f);
+/// The secrets of one item of a history walk.
+pub fn history_hits(item: &Item<'_>, allow: &[AllowEntry]) -> Vec<CheckFinding> {
+    match item.what {
+        What::Path => {
+            let named = !item.meta
+                && secret_file_name(item.path)
+                && !allow_matches(allow, item.path, "secret-file-name");
+            if !named {
+                return Vec::new();
             }
+            vec![CheckFinding {
+                path: item.path.to_string(),
+                line: 0,
+                part: Part::Secrets,
+                kind: "secret-file-name".to_string(),
+                excerpt: "***".to_string(),
+            }]
+        }
+        What::Line {
+            number,
+            text,
+            previous,
+        } => {
+            let inline_ok = text.contains(INLINE_MARKER) || previous.contains(INLINE_MARKER);
+            scan_line(item.path, number, text, inline_ok, allow)
         }
     }
-
-    for chunk in text.split('\u{1}').filter(|c| !c.is_empty()) {
-        let (head, rest) = chunk.split_once('\u{2}').unwrap_or((chunk, ""));
-        let (_sha, message) = head.split_once('\0').unwrap_or((head, ""));
-        // commit message lines
-        let msg_lines: Vec<String> = message
-            .trim_end_matches('\n')
-            .lines()
-            .map(str::to_string)
-            .collect();
-        push_all(
-            &mut out,
-            &mut seen,
-            scan_history_lines("<message>", &msg_lines, allow),
-        );
-
-        let empty_allow: &[AllowEntry] = &[];
-        let _ = empty_allow;
-        let mut path: Option<String> = None;
-        let mut newline: usize = 0;
-        let mut in_hunk = false;
-        let mut prev_added: Vec<(String, usize)> = Vec::new(); // (text, line number)
-        let flush = |prev: &mut Vec<(String, usize)>,
-                     path: &Option<String>,
-                     out: &mut Vec<CheckFinding>,
-                     seen: &mut HashSet<(String, usize, String)>| {
-            if let (Some(p), true) = (path, !prev.is_empty()) {
-                let lines: Vec<String> = prev.iter().map(|(t, _)| t.clone()).collect();
-                // scan with the real line numbers: scan line by line via a
-                // joined text, then remap. Simpler: scan each added run as a
-                // block and offset line numbers.
-                let base = prev[0].1;
-                let mut fs = scan_text(p, &lines.join("\n"), allow);
-                for f in &mut fs {
-                    f.line = base + f.line - 1;
-                }
-                push_all(out, seen, fs);
-                prev.clear();
-            }
-        };
-        for raw in rest.split('\n') {
-            if raw.starts_with("diff --git ") {
-                flush(&mut prev_added, &path, &mut out, &mut seen);
-                path = None;
-                in_hunk = false;
-            } else if !in_hunk && raw.starts_with("+++ ") {
-                flush(&mut prev_added, &path, &mut out, &mut seen);
-                let target = &raw[4..];
-                path = if target == "/dev/null" {
-                    None
-                } else {
-                    Some(target.strip_prefix("b/").unwrap_or(target).to_string())
-                };
-                // file-name rules for the added file
-                if let Some(p) = &path {
-                    if secret_file_name(p) && !allow_matches(allow, p, "secret-file-name") {
-                        push_all(
-                            &mut out,
-                            &mut seen,
-                            vec![CheckFinding {
-                                path: p.clone(),
-                                line: 0,
-                                part: Part::Secrets,
-                                kind: "secret-file-name".to_string(),
-                                excerpt: "***".to_string(),
-                            }],
-                        );
-                    }
-                }
-            } else if raw.starts_with("@@") {
-                flush(&mut prev_added, &path, &mut out, &mut seen);
-                if let Some(start) = hunk_start(raw) {
-                    newline = start;
-                    in_hunk = true;
-                }
-            } else if in_hunk && raw.starts_with('+') {
-                if let Some(_p) = &path {
-                    prev_added.push((raw[1..].to_string(), newline));
-                    newline += 1;
-                }
-            } else if in_hunk && !raw.starts_with('\\') {
-                // a context/deleted line breaks the previous-line chain only
-                // if it is not an added line; flush so line numbers stay right
-                flush(&mut prev_added, &path, &mut out, &mut seen);
-            }
-        }
-        flush(&mut prev_added, &path, &mut out, &mut seen);
-    }
-    out.sort();
-    out.dedup();
-    Ok(out)
-}
-
-fn hunk_start(raw: &str) -> Option<usize> {
-    static HUNK: StdOnceLock<Regex> = StdOnceLock::new();
-    let re = HUNK.get_or_init(|| {
-        Regex::new(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@").expect("the hunk pattern is valid")
-    });
-    re.captures(raw)?.get(1)?.as_str().parse().ok()
 }
 
 #[cfg(test)]

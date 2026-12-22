@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use crate::rules::{ConfigError, Res};
+use crate::walk::Objects;
 
 pub type Entry = (String, Vec<u8>);
 
@@ -68,8 +69,12 @@ pub fn rev_exists(repo: &str, rev: &str) -> Res<bool> {
         .success())
 }
 
-/// Every blob and symbolic link of `rev`, sorted by path.
-pub fn git_tree_entries(repo: &str, rev: &str) -> Res<Vec<Entry>> {
+/// The longest start of a file that [`git_tree_heads`] keeps.
+const HEAD_BYTES: usize = 64 * 1024;
+const HEAD_LINES: usize = 64;
+
+/// Path and blob id of every blob and symbolic link of `rev`.
+fn git_tree_blobs(repo: &str, rev: &str) -> Res<Vec<(String, String)>> {
     let listing = git(repo, &["ls-tree", "-r", "-z", "--full-tree", rev])?;
     if !listing.status.success() {
         return Err(ConfigError(format!(
@@ -102,6 +107,71 @@ pub fn git_tree_entries(repo: &str, rev: &str) -> Res<Vec<Entry>> {
             fields[2].to_string(),
         ));
     }
+    Ok(wanted)
+}
+
+/// The tree of `rev` in little memory: whole content where `whole` says so, else the first 64
+/// lines (at most 64 KiB). A head of a file that is not UTF-8 anywhere is not UTF-8 either.
+pub fn git_tree_heads(repo: &str, rev: &str, whole: impl Fn(&str) -> bool) -> Res<Vec<Entry>> {
+    let mut objects = Objects::open(repo)?;
+    let mut out = Vec::new();
+    for (path, id) in git_tree_blobs(repo, rev)? {
+        let all = whole(&path);
+        let data = objects.with(&id, |_, _, content| {
+            let lost = |e: std::io::Error| ConfigError(format!("git cat-file: {e}"));
+            let mut kept = Vec::new();
+            if all {
+                content.read_to_end(&mut kept).map_err(lost)?;
+                return Ok(kept);
+            }
+            let mut lines = 0;
+            let mut text = true;
+            // the unfinished character at the end of a chunk
+            let mut rest: Vec<u8> = Vec::new();
+            loop {
+                let chunk = content.fill_buf().map_err(lost)?;
+                if chunk.is_empty() {
+                    break;
+                }
+                let taken = chunk.len();
+                for &byte in chunk {
+                    if lines < HEAD_LINES && kept.len() < HEAD_BYTES {
+                        kept.push(byte);
+                        lines += usize::from(byte == b'\n');
+                    }
+                }
+                if text {
+                    rest.extend_from_slice(chunk);
+                    match std::str::from_utf8(&rest) {
+                        Ok(_) => rest.clear(),
+                        Err(e) if e.error_len().is_none() => {
+                            rest.drain(..e.valid_up_to());
+                        }
+                        Err(_) => text = false,
+                    }
+                }
+                content.consume(taken);
+            }
+            // cut at the byte limit, a character can be left unfinished
+            if let Err(e) = std::str::from_utf8(&kept) {
+                if e.error_len().is_none() {
+                    kept.truncate(e.valid_up_to());
+                }
+            }
+            if !text || !rest.is_empty() {
+                kept.push(0xff);
+            }
+            Ok(kept)
+        })?;
+        out.push((path, data));
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Every blob and symbolic link of `rev`, sorted by path.
+pub fn git_tree_entries(repo: &str, rev: &str) -> Res<Vec<Entry>> {
+    let wanted = git_tree_blobs(repo, rev)?;
     if wanted.is_empty() {
         return Ok(Vec::new());
     }

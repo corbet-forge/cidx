@@ -37,6 +37,7 @@ pub mod pyish;
 pub mod rules;
 pub mod scan;
 pub mod source;
+pub mod walk;
 
 pub use rules::{parse_allow, parse_patterns, AllowEntry, ConfigError, Pattern, Rules};
 pub use scan::{scan_entries, scan_path_name, scan_text, Finding};

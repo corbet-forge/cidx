@@ -19,7 +19,7 @@ It knows no private value. Every pattern comes from a file the caller passes (`-
 ```sh
 leak-scan --patterns "$LEAK_PATTERNS_FILE" .                       # a directory
 leak-scan --patterns "$LEAK_PATTERNS_FILE" --git REPO --rev REV     # the tree of REV, the working tree untouched
-leak-scan --patterns "$LEAK_PATTERNS_FILE" --history REPO           # every added line and commit message
+leak-scan --patterns "$LEAK_PATTERNS_FILE" --history REPO           # everything a history publishes
 leak-scan --patterns "$LEAK_PATTERNS_FILE" --sweep PARENT           # every repository directly under PARENT (default revision origin/main)
 ```
 
@@ -27,8 +27,10 @@ leak-scan --patterns "$LEAK_PATTERNS_FILE" --sweep PARENT           # every repo
 |---|---|---|
 | tree | `leak-scan DIR` | the files under `DIR` (not `.git`); a symbolic link counts as its target text |
 | revision | `leak-scan --git REPO --rev REV` | the tree of `REV` through `git cat-file` |
-| history | `leak-scan --history REPO --rev REV` | every line a commit added and every commit message reachable from `REV`: per kind the commits, the lines, and the first and last commit |
+| history | `leak-scan --history REPO --rev REV` | everything `REV` and the branches and tags within it publish (below): per kind the commits, the lines, and the first and last commit |
 | sweep | `leak-scan --sweep PARENT [--history]` | one summary row per git repository directly under `PARENT` |
+
+History mode reads the git objects, not the text of a patch, so no byte in a file, no attribute, no replace ref and no diff setting changes what it sees. It covers: every line a commit added (for a merge commit, a line that no parent has), every path a commit added or changed (also a pure rename and an empty file), commit messages, author and committer names and addresses, merged and annotated tag objects, and the names of the branches and tags whose commits are part of `REV`. A renamed file is a new path, so its lines count again. A file with a NUL byte near its start is passed over, as in a tree; LFS payloads are not in the history and are not read. Blobs are streamed, and of a file's earlier version one number per line is held, so memory does not grow with the length of the history's patches.
 
 Pattern file (UTF-8, one directive per line, `#` starts a comment):
 
@@ -79,6 +81,8 @@ The programs reproduce the old shell guards byte for byte on every case the old 
 - `secrets`: built-in generic secret shapes (strict, token, generic, and forbidden file names); matched values are never printed.
 - `licence`: REUSE 3.3 compatible licence coverage.
 
+History mode reads what `leak-scan --history` reads, for private values and secrets alike; the licence part reads the tree of `--rev`. A finding is reported once per path and text, however often it was committed, and its excerpt starts with the full id of the oldest commit that has it.
+
 ```sh
 cidx check [PATH]                              # tree mode (default: .)
 cidx check --git REPO [--rev REV]              # revision mode (default: HEAD)
@@ -94,7 +98,7 @@ All three programs are released as static `x86_64-unknown-linux-musl` binaries (
 
 ## How it is proven
 
-`leakscan/proof/compare.sh` runs the reference program (the Python tool this replaced) and the new one on real repositories and on a synthetic tree and compares stdout, stderr and the exit status byte for byte. `guard/proof/old-suite.sh` runs the unchanged shell test suite of the old hooks against the program, `guard/proof/replay.sh` replays the last commits of real repositories as pushes through both, and `guard/proof/synthetic.sh` does the same for built scenarios. `cargo test` holds the ported cases (`leakscan/tests`, `guard/tests`). `guard/tests/production_shape.rs` runs the production shape end to end: the binary beside the policy files, four symlinks named like the hooks in a bare repository's `pre-receive.d`, a dispatcher script that does what Forgejo's does, no `GUARD_DIR`, and a real `git push` that is accepted when clean and refused for a secret, an AI trailer, a credential directory and a forbidden commit. `CIDX_GUARD_BIN=<path> cargo test -p guard --test production_shape` runs the same file against another binary, such as the musl release build.
+`leakscan/proof/compare.sh` runs the reference program (the Python tool this replaced) and the new one on real repositories and on a synthetic tree and compares stdout, stderr and the exit status byte for byte; history mode now reads more than the reference did (merge commits, identities, tags, ref names, every path), so its history reports differ wherever those hold something. `guard/proof/old-suite.sh` runs the unchanged shell test suite of the old hooks against the program, `guard/proof/replay.sh` replays the last commits of real repositories as pushes through both, and `guard/proof/synthetic.sh` does the same for built scenarios. `cargo test` holds the ported cases (`leakscan/tests`, `guard/tests`). `guard/tests/production_shape.rs` runs the production shape end to end: the binary beside the policy files, four symlinks named like the hooks in a bare repository's `pre-receive.d`, a dispatcher script that does what Forgejo's does, no `GUARD_DIR`, and a real `git push` that is accepted when clean and refused for a secret, an AI trailer, a credential directory and a forbidden commit. `CIDX_GUARD_BIN=<path> cargo test -p guard --test production_shape` runs the same file against another binary, such as the musl release build.
 
 ## Licence
 

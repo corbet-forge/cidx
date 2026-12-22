@@ -16,9 +16,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
+use leakscan::history::{private_hits, Found};
 use leakscan::pyish::Glob;
 use leakscan::rules::{parse_allow, parse_patterns, ConfigError, Res, ALLOW_FILE};
-use leakscan::source::{git_tree_entries, iter_directory, Entry};
+use leakscan::scan::{mask_path, Finding};
+use leakscan::source::{git_tree_entries, git_tree_heads, iter_directory, Entry};
+use leakscan::walk::{refs_within, walk};
 use serde::{Deserialize, Serialize};
 
 pub mod cli;
@@ -121,6 +124,10 @@ impl CheckReport {
     pub fn is_clean(&self) -> bool {
         self.findings.is_empty() && !self.parts.values().any(|s| matches!(s, PartStatus::Fail))
     }
+}
+
+fn glob_covers(glob: &Glob, path: &str) -> bool {
+    glob.matches(path) || path.starts_with(&format!("{}/", glob.raw().trim_end_matches('/')))
 }
 
 fn exclude_globs(opts: &CheckOptions) -> Vec<Glob> {
@@ -265,75 +272,76 @@ pub fn check_git(repo: &str, rev: &str, opts: &CheckOptions) -> Res<CheckReport>
     evaluate(&entries, opts, None)
 }
 
-/// Check git history plus the licence part on the tree at `rev`.
+/// The files of a tree the licence part and the allow-list read whole.
+fn read_whole(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    path == "REUSE.toml" || path == ALLOW_FILE || name == "Cargo.toml" || name.ends_with(".license")
+}
+
+/// The findings of one part; the excerpt starts with the oldest commit that has it.
+fn history_findings(found: &Found, part: Part) -> impl Iterator<Item = CheckFinding> + '_ {
+    found.open().map(move |group| CheckFinding {
+        path: group.path.clone(),
+        line: group.line,
+        part,
+        kind: group.kind.clone(),
+        excerpt: format!("{}: {}", group.commit, group.excerpt),
+    })
+}
+
+/// Check git history and the branches and tags within `rev`, plus the licence part on the tree
+/// at `rev`.
 pub fn check_history(repo: &str, rev: &str, opts: &CheckOptions) -> Res<CheckReport> {
-    let entries = git_tree_entries(repo, rev)?;
+    let entries = git_tree_heads(repo, rev, read_whole)?;
     let exclude = exclude_globs(opts);
     let allow = load_allow(opts, &entries)?;
-
-    let mut parts: BTreeMap<Part, PartStatus> = BTreeMap::new();
-    let mut findings: Vec<CheckFinding> = Vec::new();
-
-    // Private via leakscan history (examples become findings, masked).
     let rules = load_rules(opts)?;
-    match &rules {
-        Some(r) => {
-            let hist = leakscan::history::scan_history(repo, rev, r, &exclude, false)?;
-            let kinds = hist["kinds"].as_object().cloned().unwrap_or_default();
-            for (kind, row) in &kinds {
-                if let Some(examples) = row["examples"].as_array() {
-                    for ex in examples {
-                        let path = ex["path"].as_str().unwrap_or("<message>").to_string();
-                        let line = ex["line"].as_u64().unwrap_or(0) as usize;
-                        let excerpt = ex["excerpt"].as_str().unwrap_or("***").to_string();
-                        findings.push(CheckFinding {
-                            path,
-                            line,
-                            part: Part::Private,
-                            kind: kind.clone(),
-                            excerpt,
-                        });
-                    }
-                }
-            }
-            // If a kind had hits but no examples were captured (should not
-            // happen), still fail the part via a synthetic finding.
-            if findings.iter().all(|f| f.part != Part::Private) && !kinds.is_empty() {
-                for kind in kinds.keys() {
-                    findings.push(CheckFinding {
-                        path: "<history>".to_string(),
-                        line: 0,
-                        part: Part::Private,
-                        kind: kind.clone(),
-                        excerpt: "***".to_string(),
-                    });
-                }
+    let refs = refs_within(repo, rev)?;
+
+    let mut private = Found::default();
+    let mut secrets = Found::default();
+    walk(repo, rev, &refs, &mut |item| {
+        if let Some(rules) = &rules {
+            for hit in private_hits(item, rules, &exclude, false)? {
+                let shown = mask_path(item.path, rules, false)?;
+                private.add(item, hit, shown);
             }
         }
-        None => {
-            parts.insert(Part::Private, PartStatus::Skipped);
+        let excluded = !item.meta && exclude.iter().any(|g| glob_covers(g, item.path));
+        if excluded {
+            return Ok(());
         }
-    }
+        for hit in secrets::history_hits(item, &allow) {
+            let shown = match &rules {
+                Some(rules) => mask_path(item.path, rules, false)?,
+                None => item.path.to_string(),
+            };
+            let found = Finding::new(&hit.path, hit.line, &hit.kind, &hit.excerpt);
+            secrets.add(item, found, shown);
+        }
+        Ok(())
+    })?;
 
-    // Secrets across history.
-    let mut secret_hist = secrets::scan_history(repo, rev, &allow)?;
-    findings.append(&mut secret_hist);
+    let mut findings: Vec<CheckFinding> = history_findings(&private, Part::Private)
+        .chain(history_findings(&secrets, Part::Secrets))
+        .collect();
 
-    // Licence on the tree at rev.
-    let mut lic = licence::check_licence(&entries, &exclude, &opts.allow_licences)?;
-    findings.append(&mut lic);
-
+    findings.append(&mut licence::check_licence(
+        &entries,
+        &exclude,
+        &opts.allow_licences,
+    )?);
     findings.sort();
     findings.dedup();
 
-    parts.entry(Part::Private).or_insert_with(|| {
-        let has = findings.iter().any(|f| f.part == Part::Private);
-        status_for(has)
-    });
-    let has_secrets = findings.iter().any(|f| f.part == Part::Secrets);
-    parts.insert(Part::Secrets, status_for(has_secrets));
-    let has_licence = findings.iter().any(|f| f.part == Part::Licence);
-    parts.insert(Part::Licence, status_for(has_licence));
+    let mut parts: BTreeMap<Part, PartStatus> = BTreeMap::new();
+    for part in [Part::Private, Part::Secrets, Part::Licence] {
+        let has = findings.iter().any(|f| f.part == part);
+        parts.insert(part, status_for(has));
+    }
+    if rules.is_none() {
+        parts.insert(Part::Private, PartStatus::Skipped);
+    }
 
     Ok(CheckReport { parts, findings })
 }
