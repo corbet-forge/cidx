@@ -491,6 +491,18 @@ fn a_tree_publishes_the_path_and_the_address_of_a_submodule() {
         assert!(!format!("{findings:?}").contains(&value()), "{findings:?}");
     }
 
+    // a directory inside the work tree, checked by hand before it is made public
+    let repo = Repo::new();
+    submodule(&repo, &format!("sub/{}", value()));
+    fs::create_dir(repo.dir.join("sub")).expect("dir");
+    let inner = repo.dir.join("sub");
+    let findings = found(&report(&[
+        inner.to_str().expect("utf-8"),
+        "--patterns",
+        patterns,
+    ]));
+    assert_eq!(findings.len(), 1, "{findings:?}");
+
     let repo = Repo::new();
     let address = format!("../{}/lib", value());
     repo.put(

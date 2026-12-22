@@ -83,12 +83,13 @@ pub fn git_tree_links(repo: &str, rev: &str) -> Res<Vec<Entry>> {
         .collect())
 }
 
-/// The submodule entries in the index of the work tree at `root`, none when it is no work tree:
+/// The submodule entries in the index under `root`, none when it is in no work tree:
 /// a submodule that is not checked out is an empty directory, which a walk does not list.
 pub fn index_links(root: &Path) -> Res<Vec<Entry>> {
     // a `.git` directory without a HEAD is no repository, and git would answer for one above it
-    let dot = root.join(".git");
-    if !dot.is_file() && !dot.join("HEAD").is_file() {
+    let full = fs::canonicalize(root).map_err(|e| io_err("cannot read the directory", root, e))?;
+    let marks = |dir: &Path| dir.join(".git").is_file() || dir.join(".git/HEAD").is_file();
+    if !full.ancestors().any(marks) {
         return Ok(Vec::new());
     }
     let repo = root.to_string_lossy();
