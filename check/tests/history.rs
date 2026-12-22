@@ -151,6 +151,45 @@ fn a_value_after_a_control_byte() {
     assert_one(&repo, "blob", &commit);
 }
 
+/// A submodule entry whose commit this repository does not hold, committed on the current branch.
+fn submodule(repo: &Repo, path: &str) {
+    let entry = format!("160000,{},{path}", "1".repeat(40));
+    repo.git(&["update-index", "--add", "--cacheinfo", &entry]);
+    repo.git(&["commit", "-q", "-m", "submodule"]);
+}
+
+#[test]
+fn a_file_that_takes_the_place_of_a_submodule() {
+    let repo = Repo::new();
+    submodule(&repo, "lib");
+    repo.put("lib", &format!("at {}\n", value()));
+    let commit = repo.commit("a file now");
+    assert_one(&repo, "lib", &commit);
+}
+
+#[test]
+fn a_merge_that_puts_a_file_where_one_side_has_a_submodule() {
+    let repo = Repo::new();
+    repo.git(&["checkout", "-q", "-b", "side"]);
+    repo.put("lib", "plain\n");
+    repo.commit("side");
+    repo.git(&["checkout", "-q", "main"]);
+    submodule(&repo, "lib");
+    repo.git(&[
+        "merge",
+        "-q",
+        "--no-commit",
+        "--no-ff",
+        "-s",
+        "ours",
+        "side",
+    ]);
+    repo.git(&["rm", "-q", "--cached", "lib"]);
+    repo.put("lib", &format!("plain\nat {}\n", value()));
+    let merge = repo.commit("merge");
+    assert_one(&repo, "lib", &merge);
+}
+
 #[test]
 fn the_path_of_a_pure_rename() {
     let repo = Repo::new();

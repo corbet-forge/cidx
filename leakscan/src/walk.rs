@@ -548,7 +548,13 @@ fn files(
         if mode == "160000" {
             continue;
         }
-        let present: Vec<&str> = old.iter().copied().filter(|id| !zero(id)).collect();
+        // the commit a submodule entry names is another repository's object
+        let present: Vec<&str> = old
+            .iter()
+            .zip(&fields[..parents])
+            .filter(|(id, mode)| !zero(id) && **mode != "160000")
+            .map(|(id, _)| *id)
+            .collect();
         let mut known = before(objects, &present, &hasher)?;
         let mut previous = String::new();
         let mut marked = false;
