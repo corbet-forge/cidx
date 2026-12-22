@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! The one-source rule of the policy file (the old `ci/check-guard-patterns.sh`, the part that
 //! is about the data): `patterns.sh` defines everything the hooks read, every rule compiles,
 //! and the AI pattern reaches a program outside the forge through `cidx-guard patterns`.

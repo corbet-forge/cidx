@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! leak-scan: find private values in a source tree, a git revision or git history.
 //!
 //! The tool knows nothing about any particular private value. Everything it looks for comes

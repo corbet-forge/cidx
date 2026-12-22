@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! `secret-scan`: refuse a push whose NEW commits ADD a secret.
 //!
 //! Scans only the added lines of the new commits (`git rev-list <tip> --not --all` through

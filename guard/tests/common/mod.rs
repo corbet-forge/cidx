@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! A bare repository, a working repository, and the guard data directory, for tests that run a
 //! hook the way the forge does. Every secret-like or attribution-like text a test needs is
 //! assembled at run time from halves, so no file here carries a literal of either shape.

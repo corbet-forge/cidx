@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! A hook that cannot judge must reject. Each case breaks one thing and expects a refusal that
 //! says so; the same push without the break is accepted.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! The policy data of the guards lives in `patterns.sh`: plain `name='value'` assignments that
 //! the old hooks sourced with `.`. This reads exactly that dialect (single-quoted,
 //! double-quoted without expansion, or a bare word, a trailing `# comment`) and refuses

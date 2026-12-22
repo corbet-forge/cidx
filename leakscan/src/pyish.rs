@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! The few text helpers whose exact behaviour the output depends on: whitespace as the
 //! reference implementation (Python) understands it, `fnmatch` globs, and `repr` of a string.
 

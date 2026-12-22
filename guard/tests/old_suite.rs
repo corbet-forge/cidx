@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! The test suite of the shell guards (`tests/old/secret-scan.test.sh`, text unchanged from the
 //! repository that held them) runs against this program: the suite finds its hooks as
 //! `<root>/guard/<name>`, so that layout is built in a temporary directory

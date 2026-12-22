@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! The `cidx check` command line: thin wiring over the unified `check`
 //! library (private, secrets and licence parts), with deterministic text
 //! and JSON output and exit codes 0 (clean), 1 (findings) and 2 (usage or

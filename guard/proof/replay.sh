@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 # Replays real history through the old hooks (the shell scripts) and the new program and
 # compares stdout, stderr, the exit status and the findings log of every push, byte for byte.
 #

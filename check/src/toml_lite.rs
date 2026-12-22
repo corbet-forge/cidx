@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! A small, strict TOML reader for the two shapes the licence checker needs.
 //!
 //! It is not a general TOML implementation. It understands comments outside

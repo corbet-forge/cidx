@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! The pattern file and the allow-list: parsing and the checks that refuse an unusable one.
 
 use std::collections::BTreeMap;

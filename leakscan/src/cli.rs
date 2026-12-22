@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! The command line: the same options, defaults, output and exit statuses the tool has always
 //! had (0 clean, 1 findings, 2 usage or configuration error).
 

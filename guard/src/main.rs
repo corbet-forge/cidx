@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! `cidx-guard <hook>` or, through a link named after the hook (`secret-scan`, ...), the hook
 //! itself: the forge links the one binary into every repository's `hooks/pre-receive.d/`.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 # Synthetic pushes through the old hooks and the new program, compared byte for byte (stdout,
 # stderr, exit status, findings log). Every secret-like and attribution-like text is assembled
 # at run time from halves, so this file carries no literal of either shape.

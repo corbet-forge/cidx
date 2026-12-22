@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! Built-in generic secret-shape rules.
 //!
 //! These are public shapes only: no deployment values, host names or private

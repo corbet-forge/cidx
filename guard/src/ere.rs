@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! The guards' patterns are POSIX extended regular expressions (what `grep -E` and `awk`
 //! read). This turns one into the dialect of the `regex` crate: bracket expressions are
 //! rebuilt (a `[` or a `\` inside one is a plain character there), an interval that is not

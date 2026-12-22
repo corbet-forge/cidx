@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 # Runs the shell test suite of the old guard (the earlier shell suite at ci/tests/secret-scan.test.sh, text
 # unchanged) against either the old scripts or this program.
 #

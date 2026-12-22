@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! REUSE 3.3 compatible licence checking over `(path, content)` entries.
 //!
 //! A file is covered when any of these gives it an SPDX identifier:

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! `forbidden-commits`: refuse a ref update whose new tip has a commit of the generated list as
 //! an ancestor (or is one). Deletions pass. A missing or unreadable list refuses the push: with
 //! no list nothing could be judged.

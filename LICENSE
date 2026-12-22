@@ -1,4 +1,7 @@
-cidx is licensed under MIT OR Apache-2.0, at your option.
+cidx is licensed under LGPL-3.0-only WITH LGPL-3.0-linking-exception.
 
-The license texts are in LICENSES/MIT.txt and LICENSES/Apache-2.0.txt.
-Per-file declarations are in REUSE.toml.
+The license texts are in LICENSES/LGPL-3.0-only.txt and
+LICENSES/LGPL-3.0-linking-exception.txt. Per-file declarations are in
+REUSE.toml.
+
+Copyright 2026 Julian Y. Richard Corbet

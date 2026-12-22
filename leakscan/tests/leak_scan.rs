@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! The cases of the reference program's own test suite, ported one for one (same names, same
 //! invented values), plus the cases that pin the engine differences: look-around and
 //! back-references, the JSON layout, widths counted in characters.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! `ai-attribution`: refuse pushes whose NEW commits carry AI attribution in message or
 //! identity. A branch named after an AI tool is exempt; commits reachable only from such
 //! branches count as new for every other ref, so attribution never reaches main through a

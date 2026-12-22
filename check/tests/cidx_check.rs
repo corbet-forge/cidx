@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! End-to-end integration tests for the `cidx` binary (`cidx check`).
 //!
 //! Secret-shaped test strings are assembled at run time from pieces on
@@ -372,9 +372,9 @@ fn self_check_on_workspace_passes() {
     let r = run_bin(&[
         "check",
         "--allow-licence",
-        "MIT",
+        "LGPL-3.0-only",
         "--allow-licence",
-        "Apache-2.0",
+        "LGPL-3.0-linking-exception",
         "--format",
         "json",
         &ws,

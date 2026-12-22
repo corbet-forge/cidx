@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! The production shape, end to end: one binary beside the policy files, reached through four
 //! symlinks named like the hooks inside a bare repository's `hooks/pre-receive.d/`, run by a
 //! dispatcher script that does what Forgejo's does, driven by a real `git push`. No `GUARD_DIR`:

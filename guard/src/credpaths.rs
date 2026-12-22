@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! `credential-paths`: refuse a push in which a new commit adds or changes a file inside a
 //! runner credential directory (a path component that starts with a dot and names
 //! credentials, at any depth). Deletions pass.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! The forge's pre-receive guards: what a push may not bring in, decided before the content is
 //! on the forge. Four hooks (`secret-scan`, `ai-attribution`, `forbidden-commits`,
 //! `credential-paths`) in one program; the policy data (`patterns.sh`, the lists) stays beside

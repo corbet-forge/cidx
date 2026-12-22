@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! Sources of content: a directory tree, or the tree of a git revision read through
 //! `git cat-file` (the working tree is never touched).
 
