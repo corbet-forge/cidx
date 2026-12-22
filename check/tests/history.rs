@@ -365,3 +365,38 @@ fn an_entry_of_the_history_form_says_nothing_about_a_tree() {
     ]);
     assert!(found(&tree).is_empty(), "{tree}");
 }
+
+#[test]
+fn a_list_of_one_expression_per_line_is_read_as_grep_reads_it() {
+    let repo = Repo::new();
+    repo.put("a", &format!("{}\n", value().to_uppercase()));
+    repo.commit("add");
+    let list = repo.tmp.path().join("list");
+    fs::write(
+        &list,
+        "# names of machines\n\nzyxhost[0-9]+\nother (one|two)\n",
+    )
+    .expect("list");
+    let list = list.to_str().expect("utf-8");
+    let dir = repo.dir.to_str().expect("utf-8");
+    // the history, the tree and the program leak-scan is made of read the same list
+    for target in [&["--history", dir][..], &[dir][..]] {
+        let report = report(&[target, &["--pattern-list", list, "--require-patterns"]].concat());
+        let findings = found(&report);
+        assert_eq!(findings.len(), 1, "{report}");
+        assert_eq!(findings[0].1, "private-identifier", "{report}");
+        assert!(
+            !report.to_string().to_lowercase().contains(&value()),
+            "{report}"
+        );
+    }
+    let empty = repo.tmp.path().join("empty");
+    fs::write(&empty, "# nothing\n").expect("list");
+    let out = Command::new(env!("CARGO_BIN_EXE_cidx"))
+        .args(["check", dir, "--pattern-list"])
+        .arg(&empty)
+        .env_remove("LEAK_PATTERNS_FILE")
+        .output()
+        .expect("cidx runs");
+    assert_eq!(out.status.code(), Some(2));
+}

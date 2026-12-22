@@ -42,6 +42,9 @@ struct CheckArgs {
     /// pattern file (default: $LEAK_PATTERNS_FILE)
     #[arg(long)]
     patterns: Option<String>,
+    /// a list of one expression per line, matched without regard to case
+    #[arg(long, value_name = "FILE")]
+    pattern_list: Option<String>,
     /// require a pattern file (exit 2 when none is supplied)
     #[arg(long)]
     require_patterns: bool,
@@ -349,6 +352,9 @@ fn execute(
     env_patterns: Option<String>,
     out: &mut dyn Write,
 ) -> Result<i32, ConfigError> {
+    let pattern_list_file = args.pattern_list.clone().filter(|p| !p.is_empty());
+    // the environment names a file only when the command line names no patterns at all
+    let env_patterns = env_patterns.filter(|_| pattern_list_file.is_none());
     let patterns_file = args
         .patterns
         .clone()
@@ -356,6 +362,7 @@ fn execute(
         .or_else(|| env_patterns.filter(|p| !p.is_empty()));
     let opts = CheckOptions {
         patterns_file,
+        pattern_list_file,
         require_patterns: args.require_patterns,
         allow_file: args.allow.clone(),
         no_allow: args.no_allow,

@@ -18,7 +18,7 @@ use std::path::Path;
 
 use leakscan::history::{private_hits, stale_entries, Found};
 use leakscan::pyish::Glob;
-use leakscan::rules::{parse_allow, parse_patterns, ConfigError, Res, ALLOW_FILE};
+use leakscan::rules::{load_patterns, parse_allow, ConfigError, Res, ALLOW_FILE};
 use leakscan::scan::{mask_path, Finding};
 use leakscan::source::{git_tree_entries, git_tree_heads, iter_directory, Entry};
 use leakscan::walk::{refs_within, walk};
@@ -67,6 +67,9 @@ pub struct CheckFinding {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CheckOptions {
     pub patterns_file: Option<String>,
+    /// A list of one expression per line (see `leakscan::rules::parse_pattern_list`).
+    #[serde(default)]
+    pub pattern_list_file: Option<String>,
     pub require_patterns: bool,
     pub allow_file: Option<String>,
     pub no_allow: bool,
@@ -153,24 +156,16 @@ fn load_allow(opts: &CheckOptions, entries: &[Entry]) -> Res<Vec<leakscan::rules
 }
 
 fn load_rules(opts: &CheckOptions) -> Res<Option<leakscan::rules::Rules>> {
-    match opts.patterns_file.as_deref().filter(|p| !p.is_empty()) {
-        Some(path) => {
-            let bytes = std::fs::read(path)
-                .map_err(|e| ConfigError(format!("cannot read the pattern file: {e}")))?;
-            let text = String::from_utf8(bytes)
-                .map_err(|e| ConfigError(format!("cannot read the pattern file: {path}: {e}")))?;
-            Ok(Some(parse_patterns(&text, path)?))
-        }
-        None => {
-            if opts.require_patterns {
-                Err(ConfigError(
-                    "no pattern file supplied and patterns are required".to_string(),
-                ))
-            } else {
-                Ok(None)
-            }
-        }
+    let rules = load_patterns(
+        opts.patterns_file.as_deref(),
+        opts.pattern_list_file.as_deref(),
+    )?;
+    if rules.is_none() && opts.require_patterns {
+        return Err(ConfigError(
+            "no pattern file supplied and patterns are required".to_string(),
+        ));
     }
+    Ok(rules)
 }
 
 fn status_for(has_findings: bool) -> PartStatus {

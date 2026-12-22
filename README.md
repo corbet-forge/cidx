@@ -40,6 +40,8 @@ Pattern file (UTF-8, one directive per line, `#` starts a comment):
 | `@ignore-path <glob>` | files whose path matches are never scanned |
 | `@allow-line <kind> <regex>` | a line that matches is not reported for that kind (licence and authorship lines) |
 
+A deployment that keeps its private values as a list for `grep -i -E -f` (one expression per line, blank lines and lines starting with `#` left out) gives that file with `--pattern-list FILE`, alone or beside a pattern file, to `leak-scan` and `cidx check` alike: every line is matched without regard to case and reports the kind `private-identifier`. The form is never guessed from the content. The expressions are read by the dialect below.
+
 The expression dialect is that of the [`fancy-regex`](https://crates.io/crates/fancy-regex) crate: the syntax of Python's `re` for everything the patterns use (classes, groups, alternation, look-around, back-references, `(?i)`), with `\Z` accepted for the end of the text.
 
 Allow-list: `.leak-allow` at the root of the scanned tree (or `--allow FILE`), one line per exception: `<path-glob> <kind|*> <reason>`. The reason is mandatory (at least 8 characters) and the file is public text: name paths and kinds, never the private value. An entry that matches nothing is reported as `stale-allow`, so the list cannot rot.
@@ -92,7 +94,7 @@ cidx check --history REPO [--rev REV]          # history mode (default: HEAD)
 cidx check --sweep PARENT [--history] [--rev REV]  # sweep mode (default: origin/main)
 ```
 
-Options: `--patterns FILE` (or `$LEAK_PATTERNS_FILE`), `--require-patterns`, `--allow FILE`, `--no-allow`, `--exclude GLOB`, `--allow-licence ID` (repeatable), and `--format text|json`. Exit status: `0` clean, `1` findings, `2` usage or configuration error.
+Options: `--patterns FILE` (or `$LEAK_PATTERNS_FILE`), `--pattern-list FILE`, `--require-patterns`, `--allow FILE`, `--no-allow`, `--exclude GLOB`, `--allow-licence ID` (repeatable), and `--format text|json`. Exit status: `0` clean, `1` findings, `2` usage or configuration error.
 
 ## Release target
 

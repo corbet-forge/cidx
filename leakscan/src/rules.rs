@@ -44,7 +44,19 @@ pub struct Rules {
     pub allow_lines: BTreeMap<String, Vec<Regex>>,
 }
 
+/// The kind every line of a pattern list reports.
+pub const LISTED_KIND: &str = "private-identifier";
+
 impl Rules {
+    /// Adds the rules of `other`.
+    pub fn extend(&mut self, other: Rules) {
+        self.patterns.extend(other.patterns);
+        self.ignore_paths.extend(other.ignore_paths);
+        for (kind, lines) in other.allow_lines {
+            self.allow_lines.entry(kind).or_default().extend(lines);
+        }
+    }
+
     pub fn has_kind(&self, kind: &str) -> bool {
         self.patterns.iter().any(|p| p.kind == kind)
     }
@@ -164,6 +176,51 @@ pub struct AllowEntry {
     pub reason: String,
     pub lineno: usize,
     pub used: bool,
+}
+
+/// The other form of a list of private values, the one `grep -i -E -f` reads: one expression
+/// per line, matched without regard to case; blank lines and lines that start with `#` are
+/// left out. Every match is of the kind [`LISTED_KIND`].
+pub fn parse_pattern_list(text: &str, origin: &str) -> Res<Rules> {
+    let mut rules = Rules::default();
+    for (index, raw) in text.split('\n').enumerate() {
+        let line = raw.trim_end_matches('\r');
+        if pyish::strip(line).is_empty() || line.starts_with('#') {
+            continue;
+        }
+        rules.patterns.push(Pattern {
+            kind: LISTED_KIND.to_string(),
+            regex: compile(&format!("(?i){line}"), origin, index + 1)?,
+        });
+    }
+    if rules.patterns.is_empty() {
+        return Err(ConfigError(format!(
+            "{origin}: no patterns; a scan with nothing to look for must not pass"
+        )));
+    }
+    Ok(rules)
+}
+
+/// The rules of a pattern file, a pattern list, or both; `None` when neither is given.
+pub fn load_patterns(file: Option<&str>, list: Option<&str>) -> Res<Option<Rules>> {
+    type Parse = fn(&str, &str) -> Res<Rules>;
+    let sources: [(Option<&str>, Parse); 2] = [(file, parse_patterns), (list, parse_pattern_list)];
+    let mut rules: Option<Rules> = None;
+    for (path, parse) in sources {
+        let Some(path) = path.filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        let bytes = std::fs::read(path)
+            .map_err(|e| ConfigError(format!("cannot read the pattern file: {e}")))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|e| ConfigError(format!("cannot read the pattern file: {path}: {e}")))?;
+        let read = parse(&text, path)?;
+        match &mut rules {
+            Some(rules) => rules.extend(read),
+            None => rules = Some(read),
+        }
+    }
+    Ok(rules)
 }
 
 pub fn parse_allow(text: &str, origin: &str) -> Res<Vec<AllowEntry>> {

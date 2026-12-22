@@ -99,6 +99,7 @@ impl Fixture {
 fn base_opts() -> CheckOptions {
     CheckOptions {
         patterns_file: None,
+        pattern_list_file: None,
         require_patterns: false,
         allow_file: None,
         no_allow: false,

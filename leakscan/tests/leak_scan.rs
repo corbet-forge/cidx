@@ -679,3 +679,27 @@ fn fixture_without_patterns_is_refused() {
     let r = run(&[&fixture_dir("clean")]);
     assert_eq!(r.status, 2);
 }
+
+#[test]
+fn test_pattern_list_alone_or_beside_a_pattern_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let list = tmp.path().join("list");
+    fs::write(&list, "# one expression per line\n\nZyxHost[0-9]+\n").expect("write");
+    let tree = tmp.path().join("tree");
+    fs::create_dir(&tree).expect("tree");
+    fs::write(tree.join("a"), "see zyxhost7 and zzword\n").expect("write");
+    let alone = run(&["--pattern-list", s(&list), s(&tree)]);
+    assert_eq!(alone.status, 1);
+    assert_eq!(alone.out, "a:1: private-identifier: see *** and zzword\n");
+    let kinds = tmp.path().join("patterns");
+    fs::write(&kinds, "word zzword\n").expect("write");
+    let both = run(&[
+        "--pattern-list",
+        s(&list),
+        "--patterns",
+        s(&kinds),
+        s(&tree),
+    ]);
+    assert_eq!(both.status, 1);
+    assert_eq!(both.out.lines().count(), 2, "{}", both.out);
+}

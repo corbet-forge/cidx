@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 
 use crate::history::scan_history;
 use crate::pyish::Glob;
-use crate::rules::{parse_allow, parse_patterns, AllowEntry, ConfigError, Res, Rules, ALLOW_FILE};
+use crate::rules::{load_patterns, parse_allow, AllowEntry, ConfigError, Res, Rules, ALLOW_FILE};
 use crate::scan::{scan_entries, Finding};
 use crate::source::{git_tree_entries, iter_directory, rev_exists, Entry};
 
@@ -34,6 +34,9 @@ struct Cli {
     /// pattern file (default: $LEAK_PATTERNS_FILE)
     #[arg(long)]
     patterns: Option<String>,
+    /// a list of one expression per line, matched without regard to case
+    #[arg(long, value_name = "FILE")]
+    pattern_list: Option<String>,
     /// allow-list file (default: .leak-allow in the scanned tree)
     #[arg(long)]
     allow: Option<String>,
@@ -114,18 +117,13 @@ where
     }
 }
 
-fn load_rules(path: Option<&str>, env: Option<String>) -> Res<Rules> {
+fn load_rules(path: Option<&str>, list: Option<&str>, env: Option<String>) -> Res<Rules> {
+    // the environment names a file only when the command line names no patterns at all
+    let env = env.filter(|_| list.is_none_or(str::is_empty));
     let path = path.map(str::to_string).or(env).filter(|p| !p.is_empty());
-    let Some(path) = path else {
-        return Err(ConfigError(
-            "no pattern file: pass --patterns FILE or set LEAK_PATTERNS_FILE".into(),
-        ));
-    };
-    let bytes = std::fs::read(&path)
-        .map_err(|e| ConfigError(format!("cannot read the pattern file: {e}")))?;
-    let text = String::from_utf8(bytes)
-        .map_err(|e| ConfigError(format!("cannot read the pattern file: {path}: {e}")))?;
-    parse_patterns(&text, &path)
+    load_patterns(path.as_deref(), list)?.ok_or_else(|| {
+        ConfigError("no pattern file: pass --patterns FILE or set LEAK_PATTERNS_FILE".into())
+    })
 }
 
 fn load_allow(
@@ -312,7 +310,11 @@ fn execute(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Res<i32> {
-    let rules = load_rules(cli.patterns.as_deref(), env_patterns)?;
+    let rules = load_rules(
+        cli.patterns.as_deref(),
+        cli.pattern_list.as_deref(),
+        env_patterns,
+    )?;
     let history_flag = match &cli.history {
         None => false,
         Some(None) => true,
