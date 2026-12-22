@@ -290,3 +290,78 @@ fn the_licence_part_still_reads_the_tree() {
     let report = repo.check(&[]);
     assert_eq!(report["parts"]["licence"]["status"], "pass", "{report}");
 }
+
+#[test]
+fn a_judged_finding_is_accepted_by_commit_path_and_kind() {
+    let repo = Repo::new();
+    repo.put("a", &format!("{}\n", value()));
+    let first = repo.commit("add");
+    let list = repo.tmp.path().join("accepted");
+    let allow = list.to_str().expect("utf-8").to_string();
+    let found = |entries: &str| {
+        fs::write(&list, entries).expect("list");
+        repo.found(&["--allow", &allow])
+    };
+    let entry = format!("@commit {first} a host a test machine\n");
+    assert!(found(&entry).is_empty());
+    // the wrong commit, path or kind accepts nothing and is itself reported
+    let other = repo.git(&["rev-parse", "HEAD~1"]);
+    for wrong in [
+        format!("@commit {other} a host a test machine\n"),
+        format!("@commit {first} b host a test machine\n"),
+        format!("@commit {first} a generic-secret a test machine\n"),
+    ] {
+        let findings = found(&wrong);
+        let mut kinds: Vec<&str> = findings.iter().map(|f| f.1.as_str()).collect();
+        kinds.sort_unstable();
+        assert_eq!(kinds, ["host", "stale-allow"], "{wrong} {findings:?}");
+        assert!(!format!("{findings:?}").contains(&value()), "{findings:?}");
+    }
+    // in the tree's own list, and with a later commit that only moves around the line
+    repo.put(".leak-allow", &entry);
+    repo.commit("accept it");
+    repo.put("a", &format!("# more\n{}\n", value()));
+    repo.commit("edit beside it");
+    assert!(repo.found(&[]).is_empty(), "{:?}", repo.found(&[]));
+}
+
+#[test]
+fn every_finding_of_a_history_can_be_named_by_an_entry() {
+    let repo = Repo::new();
+    repo.put(&format!("dir with blanks/{}", value()), "x\n");
+    repo.commit(&format!("add {}", value()));
+    repo.git(&["tag", "-a", "v1", "-m", &value()]);
+    repo.git(&["branch", &value()]);
+    let findings = repo.found(&[]);
+    assert_eq!(findings.len(), 4, "{findings:?}");
+    let entries: String = findings
+        .iter()
+        .map(|(path, kind, excerpt)| {
+            let commit = excerpt.split(':').next().expect("a commit");
+            format!("@commit {commit} \"{path}\" {kind} made up for this test\n")
+        })
+        .collect();
+    let list = repo.tmp.path().join("accepted");
+    fs::write(&list, &entries).expect("list");
+    let allow = list.to_str().expect("utf-8");
+    let left = repo.found(&["--allow", allow]);
+    assert!(left.is_empty(), "{left:?}\n{entries}");
+}
+
+#[test]
+fn an_entry_of_the_history_form_says_nothing_about_a_tree() {
+    let repo = Repo::new();
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    repo.put(
+        ".leak-allow",
+        &format!("@commit {head} a host a test machine\n"),
+    );
+    let patterns = repo.tmp.path().join("patterns");
+    fs::write(&patterns, "host zyxhost[0-9]+\n").expect("patterns");
+    let tree = report(&[
+        "--patterns",
+        patterns.to_str().expect("utf-8"),
+        repo.dir.to_str().expect("utf-8"),
+    ]);
+    assert!(found(&tree).is_empty(), "{tree}");
+}

@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
-use leakscan::history::{private_hits, Found};
+use leakscan::history::{private_hits, stale_entries, Found};
 use leakscan::pyish::Glob;
 use leakscan::rules::{parse_allow, parse_patterns, ConfigError, Res, ALLOW_FILE};
 use leakscan::scan::{mask_path, Finding};
@@ -278,7 +278,7 @@ fn read_whole(path: &str) -> bool {
     path == "REUSE.toml" || path == ALLOW_FILE || name == "Cargo.toml" || name.ends_with(".license")
 }
 
-/// The findings of one part; the excerpt starts with the oldest commit that has it.
+/// The open findings of one part; the excerpt starts with the oldest commit that has it.
 fn history_findings(found: &Found, part: Part) -> impl Iterator<Item = CheckFinding> + '_ {
     found.open().map(move |group| CheckFinding {
         path: group.path.clone(),
@@ -294,7 +294,7 @@ fn history_findings(found: &Found, part: Part) -> impl Iterator<Item = CheckFind
 pub fn check_history(repo: &str, rev: &str, opts: &CheckOptions) -> Res<CheckReport> {
     let entries = git_tree_heads(repo, rev, read_whole)?;
     let exclude = exclude_globs(opts);
-    let allow = load_allow(opts, &entries)?;
+    let mut allow = load_allow(opts, &entries)?;
     let rules = load_rules(opts)?;
     let refs = refs_within(repo, rev)?;
 
@@ -304,7 +304,7 @@ pub fn check_history(repo: &str, rev: &str, opts: &CheckOptions) -> Res<CheckRep
         if let Some(rules) = &rules {
             for hit in private_hits(item, rules, &exclude, false)? {
                 let shown = mask_path(item.path, rules, false)?;
-                private.add(item, hit, shown);
+                private.add(item, hit, shown, &mut allow);
             }
         }
         let excluded = !item.meta && exclude.iter().any(|g| glob_covers(g, item.path));
@@ -317,7 +317,7 @@ pub fn check_history(repo: &str, rev: &str, opts: &CheckOptions) -> Res<CheckRep
                 None => item.path.to_string(),
             };
             let found = Finding::new(&hit.path, hit.line, &hit.kind, &hit.excerpt);
-            secrets.add(item, found, shown);
+            secrets.add(item, found, shown, &mut allow);
         }
         Ok(())
     })?;
@@ -325,6 +325,24 @@ pub fn check_history(repo: &str, rev: &str, opts: &CheckOptions) -> Res<CheckRep
     let mut findings: Vec<CheckFinding> = history_findings(&private, Part::Private)
         .chain(history_findings(&secrets, Part::Secrets))
         .collect();
+
+    // an entry that accepted nothing is reported, unless its part was not looked at
+    let origin = opts.allow_file.as_deref().unwrap_or(ALLOW_FILE);
+    let is_private = |kind: &str| rules.as_ref().is_some_and(|r| r.has_kind(kind));
+    let judged = |kind: &str| rules.is_some() || secrets::is_secret_kind(kind) || is_private(kind);
+    for (kind, stale) in stale_entries(&allow, origin, judged) {
+        findings.push(CheckFinding {
+            path: stale.path,
+            line: stale.line,
+            part: if is_private(&kind) {
+                Part::Private
+            } else {
+                Part::Secrets
+            },
+            kind: stale.kind,
+            excerpt: stale.excerpt,
+        });
+    }
 
     findings.append(&mut licence::check_licence(
         &entries,

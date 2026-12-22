@@ -199,7 +199,7 @@ pub fn scan_entries(
         )?);
     }
     let mut kept = apply_allow(findings, allow);
-    for entry in allow.iter() {
+    for entry in allow.iter().filter(|e| e.commit.is_none()) {
         if !entry.used && (entry.kind == "*" || rules.has_kind(&entry.kind)) {
             kept.push(Finding::new(
                 allow_origin,
@@ -231,7 +231,8 @@ fn apply_allow(findings: Vec<Finding>, allow: &mut [AllowEntry]) -> Vec<Finding>
     let mut kept = Vec::new();
     for finding in findings {
         let mut allowed = false;
-        for entry in allow.iter_mut() {
+        // entries of the history form say nothing about a tree
+        for entry in allow.iter_mut().filter(|e| e.commit.is_none()) {
             if (entry.kind == "*" || entry.kind == finding.kind)
                 && entry.glob.matches(&finding.path)
             {

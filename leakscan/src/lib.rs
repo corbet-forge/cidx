@@ -25,6 +25,10 @@
 //! The allow-list is public text: name paths and kinds, never the private value itself. An
 //! entry that matches no finding is reported as `stale-allow`, so the list cannot rot.
 //!
+//! A judged finding of a history scan is accepted by an entry of its own form:
+//! `@commit <full commit id> <path> <kind> <reason>`, with the path as the finding shows it
+//! (`"quoted"` when it has blanks).
+//!
 //! Output: `path:line: kind: excerpt`, sorted, with every matched string replaced by `***`
 //! unless `--reveal` is given. Line 0 means the path itself matched.
 //!

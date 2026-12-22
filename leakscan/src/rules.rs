@@ -156,6 +156,9 @@ pub fn parse_patterns(text: &str, origin: &str) -> Res<Rules> {
 
 #[derive(Debug)]
 pub struct AllowEntry {
+    /// `Some` for an entry of the history form: it accepts one commit, path and kind, and `glob`
+    /// holds the path, taken as it stands.
+    pub commit: Option<String>,
     pub glob: Glob,
     pub kind: String,
     pub reason: String,
@@ -169,6 +172,10 @@ pub fn parse_allow(text: &str, origin: &str) -> Res<Vec<AllowEntry>> {
         let lineno = index + 1;
         let line = raw.trim_end_matches('\r');
         if pyish::strip(line).is_empty() || pyish::lstrip(line).starts_with('#') {
+            continue;
+        }
+        if pyish::split_ws(line, 1)[0] == "@commit" {
+            entries.push(parse_accept(line, origin, lineno)?);
             continue;
         }
         let parts = pyish::split_ws(line, 2);
@@ -190,6 +197,7 @@ pub fn parse_allow(text: &str, origin: &str) -> Res<Vec<AllowEntry>> {
             )));
         }
         entries.push(AllowEntry {
+            commit: None,
             glob: Glob::new(glob),
             kind: kind.to_string(),
             reason: reason.to_string(),
@@ -198,4 +206,50 @@ pub fn parse_allow(text: &str, origin: &str) -> Res<Vec<AllowEntry>> {
         });
     }
     Ok(entries)
+}
+
+/// `@commit <full commit id> <path> <kind> <reason>`.
+fn parse_accept(line: &str, origin: &str, lineno: usize) -> Res<AllowEntry> {
+    let bad = || {
+        ConfigError(format!(
+            "{origin}:{lineno}: expected '@commit <full commit id> <path> <kind> <reason>'"
+        ))
+    };
+    let parts = pyish::split_ws(line, 2);
+    let [_, commit, rest] = parts[..] else {
+        return Err(bad());
+    };
+    if !matches!(commit.len(), 40 | 64)
+        || !commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(bad());
+    }
+    let rest = pyish::lstrip(rest);
+    let (path, rest) = match rest.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"').ok_or_else(bad)?,
+        None => rest.split_once(char::is_whitespace).ok_or_else(bad)?,
+    };
+    let parts = pyish::split_ws(pyish::lstrip(rest), 1);
+    let [kind, reason] = parts[..] else {
+        return Err(bad());
+    };
+    if !is_kind(kind) {
+        return Err(bad());
+    }
+    let reason = pyish::strip(reason);
+    if reason.chars().count() < MIN_REASON {
+        return Err(ConfigError(format!(
+            "{origin}:{lineno}: the reason is too short to be one"
+        )));
+    }
+    Ok(AllowEntry {
+        commit: Some(commit.to_string()),
+        glob: Glob::new(path),
+        kind: kind.to_string(),
+        reason: reason.to_string(),
+        lineno,
+        used: false,
+    })
 }

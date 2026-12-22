@@ -127,7 +127,7 @@ fn masked_excerpt(line: &str, spans: &[(usize, usize)]) -> String {
 fn allow_matches(allow: &[AllowEntry], path: &str, kind: &str) -> bool {
     allow
         .iter()
-        .any(|e| (e.kind == "*" || e.kind == kind) && e.glob.matches(path))
+        .any(|e| e.commit.is_none() && (e.kind == "*" || e.kind == kind) && e.glob.matches(path))
 }
 
 fn secret_file_name(path: &str) -> bool {
@@ -437,6 +437,18 @@ pub fn history_hits(item: &Item<'_>, allow: &[AllowEntry]) -> Vec<CheckFinding> 
             scan_line(item.path, number, text, inline_ok, allow)
         }
     }
+}
+
+/// Whether `kind` is one the secret rules can report.
+pub fn is_secret_kind(kind: &str) -> bool {
+    let r = rules();
+    r.strict.iter().chain(&r.token).any(|(k, _)| *k == kind)
+        || [
+            "generic-secret",
+            "secret-file-name",
+            "unencrypted-secrets-yaml",
+        ]
+        .contains(&kind)
 }
 
 #[cfg(test)]

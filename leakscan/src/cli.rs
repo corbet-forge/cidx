@@ -171,6 +171,30 @@ fn scan_one(opts: &Opts, rules: &Rules, entries: Vec<Entry>) -> Res<Scanned> {
     Ok(Scanned { scanned, findings })
 }
 
+/// The history report of one repository, with the allow-list of its revision.
+fn history_of(repo: &str, opts: &Opts, rules: &Rules) -> Res<Value> {
+    let tree_text = crate::source::git(repo, &["show", &format!("{}:{ALLOW_FILE}", opts.rev)])?;
+    let tree_text = tree_text
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&tree_text.stdout).into_owned());
+    let (mut allow, origin) = load_allow(opts.allow.as_deref(), opts.no_allow, tree_text)?;
+    scan_history(
+        repo,
+        &opts.rev,
+        rules,
+        &opts.exclude,
+        &mut allow,
+        &origin,
+        opts.reveal,
+    )
+}
+
+fn has_findings(history: &Value) -> bool {
+    history["kinds"].as_object().is_some_and(|k| !k.is_empty())
+        || history.get("stale_allow").is_some()
+}
+
 fn summarise(findings: &[Finding]) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for finding in findings {
@@ -216,8 +240,8 @@ fn sweep(parent: &str, history: bool, opts: &Opts, rules: &Rules, out: &mut dyn 
             continue;
         }
         if history {
-            let hist = scan_history(&repo, &opts.rev, rules, &opts.exclude, opts.reveal)?;
-            let hits = hist["kinds"].as_object().is_some_and(|k| !k.is_empty());
+            let hist = history_of(&repo, opts, rules)?;
+            let hits = has_findings(&hist);
             let mut row = Map::new();
             row.insert("repo".into(), json!(name));
             if let Value::Object(map) = hist {
@@ -333,7 +357,7 @@ fn execute(
         let Some(repo) = repo else {
             return Err(ConfigError("--history needs a repository".into()));
         };
-        let hist = scan_history(&repo, &opts.rev, &rules, &opts.exclude, opts.reveal)?;
+        let hist = history_of(&repo, &opts, &rules)?;
         let kinds = hist["kinds"].as_object().cloned().unwrap_or_default();
         if opts.json {
             emit_json(out, &hist);
@@ -363,8 +387,11 @@ fn execute(
                     row["last"]["date"].as_str().unwrap_or(""),
                 );
             }
+            for stale in hist["stale_allow"].as_array().into_iter().flatten() {
+                let _ = writeln!(out, "{}", stale.as_str().unwrap_or(""));
+            }
         }
-        return Ok(i32::from(!kinds.is_empty()));
+        return Ok(i32::from(has_findings(&hist)));
     }
     let root = cli.root.clone().filter(|r| !r.is_empty());
     let git = cli.git.clone().filter(|g| !g.is_empty());

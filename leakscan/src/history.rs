@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! History: the private values in everything a revision and its branches and tags publish (see
-//! [`crate::walk`]).
+//! [`crate::walk`]), and the judged findings that are accepted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -8,7 +8,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use serde_json::{json, Map, Value};
 
 use crate::pyish::Glob;
-use crate::rules::{Res, Rules};
+use crate::rules::{AllowEntry, Res, Rules};
 use crate::scan::{is_ignored, mask_path, scan_path_name, scan_text, Finding};
 use crate::walk::{refs_within, walk, Item, What};
 
@@ -57,9 +57,10 @@ pub struct Group {
     pub line: usize,
     oldest: usize,
     pub occurrences: Vec<Occurrence>,
+    accepted: bool,
 }
 
-/// The findings of a walk.
+/// The findings of a walk, less the accepted ones.
 #[derive(Debug, Default)]
 pub struct Found {
     groups: BTreeMap<(String, String, u64), Group>,
@@ -68,8 +69,25 @@ pub struct Found {
 }
 
 impl Found {
-    /// Takes one finding of `item`. `shown` is the path as it may be printed.
-    pub fn add(&mut self, item: &Item<'_>, found: Finding, shown: String) {
+    /// Takes one finding of `item`. `shown` is the path as it may be printed. An entry of
+    /// `allow` that names this commit, path and kind accepts the finding.
+    pub fn add(
+        &mut self,
+        item: &Item<'_>,
+        found: Finding,
+        shown: String,
+        allow: &mut [AllowEntry],
+    ) {
+        let mut accepted = false;
+        for entry in allow.iter_mut() {
+            if entry.commit.as_deref() == Some(item.commit)
+                && entry.kind == found.kind
+                && (entry.glob.raw() == item.path || entry.glob.raw() == shown)
+            {
+                entry.used = true;
+                accepted = true;
+            }
+        }
         let mut text = DefaultHasher::new();
         match item.what {
             What::Path => item.path.hash(&mut text),
@@ -89,7 +107,9 @@ impl Found {
             line: 0,
             oldest: 0,
             occurrences: Vec::new(),
+            accepted: false,
         });
+        group.accepted |= accepted;
         if group.commit.is_empty() || item.index > group.oldest {
             group.oldest = item.index;
             group.commit = item.commit.to_string();
@@ -103,9 +123,9 @@ impl Found {
         });
     }
 
-    /// The findings, by kind, path and text.
+    /// The findings nobody accepted.
     pub fn open(&self) -> impl Iterator<Item = &Group> {
-        self.groups.values()
+        self.groups.values().filter(|g| !g.accepted)
     }
 
     /// The commit at a position and its date.
@@ -114,6 +134,33 @@ impl Found {
             .get(&index)
             .map_or(("", ""), |(id, date)| (id, date))
     }
+}
+
+/// The entries of the history form that accepted nothing, of the kinds that `judged` says were
+/// looked for.
+pub fn stale_entries(
+    allow: &[AllowEntry],
+    origin: &str,
+    judged: impl Fn(&str) -> bool,
+) -> Vec<(String, Finding)> {
+    allow
+        .iter()
+        .filter(|e| !e.used && judged(&e.kind))
+        .filter_map(|e| {
+            let commit = e.commit.as_deref()?;
+            let found = Finding::new(
+                origin,
+                e.lineno,
+                "stale-allow",
+                &format!(
+                    "@commit {commit} {} {}: the entry matches no finding",
+                    e.glob.raw(),
+                    e.kind
+                ),
+            );
+            Some((e.kind.clone(), found))
+        })
+        .collect()
 }
 
 fn kinds(found: &Found, rules: &Rules, reveal: bool) -> Res<Map<String, Value>> {
@@ -156,12 +203,15 @@ fn kinds(found: &Found, rules: &Rules, reveal: bool) -> Res<Map<String, Value>> 
     Ok(out)
 }
 
-/// The report of `rev` and of the branches and tags within it.
+/// The report of `rev` and of the branches and tags within it. `allow` entries of the history
+/// form accept findings; those that accept nothing are listed under `stale_allow`.
 pub fn scan_history(
     repo: &str,
     rev: &str,
     rules: &Rules,
     extra_ignore: &[Glob],
+    allow: &mut [AllowEntry],
+    allow_origin: &str,
     reveal: bool,
 ) -> Res<Value> {
     let refs = refs_within(repo, rev)?;
@@ -169,7 +219,7 @@ pub fn scan_history(
     let commits = walk(repo, rev, &refs, &mut |item| {
         for hit in private_hits(item, rules, extra_ignore, reveal)? {
             let shown = mask_path(item.path, rules, reveal)?;
-            found.add(item, hit, shown);
+            found.add(item, hit, shown, allow);
         }
         Ok(())
     })?;
@@ -177,9 +227,14 @@ pub fn scan_history(
         .open()
         .flat_map(|g| g.occurrences.iter().map(|o| o.index))
         .collect();
-    Ok(json!({
+    let mut report = json!({
         "commits": commits,
         "commits_with_hits": hit_commits.len(),
         "kinds": kinds(&found, rules, reveal)?,
-    }))
+    });
+    let stale = stale_entries(allow, allow_origin, |kind| rules.has_kind(kind));
+    if !stale.is_empty() {
+        report["stale_allow"] = stale.iter().map(|(_, found)| found.render()).collect();
+    }
+    Ok(report)
 }
