@@ -76,9 +76,21 @@ pub fn translate(ere: &str) -> Result<String, String> {
     let n = chars.len();
     let mut out = String::new();
     let mut i = 0;
+    // whether the last thing was a quantifier: a second one right after it has another meaning to
+    // the engine (`x+?` is "as few as possible", to grep and awk it is "optional")
+    let mut quantified = false;
     while i < n {
         let c = chars[i];
         i += 1;
+        let quantifier =
+            matches!(c, '*' | '+' | '?') || (c == '{' && is_interval(&chars, i - 1).is_some());
+        if quantifier && quantified {
+            return Err("a quantifier right after a quantifier is not supported in a guard pattern (write the group out)".to_string());
+        }
+        quantified = quantifier;
+        if c == '(' && chars.get(i) == Some(&'?') {
+            return Err("`(?` is not part of an extended expression".to_string());
+        }
         match c {
             '\\' => {
                 if i < n {
@@ -202,6 +214,26 @@ mod tests {
         }
         // an escaped punctuation character is still the character
         assert!(compile(r"a\.b\/c\+\[").unwrap().is_match("a.b/c+["));
+    }
+
+    #[test]
+    fn a_stacked_quantifier_is_an_error() {
+        for bad in [
+            "a+?",
+            "a*?",
+            "a??",
+            "a{2}?",
+            "a?+",
+            "a**",
+            "a{1,2}{2}",
+            "(?i)a",
+            "x(?:a)",
+        ] {
+            assert!(compile(bad).is_err(), "{bad}");
+        }
+        for good in [r"(a+)?", r"a\+?", r"[*+?]+", r"a{2}(b)?", r"\(?"] {
+            assert!(compile(good).is_ok(), "{good}");
+        }
     }
 
     #[test]

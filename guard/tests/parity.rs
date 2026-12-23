@@ -168,3 +168,21 @@ fn unicode_spaces_count_in_the_keyword_rule_and_after_a_secret_kind() {
         o.stderr
     );
 }
+
+/// `ab+?c` is "a, then b one or more times or not at all, then c" to grep and awk, and "a, one or
+/// more b as few as possible, c" to the program's engine; `(?i)` is an error to grep and a flag
+/// to the engine. A pattern that would change its meaning refuses the push instead.
+#[test]
+fn a_stacked_quantifier_refuses_the_push() {
+    for rule in ["qqq-ab+?c", "qqq-b*?c", "qqq-b{2}?c", "qqq-b?+c", "(?i)qqq"] {
+        let f = Forge::new();
+        let c = f.commit(&f.base, "x", &[("a.txt", "qqq-ac")]);
+        f.edit_policy(
+            "aws-key token (AKIA|ASIA)[0-9A-Z]{16}",
+            &format!("aws-key token {rule}"),
+        );
+        let o = f.hook("secret-scan", &c, "refs/heads/main");
+        assert_eq!(o.code, 1, "{rule}: {}", o.stderr);
+        assert!(o.stderr.contains("could not run"), "{rule}: {}", o.stderr);
+    }
+}
