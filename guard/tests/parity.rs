@@ -186,3 +186,34 @@ fn a_stacked_quantifier_refuses_the_push() {
         assert!(o.stderr.contains("could not run"), "{rule}: {}", o.stderr);
     }
 }
+
+/// The forge's awk ended a record at a NUL byte (git shows such a file as text when the NUL comes
+/// after its first 8000 bytes): a marker or `ENC[` behind one was never seen, and only the part
+/// before it counted toward the length of a keyword line.
+#[test]
+fn nothing_behind_a_nul_byte_waives_a_finding() {
+    let f = Forge::new();
+    let filler = "word\n".repeat(2000);
+    let token = fake_token();
+    let keyword = ["pass", "word: Zq8xK2mPv9", "LrT4wYh7Nc"].concat();
+    let marker = ["push-guard", ": allow"].concat();
+    let content = format!(
+        "{filler}{token}\0 # {marker} x\n{keyword}\0{}\n",
+        "y".repeat(600)
+    );
+    let yaml = format!("{}data: 1\0 ENC[x]", "a: 1\n".repeat(2000));
+    let c = f.commit(
+        &f.base,
+        "x",
+        &[("a.txt", &content), ("secrets.yaml", &yaml)],
+    );
+    let o = f.hook("secret-scan", &c, "refs/heads/main");
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    for found in [
+        "[aws-key] a.txt:2001",
+        "[generic-secret] a.txt:2002",
+        "[unencrypted-secrets-yaml] secrets.yaml:1",
+    ] {
+        assert!(o.stderr.contains(found), "{found}: {}", o.stderr);
+    }
+}

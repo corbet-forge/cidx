@@ -416,40 +416,28 @@ impl Awk<'_> {
         }
         if let Some(added) = line.strip_prefix('+') {
             self.lineno += 1;
-            if (s.kind_other.is_match(added) && !s.kind_secret.is_match(added))
-                || added.contains("ENC[")
-                || s.kind_declares.is_match(added)
+            // the shell hook's awk ended a record at a NUL: what follows one never waived a
+            // finding or vouched for a secrets file
+            let head = added.split('\0').next().unwrap_or_default();
+            if (s.kind_other.is_match(head) && !s.kind_secret.is_match(head))
+                || head.contains("ENC[")
+                || s.kind_declares.is_match(head)
             {
                 self.enc = true;
             }
-            let ok = added.contains(cfg.marker.as_str()) || self.prev.contains(cfg.marker.as_str());
-            self.prev = added.to_string();
+            let ok = head.contains(cfg.marker.as_str()) || self.prev.contains(cfg.marker.as_str());
+            self.prev = head.to_string();
             if ok {
                 return;
             }
             let low = added.to_ascii_lowercase();
             for r in &cfg.rules {
                 if r.cls == "generic" {
-                    if self.fix || added.chars().count() > 500 {
+                    // each part between NULs by itself, with its own length
+                    if self.fix || !low.split('\0').any(|part| assigns_secret(&r.rx, part, s)) {
                         continue;
                     }
-                    let Some(m) = r.rx.find(&low) else { continue };
-                    let mut v = m.as_str().to_string();
-                    v = s.strip_head.replace(&v, "").into_owned();
-                    v = s.strip_prefix.replace(&v, "").into_owned();
-                    // needs >= 10 distinct characters and a digit; not SealedSecret ciphertext
-                    // (AgB...); not a kebab-case resource name (secretName: my-app-tls); not a
-                    // dotted code expression (c.env.k9_signing_secret,)
-                    let distinct = v.chars().collect::<HashSet<_>>().len();
-                    if distinct < 10
-                        || !s.has_digit.is_match(&v)
-                        || s.sealed.is_match(&v)
-                        || s.kebab.is_match(&v)
-                        || s.dotted.is_match(&v)
-                    {
-                        continue;
-                    }
-                } else if !r.rx.is_match(added) {
+                } else if !r.rx.is_match(added) && !added.split('\0').any(|p| r.rx.is_match(p)) {
                     continue;
                 }
                 if self.allow.allowed(&self.file, &r.id, &r.cls) {
@@ -460,6 +448,26 @@ impl Awk<'_> {
             }
         }
     }
+}
+
+/// Whether the keyword rule finds a secret in this lower-cased line: a line of at most 500
+/// characters whose first match carries a value of >= 10 distinct characters with a digit; not
+/// SealedSecret ciphertext (AgB...); not a kebab-case resource name (secretName: my-app-tls); not a
+/// dotted code expression (c.env.k9_signing_secret,).
+fn assigns_secret(rx: &Regex, line: &str, s: &Shapes) -> bool {
+    if line.chars().count() > 500 {
+        return false;
+    }
+    let Some(m) = rx.find(line) else {
+        return false;
+    };
+    let v = s.strip_head.replace(m.as_str(), "");
+    let v = s.strip_prefix.replace(&v, "");
+    v.chars().collect::<HashSet<_>>().len() >= 10
+        && s.has_digit.is_match(&v)
+        && !s.sealed.is_match(&v)
+        && !s.kebab.is_match(&v)
+        && !s.dotted.is_match(&v)
 }
 
 /// Scan the diff of one push once. `known` = blob ids that count as already on the forge.
