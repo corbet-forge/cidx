@@ -69,12 +69,15 @@ pub fn run(stdin: &str) -> i32 {
         if !input.ends_with('\n') {
             input.push('\n');
         }
+        // one record per commit, ended by a NUL: the one byte no message can hold in git's output,
+        // so no byte of a message can cut a record and hide what follows it
         let Some(mut child) = git::spawn_with_input(
             &[
                 "log",
+                "-z",
                 "--no-walk=unsorted",
                 "--stdin",
-                "--format=%x01%H%x02%an <%ae>%n%cn <%ce>%n%B",
+                "--format=%H%n%an <%ae>%n%cn <%ce>%n%B",
             ],
             input,
         ) else {
@@ -90,8 +93,8 @@ pub fn run(stdin: &str) -> i32 {
             return git_failed(&format!("reading the new commits of {}", update.name));
         }
         let text = String::from_utf8_lossy(&raw).into_owned();
-        for chunk in text.split('\u{1}').filter(|c| !c.is_empty()) {
-            let (sha, body) = chunk.split_once('\u{2}').unwrap_or((chunk, ""));
+        for record in text.split('\0').filter(|r| !r.is_empty()) {
+            let (sha, body) = record.split_once('\n').unwrap_or((record, ""));
             if body.lines().any(|line| pat.is_match(line)) {
                 eprintln!(
                     "REJECTED {sha}: AI attribution (Co-Authored-By AI, Claude-Session, Generated with Claude, noreply@anthropic.com) is not allowed outside AI branches (claude-*, chatgpt-*, codex-*, copilot/*, ...)."
