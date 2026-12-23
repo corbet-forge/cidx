@@ -180,7 +180,9 @@ fn glob(g: &str) -> Regex {
         } else if c == '*' {
             r.push_str("[^/]*");
         } else if c == '?' {
-            r.push_str("[^/]");
+            // one ASCII character: over HTTP the shell hook's awk counted bytes, so `?` never
+            // waived a name with a longer character in that place
+            r.push_str(r"[^/\x{80}-\x{10FFFF}]");
         } else {
             r.push_str(&regex::escape(&c.to_string()));
         }
@@ -778,6 +780,7 @@ mod tests {
         assert!(!glob("app/*.txt").is_match("app/x/a.txt"));
         assert!(glob("app/**").is_match("app/x/y"));
         assert!(glob("a?c").is_match("abc") && !glob("a?c").is_match("a/c"));
+        assert!(!glob("a?c").is_match("a\u{e9}c") && glob("a*c").is_match("a\u{e9}c"));
         assert!(glob("cfg/.env").is_match("cfg/.env") && !glob("cfg/.env").is_match("cfg/xenv"));
     }
 
