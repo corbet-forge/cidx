@@ -28,6 +28,14 @@ pub fn stdout(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// stdout of a successful run that reads `input` on its standard input, or None.
+pub fn stdout_with_input(args: &[&str], input: String) -> Option<String> {
+    let out = spawn_with_input(args, input)?.wait_with_output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// `git rev-parse -q --verify "<oid>^{commit}"`
 pub fn verify_commit(oid: &str) -> Option<String> {
     let spec = format!("{oid}^{{commit}}");

@@ -34,16 +34,19 @@ pub fn run(stdin: &str) -> i32 {
     // refs that are not AI branches: commits reachable from them are already checked
     let Some(refs) = git::stdout(&[
         "for-each-ref",
-        "--format=%(refname)",
+        "--format=%(objectname) %(refname)",
         "refs/heads",
         "refs/tags",
     ]) else {
         return git_failed("listing the refs");
     };
-    let base_refs: Vec<String> = refs
+    // what those refs hold, for git's standard input and by object id: a ref name is bytes that
+    // need not be text, and many refs are longer than a command line may be
+    let known: String = refs
         .lines()
-        .filter(|r| !branch.is_match(r))
-        .map(str::to_string)
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(_, name)| !branch.is_match(name))
+        .map(|(oid, _)| format!("^{oid}\n"))
         .collect();
     for update in read_updates(stdin) {
         if update.new == ZERO {
@@ -57,9 +60,8 @@ pub fn run(stdin: &str) -> i32 {
         }
         // commits new to the non-AI refs (an AI branch being merged counts as new); every one is
         // read, however many there are: a push too big to judge would otherwise pass unchecked
-        let mut args: Vec<&str> = vec!["rev-list", update.new.as_str(), "--not"];
-        args.extend(base_refs.iter().map(String::as_str));
-        let Some(listed) = git::stdout(&args) else {
+        let wanted = format!("{}\n{known}", update.new);
+        let Some(listed) = git::stdout_with_input(&["rev-list", "--stdin"], wanted) else {
             return git_failed(&format!("listing the new commits of {}", update.name));
         };
         if listed.trim().is_empty() {
