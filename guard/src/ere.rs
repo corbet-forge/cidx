@@ -6,6 +6,13 @@
 
 use regex::Regex;
 
+/// The spaces outside ASCII that `[[:space:]]` holds for the forge's grep and awk in a UTF-8 locale
+/// (musl's `iswspace`: not the no-break spaces); the engine's class holds ASCII only. They are added
+/// where the class is asked FOR and not where it is excluded, so a pattern matches at least what it
+/// matched in either locale.
+const UNICODE_SPACES: &str =
+    r"\x{85}\x{2000}-\x{2006}\x{2008}-\x{200a}\x{2028}\x{2029}\x{205f}\x{3000}";
+
 pub fn compile(ere: &str) -> Result<Regex, String> {
     Regex::new(&translate(ere)?).map_err(|e| {
         format!(
@@ -111,6 +118,9 @@ pub fn translate(ere: &str) -> Result<String, String> {
                         if k + 1 < n && kind == ':' {
                             let name: String = chars[j + 2..k].iter().collect();
                             body.push_str(&format!("[:{name}:]"));
+                            if name == "space" && !negate {
+                                body.push_str(UNICODE_SPACES);
+                            }
                             j = k + 2;
                             continue;
                         }
@@ -167,6 +177,17 @@ mod tests {
         assert!(re.is_match("]x") && re.is_match("[x"));
         let re = compile(r"/(\.env(\.[^/]*)?|[^/]*\.(p12|pfx))$").unwrap();
         assert!(re.is_match("/a/.env.prod") && re.is_match("/x.p12") && !re.is_match("/a/env"));
+    }
+
+    #[test]
+    fn a_space_class_holds_the_unicode_spaces_where_it_is_asked_for() {
+        let wanted = compile("a[[:space:]]b").unwrap();
+        for s in [' ', '\t', '\u{85}', '\u{2003}', '\u{2028}', '\u{3000}'] {
+            assert!(wanted.is_match(&format!("a{s}b")), "{s:?}");
+        }
+        assert!(!wanted.is_match("a\u{a0}b"));
+        // excluded: no narrower than the byte locale, where these are no spaces
+        assert!(compile("a[^[:space:]]b").unwrap().is_match("a\u{3000}b"));
     }
 
     #[test]

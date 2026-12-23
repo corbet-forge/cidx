@@ -274,10 +274,12 @@ struct Shapes {
 
 fn shapes() -> Shapes {
     let r = |s: &str| Regex::new(s).expect("a fixed expression");
+    // the two where a space MORE means a finding more: with the Unicode spaces, as the rules have them
+    let wide = |s: &str| ere::compile(s).expect("a fixed expression");
     Shapes {
         hunk_plus: r(r"\+[0-9]+"),
         kind_other: r(r"^kind:[[:space:]]*[A-Za-z]"),
-        kind_secret: r(r"^kind:[[:space:]]*Secret[[:space:]]*$"),
+        kind_secret: wide(r"^kind:[[:space:]]*Secret[[:space:]]*$"),
         kind_declares: r(
             r"^[[:space:]]*(kind:[[:space:]]*(SealedSecret|ExternalSecret|ClusterExternalSecret|SecretStore|ClusterSecretStore|ksops|KSOPS|ViaductSecret)|encryptedData:|sops:)",
         ),
@@ -287,7 +289,7 @@ fn shapes() -> Shapes {
         dotted: r(r"^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)+[,;)]*$"),
         has_digit: r("[0-9]"),
         strip_head: r(r"^[^:=]*[:=]"),
-        strip_prefix: r(r"^[[:space:]]*[^a-z0-9$<{(+/_.[:space:]-]?"),
+        strip_prefix: wide(r"^[[:space:]]*[^a-z0-9$<{(+/_.[:space:]-]?"),
     }
 }
 

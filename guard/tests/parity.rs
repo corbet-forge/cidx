@@ -135,3 +135,36 @@ fn a_moved_line_with_a_carriage_return_waives_nothing() {
     fs::write(&list, format!("org/repo org/src {c}\n")).unwrap();
     assert_eq!(f.hook("secret-scan", &c, "refs/heads/main").code, 0);
 }
+
+#[test]
+fn a_unicode_space_before_an_attribution_line_counts_as_space() {
+    let f = Forge::new();
+    for space in ['\u{85}', '\u{2003}', '\u{2028}', '\u{205f}', '\u{3000}'] {
+        let c = commit_with_message(&f, &format!("work\n\n{space}{}\n", trailer()));
+        let o = f.hook("ai-attribution", &c, "refs/heads/main");
+        assert_eq!(o.code, 1, "{space:?}: {}", o.stderr);
+    }
+}
+
+#[test]
+fn unicode_spaces_count_in_the_keyword_rule_and_after_a_secret_kind() {
+    let f = Forge::new();
+    let line = ["pass", "word\u{3000}=\u{2003}", "Zq8xK2mPv9", "LrT4wYh7Nc"].concat();
+    let c = f.commit(
+        &f.base,
+        "x",
+        &[("a.txt", &line), ("secrets.yaml", "kind: Secret\u{3000}")],
+    );
+    let o = f.hook("secret-scan", &c, "refs/heads/main");
+    assert!(
+        o.stderr.contains("[generic-secret] a.txt:1"),
+        "{}",
+        o.stderr
+    );
+    assert!(
+        o.stderr
+            .contains("[unencrypted-secrets-yaml] secrets.yaml:1"),
+        "{}",
+        o.stderr
+    );
+}
