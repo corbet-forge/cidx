@@ -195,14 +195,20 @@ struct Allow {
     globs: Vec<(Regex, String)>,
 }
 
+/// The fields of a line of the allow or moved list, as the forge's awk split them: at blanks and
+/// tabs only. A carriage return or a no-break space is part of a field, so it waives nothing.
+fn fields(line: &str) -> impl Iterator<Item = &str> {
+    line.split([' ', '\t']).filter(|f| !f.is_empty())
+}
+
 impl Allow {
     fn parse(text: &str) -> Allow {
         let mut globs = Vec::new();
-        for line in text.lines() {
+        for line in text.split('\n') {
             if line.starts_with('#') {
                 continue;
             }
-            let mut f = line.split_whitespace();
+            let mut f = fields(line);
             if let Some(g) = f.next() {
                 globs.push((glob(g), f.next().unwrap_or("").to_string()));
             }
@@ -546,7 +552,8 @@ fn scan_push(stdin: &str) -> Result<bool, Fault> {
         Ok(t) => t,
         Err(_) => return fault(format!("{} is missing or unreadable", cfg.allow_sha_file)),
     };
-    let declared: HashSet<&str> = allow_sha.lines().collect();
+    // a declared commit is one whole line, byte for byte
+    let declared: HashSet<&str> = allow_sha.split('\n').collect();
     let moved_file = "moved-from.list";
     // the repositories directory (owner/repo.git below it); the hook runs inside <root>/<owner>/<repo>.git
     let root = std::env::var("GUARD_REPO_ROOT")
@@ -596,8 +603,8 @@ fn scan_push(stdin: &str) -> Result<bool, Fault> {
             if let Ok(list) = std::fs::read_to_string(format!("{gd}/{moved_file}")) {
                 let mut known = HashSet::new();
                 let mut listed = 0usize;
-                for line in list.lines() {
-                    let f: Vec<&str> = line.split_whitespace().collect();
+                for line in list.split('\n') {
+                    let f: Vec<&str> = fields(line).collect();
                     if f.len() != 3 || f[0] != repo_lc || f[1] == repo_lc {
                         continue;
                     }

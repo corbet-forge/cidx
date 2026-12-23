@@ -75,3 +75,63 @@ fn very_many_refs_do_not_stop_the_check() {
     let o = f.hook("ai-attribution", &marked, "refs/heads/topic");
     assert_eq!(o.code, 1, "{}", o.stderr);
 }
+
+fn refused_with_allow(allow: &str) {
+    let f = Forge::new();
+    let token = fake_token();
+    let c = f.commit(
+        &f.base,
+        "x",
+        &[(".push-guard-allow", allow), ("a.txt", &token)],
+    );
+    let o = f.hook("secret-scan", &c, "refs/heads/main");
+    assert_eq!(o.code, 1, "{allow:?}: {}", o.stderr);
+}
+
+#[test]
+fn an_allow_line_splits_on_blanks_and_tabs_only() {
+    refused_with_allow("a.txt\r");
+    refused_with_allow("a.txt aws-key\r");
+    refused_with_allow("a.txt\u{a0}aws-key");
+    refused_with_allow("*.txt\u{3000}aws-key");
+}
+
+#[test]
+fn a_declared_commit_is_one_whole_line() {
+    let f = Forge::new();
+    let c = f.commit(&f.base, "x", &[("a.txt", &fake_token())]);
+    let list = f.guard.join("secret-scan-allow.list");
+    for text in [format!("{c}\r\n"), format!("{c} \n"), format!(" {c}\n")] {
+        fs::write(&list, &text).unwrap();
+        let o = f.hook("secret-scan", &c, "refs/heads/main");
+        assert_eq!(o.code, 1, "{text:?}: {}", o.stderr);
+    }
+    fs::write(&list, format!("# declared\n{c}\n")).unwrap();
+    assert_eq!(f.hook("secret-scan", &c, "refs/heads/main").code, 0);
+}
+
+#[test]
+fn a_moved_line_with_a_carriage_return_waives_nothing() {
+    let f = Forge::new();
+    let token = fake_token();
+    let c = f.commit(&f.base, "x", &[("a.txt", &token)]);
+    let source = f.bare.parent().unwrap().join("src.git");
+    git(
+        f.tmp.path(),
+        &["init", "-q", "--bare", source.to_str().unwrap()],
+    );
+    git(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            source.to_str().unwrap(),
+            &format!("{c}:refs/heads/main"),
+        ],
+    );
+    let list = f.guard.join("moved-from.list");
+    fs::write(&list, format!("org/repo org/src {c}\r\n")).unwrap();
+    assert_eq!(f.hook("secret-scan", &c, "refs/heads/main").code, 1);
+    fs::write(&list, format!("org/repo org/src {c}\n")).unwrap();
+    assert_eq!(f.hook("secret-scan", &c, "refs/heads/main").code, 0);
+}
