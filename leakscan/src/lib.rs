@@ -29,6 +29,10 @@
 //! `@commit <full commit id> <path> <kind> <reason>`, with the path as the finding shows it
 //! (`"quoted"` when it has blanks).
 //!
+//! A binary file (a NUL byte in its first 8000) is read by its readable strings, each as a line: runs of 4 bytes or more
+//! without control bytes and within UTF-8, in a tree and in a history. What it holds compressed, encrypted or as UTF-16
+//! is not read.
+//!
 //! Output: `path:line: kind: excerpt`, sorted, with every matched string replaced by `***`
 //! unless `--reveal` is given. Line 0 means the path itself matched.
 //!

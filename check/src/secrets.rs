@@ -19,7 +19,7 @@ use std::sync::OnceLock as StdOnceLock;
 
 use leakscan::pyish::Glob;
 use leakscan::rules::AllowEntry;
-use leakscan::scan::{is_binary, MASK};
+use leakscan::scan::{is_binary, readable, MASK};
 use leakscan::source::Entry;
 use leakscan::walk::{Item, What};
 use regex::Regex;
@@ -401,10 +401,11 @@ pub fn scan_entries(
                 });
             }
         }
-        if is_binary(data) {
-            continue;
-        }
-        let text = String::from_utf8_lossy(data).into_owned();
+        let text = if is_binary(data) {
+            readable(data).collect::<Vec<_>>().join("\n")
+        } else {
+            String::from_utf8_lossy(data).into_owned()
+        };
         out.extend(scan_text(path, &text, allow));
     }
     out.sort();

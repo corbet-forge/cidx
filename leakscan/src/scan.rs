@@ -292,6 +292,17 @@ pub fn is_binary(data: &[u8]) -> bool {
     data.iter().take(BINARY_PROBE).any(|&b| b == 0)
 }
 
+/// The shortest run of a binary file that is read as text.
+const READABLE: usize = 4;
+
+/// The readable strings of binary data, as strings(1) finds them but with UTF-8 text kept whole: the runs of at least
+/// `READABLE` bytes that hold no control byte (a tab is none) and no byte outside UTF-8.
+pub fn readable(data: &[u8]) -> impl Iterator<Item = &str> {
+    data.split(|&b| b != b'\t' && b.is_ascii_control())
+        .flat_map(|run| run.utf8_chunks().map(|chunk| chunk.valid()))
+        .filter(|text| text.len() >= READABLE)
+}
+
 /// Scan (path, content) pairs. Returns (findings, files scanned).
 pub fn scan_entries(
     entries: &[(String, Vec<u8>)],
@@ -309,15 +320,12 @@ pub fn scan_entries(
         }
         scanned += 1;
         findings.extend(scan_path_name(path, rules, reveal)?);
-        if is_binary(data) {
-            continue;
-        }
-        findings.extend(scan_text(
-            path,
-            &String::from_utf8_lossy(data),
-            rules,
-            reveal,
-        )?);
+        let text = if is_binary(data) {
+            readable(data).collect::<Vec<_>>().join("\n").into()
+        } else {
+            String::from_utf8_lossy(data)
+        };
+        findings.extend(scan_text(path, &text, rules, reveal)?);
     }
     let mut kept = apply_allow(findings, allow);
     for entry in allow.iter().filter(|e| e.commit.is_none()) {

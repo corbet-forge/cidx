@@ -203,10 +203,12 @@ fn test_output_is_sorted_and_deterministic() {
 }
 
 #[test]
-fn test_binary_file_is_skipped() {
+fn test_readable_strings_of_a_binary_file_are_scanned() {
     let f = Fixture::new();
-    fs::write(f.tree.join("blob.bin"), b"\0\x01\x02 box-alpha \0").unwrap();
-    assert_eq!(f.scan(&[]).status, 0);
+    fs::write(f.tree.join("blob.bin"), b"\0\x01\xff box-alpha \0").unwrap();
+    let r = f.scan(&[]);
+    assert_eq!(r.status, 1);
+    assert!(r.out.contains("blob.bin:1: "), "{}", r.out);
 }
 
 #[test]

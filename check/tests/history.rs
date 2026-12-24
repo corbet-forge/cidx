@@ -288,11 +288,30 @@ fn a_line_counts_once_at_the_oldest_commit_and_a_new_path_counts_again() {
 }
 
 #[test]
-fn a_binary_file_is_passed_over_as_in_a_tree() {
+fn the_readable_strings_of_a_binary_file_are_judged_as_in_a_tree() {
     let repo = Repo::new();
-    repo.put("image", &format!("\0\n{}\n", value()));
+    let value = value();
+    repo.put("image", &format!("\0\x01\x02 at {value}\x07 and so on\0"));
     repo.commit("add");
-    assert!(repo.found(&[]).is_empty());
+    let paths: Vec<String> = repo.found(&[]).into_iter().map(|f| f.0).collect();
+    assert_eq!(paths, ["image"]);
+    let tree = report(&[
+        repo.dir.to_str().expect("utf-8"),
+        "--patterns",
+        repo.tmp.path().join("patterns").to_str().expect("utf-8"),
+    ]);
+    assert_eq!(found(&tree).len(), 1);
+}
+
+#[test]
+fn a_string_a_binary_file_had_before_is_not_added_again() {
+    let repo = Repo::new();
+    let value = value();
+    repo.put("image", &format!("\0{value}\0one\0"));
+    let first = repo.commit("add");
+    repo.put("image", &format!("\0two more\0{value}\0"));
+    repo.commit("change");
+    assert_eq!(repo.found(&["--not", &first]), Vec::new());
 }
 
 #[test]

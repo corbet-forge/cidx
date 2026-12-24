@@ -94,6 +94,8 @@ What a push adds: `--not REV` (repeatable) leaves unread the commits that `REV` 
 
 `cidx check` does not replace the guards below: it neither judges who is credited in a commit nor refuses credential directories or forbidden commits.
 
+A binary file (a NUL byte in its first 8000) is read by its readable strings in the private and secrets parts, in a tree and in a history: runs of 4 bytes or more without control bytes and within UTF-8. Compressed, encrypted and UTF-16 content is not read. `leak-scan` does the same.
+
 ```sh
 cidx check [PATH]                              # tree mode (default: .)
 cidx check --git REPO [--rev REV]              # revision mode (default: HEAD)

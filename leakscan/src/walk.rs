@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use crate::rules::{ConfigError, Res};
-use crate::scan::BINARY_PROBE;
+use crate::scan::{readable, BINARY_PROBE};
 
 /// A line that follows one with this text is not the same line as one that does not (the
 /// inline waiver of the secret rules).
@@ -196,15 +196,13 @@ impl Drop for Objects {
     }
 }
 
-/// Calls `line` for every line of a blob, without its line feed; nothing for a binary one.
+/// Calls `line` for every line of a blob, without its line feed; for a binary one, for every readable string of it.
 fn lines(objects: &mut Objects, id: &str, mut line: impl FnMut(&[u8]) -> Res<()>) -> Res<()> {
     objects.with(id, |_, size, content| {
         let lost = |e: std::io::Error| failed("git cat-file", e);
         let mut head = vec![0u8; size.min(BINARY_PROBE as u64) as usize];
         content.read_exact(&mut head).map_err(lost)?;
-        if head.contains(&0) {
-            return Ok(());
-        }
+        let binary = head.contains(&0);
         let mut all = BufReader::new(head.as_slice().chain(content));
         let mut buffer = Vec::new();
         loop {
@@ -212,7 +210,13 @@ fn lines(objects: &mut Objects, id: &str, mut line: impl FnMut(&[u8]) -> Res<()>
             if all.read_until(b'\n', &mut buffer).map_err(lost)? == 0 {
                 return Ok(());
             }
-            line(buffer.strip_suffix(b"\n").unwrap_or(&buffer))?;
+            if binary {
+                for text in readable(&buffer) {
+                    line(text.as_bytes())?;
+                }
+            } else {
+                line(buffer.strip_suffix(b"\n").unwrap_or(&buffer))?;
+            }
         }
     })
 }
