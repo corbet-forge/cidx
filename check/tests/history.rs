@@ -568,6 +568,29 @@ fn a_tag_of_a_tree_is_read_whole() {
 }
 
 #[test]
+fn what_is_excused_in_ref_names_is_not_excused_in_the_content_of_a_tagged_blob() {
+    let repo = Repo::new();
+    repo.put("kept-outside", &format!("{}\n", value()));
+    let blob = repo.git(&["hash-object", "-w", "kept-outside"]);
+    fs::remove_file(repo.dir.join("kept-outside")).expect("remove");
+    repo.git(&["tag", "note", &blob]);
+    let refs = repo.tmp.path().join("refs");
+    fs::write(&refs, format!("{blob} refs/tags/note\n")).expect("refs");
+    let patterns = repo.tmp.path().join("excused");
+    fs::write(&patterns, "host zyxhost[0-9]+\n@allow-in <ref> host .+\n").expect("patterns");
+    let findings = found(&report(&[
+        "--history",
+        repo.dir.to_str().expect("utf-8"),
+        "--refs",
+        refs.to_str().expect("utf-8"),
+        "--patterns",
+        patterns.to_str().expect("utf-8"),
+    ]));
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].0, "<blob>");
+}
+
+#[test]
 fn a_kind_that_is_only_reported_does_not_stop() {
     let repo = Repo::new();
     repo.put("a", &format!("{}\n", value()));

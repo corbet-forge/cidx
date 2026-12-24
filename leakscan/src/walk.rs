@@ -41,7 +41,7 @@ pub struct Item<'a> {
     pub commit: &'a str,
     /// Its author date, as `%aI`.
     pub date: &'a str,
-    /// The file, or `<message>`, `<author>`, `<committer>`, `<tag>`, `<ref>`.
+    /// The file, or `<message>`, `<author>`, `<committer>`, `<tag>`, `<ref>`, `<blob>` (the content of a blob a ref names).
     pub path: &'a str,
     /// The path is not a file of the repository.
     pub meta: bool,
@@ -480,7 +480,8 @@ pub fn walk_since(
                 Ok(())
             })?;
             let content = content.iter().map(String::as_str);
-            text_items(at, commit, "<ref>", content, visit)?;
+            // the content of a blob a ref names is no ref name: what is excused for names must not excuse it
+            text_items(at, commit, "<blob>", content, visit)?;
         }
         if t.kind == "tree" {
             tree_items(repo, at, commit, &t.id, &mut objects, visit)?;
