@@ -87,6 +87,10 @@ The programs reproduce the old shell guards byte for byte on every case the old 
 
 History mode reads what `leak-scan --history` reads, for private values and secrets alike; the licence part reads the tree of `--rev`. A finding is reported once per path and text, however often it was committed, and its excerpt starts with the full id of the oldest commit that has it. A gate that publishes a set of branches and tags passes exactly that set with `--refs FILE` (one `<object id> <ref name>` per line, as it took them): their names, tag objects and histories are read by id, so a ref that moves meanwhile changes nothing; `--rev` is read too and gives the tree for the licence part and the allow-list.
 
+What a push adds: `--not REV` (repeatable) leaves unread the commits that `REV` reaches, such as the ones the destination already has. Only commits are left out: the refs passed with `--refs` are read by name and tag object, so pass those that are new there. An entry of the `@commit` form is then never reported as stale. Without `--not` everything is read, as a first publication or a review needs it. `--report-only KIND` (repeatable) lists the findings of a kind, marked, without failing the check.
+
+`cidx check` does not replace the guards below: it neither judges who is credited in a commit nor refuses credential directories or forbidden commits.
+
 ```sh
 cidx check [PATH]                              # tree mode (default: .)
 cidx check --git REPO [--rev REV]              # revision mode (default: HEAD)

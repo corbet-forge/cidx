@@ -101,6 +101,7 @@ fn base_opts() -> CheckOptions {
         patterns_file: None,
         pattern_list_file: None,
         refs_file: None,
+        not: Vec::new(),
         require_patterns: false,
         allow_file: None,
         no_allow: false,

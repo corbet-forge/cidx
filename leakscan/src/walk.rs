@@ -390,6 +390,19 @@ pub fn parse_refs(text: &str, origin: &str) -> Res<Vec<Ref>> {
 /// Walks everything `rev` and `refs` reach and hands it to `visit`. Returns the number of
 /// commits.
 pub fn walk(repo: &str, rev: &str, refs: &[Ref], visit: &mut Visit<'_>) -> Res<usize> {
+    walk_since(repo, rev, refs, &[], visit)
+}
+
+/// [`walk`], less the commits that one of `not` reaches: what is added to a place that has those.
+/// A tag, a ref name and a tagged tree or blob of `refs` are read whatever `not` says, so the
+/// caller passes the refs that are new there.
+pub fn walk_since(
+    repo: &str,
+    rev: &str,
+    refs: &[Ref],
+    not: &[String],
+    visit: &mut Visit<'_>,
+) -> Res<usize> {
     let mut objects = Objects::open(repo)?;
     let mut targets = vec![target(
         &mut objects,
@@ -403,13 +416,16 @@ pub fn walk(repo: &str, rev: &str, refs: &[Ref], visit: &mut Visit<'_>) -> Res<u
     for t in &targets {
         match t.kind.as_str() {
             "commit" => tips.push(t.id.clone()),
-            "blob" => {}
+            "blob" | "tree" => {}
             kind => {
                 return Err(ConfigError(format!(
                     "a ref names a {kind}, whose history cannot be read"
                 )))
             }
         }
+    }
+    for rev in not {
+        tips.push(format!("^{}", object_id(repo, rev, "commit")?));
     }
     let (child, listing) = fed(
         repo,
@@ -466,6 +482,9 @@ pub fn walk(repo: &str, rev: &str, refs: &[Ref], visit: &mut Visit<'_>) -> Res<u
             let content = content.iter().map(String::as_str);
             text_items(at, commit, "<ref>", content, visit)?;
         }
+        if t.kind == "tree" {
+            tree_items(repo, at, commit, &t.id, &mut objects, visit)?;
+        }
     }
     for (i, commit) in commits.iter().enumerate() {
         let (_, content) = objects.whole(&commit.id)?;
@@ -473,6 +492,55 @@ pub fn walk(repo: &str, rev: &str, refs: &[Ref], visit: &mut Visit<'_>) -> Res<u
     }
     files(repo, &commits, &index, &mut objects, visit)?;
     Ok(commits.len())
+}
+
+/// Every path and line of a tree a tag names: all of it is published.
+fn tree_items(
+    repo: &str,
+    index: usize,
+    commit: &Commit,
+    tree: &str,
+    objects: &mut Objects,
+    visit: &mut Visit<'_>,
+) -> Res<()> {
+    let listing = output(repo, &["ls-tree", "-r", "-z", "--full-tree", tree])?;
+    for record in listing.split_terminator('\0') {
+        let (meta, path) = record
+            .split_once('\t')
+            .ok_or_else(|| ConfigError("git ls-tree returned an unexpected record".to_string()))?;
+        let mut fields = meta.split_whitespace();
+        let (kind, id) = (fields.nth(1), fields.next());
+        let item = Item {
+            index,
+            commit: &commit.id,
+            date: &commit.date,
+            path,
+            meta: false,
+            what: What::Path,
+        };
+        visit(&item)?;
+        let (Some("blob"), Some(id)) = (kind, id) else {
+            continue;
+        };
+        let mut previous = String::new();
+        let mut number = 0;
+        lines(objects, id, |line| {
+            number += 1;
+            let text = String::from_utf8_lossy(line);
+            visit(&Item {
+                what: What::Line {
+                    number,
+                    text: &text,
+                    previous: &previous,
+                },
+                ..item
+            })?;
+            previous.clear();
+            previous.push_str(&text);
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 fn token(from: &mut impl BufRead) -> Res<Option<String>> {

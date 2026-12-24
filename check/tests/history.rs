@@ -515,3 +515,115 @@ fn a_tree_publishes_the_path_and_the_address_of_a_submodule() {
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(findings[0].0, ".gitmodules");
 }
+
+#[test]
+fn commits_that_are_there_already_are_not_read() {
+    let repo = Repo::new();
+    repo.put("old", &format!("{}\n", value()));
+    let there = repo.commit("old");
+    repo.put("old", "gone\n");
+    repo.commit("gone");
+    assert_eq!(repo.found(&[]).len(), 1);
+    assert_eq!(repo.found(&["--not", &there]), Vec::new());
+    repo.put("new", &format!("{}\n", value()));
+    let added = repo.commit("new");
+    let findings = repo.found(&["--not", &there]);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].0, "new");
+    assert!(findings[0].2.starts_with(&added), "{findings:?}");
+    // the line a commit did not add is not added by the push either
+    repo.put("new", &format!("{}\nmore\n", value()));
+    repo.commit("more");
+    assert_eq!(repo.found(&["--not", &there, "--not", &added]), Vec::new());
+}
+
+#[test]
+fn an_entry_for_a_commit_that_is_not_read_is_not_stale() {
+    let repo = Repo::new();
+    repo.put("old", &format!("{}\n", value()));
+    let old = repo.commit("old");
+    repo.put("old", "gone\n");
+    repo.commit("gone");
+    let allow = repo.tmp.path().join("allow");
+    fs::write(&allow, format!("@commit {old} old host judged long ago\n")).expect("allow");
+    let allow = allow.to_str().expect("utf-8");
+    assert_eq!(repo.found(&["--allow", allow, "--not", &old]), Vec::new());
+}
+
+#[test]
+fn a_tag_of_a_tree_is_read_whole() {
+    let repo = Repo::new();
+    repo.put("dir/file", &format!("at {}\n", value()));
+    repo.git(&["add", "-A"]);
+    let tree = repo.git(&["write-tree"]);
+    repo.git(&["reset", "-q", "--hard"]);
+    repo.git(&["tag", "snapshot", &tree]);
+    let refs = repo.tmp.path().join("refs");
+    fs::write(&refs, format!("{tree} refs/tags/snapshot\n")).expect("refs");
+    let findings = repo.found(&["--refs", refs.to_str().expect("utf-8")]);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].0, "dir/file");
+    let findings = repo.found(&["--refs", refs.to_str().expect("utf-8"), "--not", "HEAD"]);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+}
+
+#[test]
+fn a_kind_that_is_only_reported_does_not_stop() {
+    let repo = Repo::new();
+    repo.put("a", &format!("{}\n", value()));
+    repo.commit("a");
+    let run = |extra: &[&str]| {
+        let patterns = repo.tmp.path().join("patterns");
+        fs::write(&patterns, "host zyxhost[0-9]+\ndate 19[0-9]{2}-01-01\n").expect("patterns");
+        let out = Command::new(env!("CARGO_BIN_EXE_cidx"))
+            .args([
+                "check",
+                "--format",
+                "json",
+                "--exclude",
+                "LICENSES",
+                "--history",
+            ])
+            .arg(&repo.dir)
+            .arg("--patterns")
+            .arg(&patterns)
+            .args(extra)
+            .env_remove("LEAK_PATTERNS_FILE")
+            .output()
+            .expect("cidx runs");
+        let report: Value = serde_json::from_slice(&out.stdout).expect("a report");
+        (out.status.code(), report)
+    };
+    let (code, report) = run(&["--report-only", "host"]);
+    let private: Vec<&Value> = report["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .filter(|f| f["part"] == "private")
+        .collect();
+    assert_eq!(private.len(), 1);
+    assert_eq!(private[0]["report_only"], true);
+    assert_eq!(report["parts"]["private"]["status"], "pass");
+    // the licence finding of this tree still stops
+    assert_eq!(code, Some(1));
+    let (_, report) = run(&[]);
+    assert_eq!(report["parts"]["private"]["status"], "fail");
+    let mut others = vec!["--report-only", "host"];
+    for f in report["findings"].as_array().expect("findings") {
+        if f["part"] == "licence" {
+            others.extend(["--report-only", f["kind"].as_str().expect("a kind")]);
+        }
+    }
+    let (code, report) = run(&others);
+    assert_eq!(code, Some(0), "{report}");
+}
+
+/// The forge's hooks judge the shape of a value on its line in lower case.
+#[test]
+fn a_resource_name_in_any_case_is_no_secret() {
+    let repo = Repo::new();
+    let name = ["Fictional", "Resource", "Name2", "Tls"].join("-");
+    repo.put("a", &format!("secret_name: {name}\n"));
+    repo.commit("a");
+    assert_eq!(repo.found(&[]), Vec::new());
+}

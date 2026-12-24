@@ -23,7 +23,7 @@ use leakscan::scan::{mask_path, Finding};
 use leakscan::source::{
     git_tree_entries, git_tree_heads, git_tree_links, index_links, iter_directory, Entry,
 };
-use leakscan::walk::{parse_refs, refs_within, walk};
+use leakscan::walk::{parse_refs, refs_within, walk_since};
 use serde::{Deserialize, Serialize};
 
 pub mod cli;
@@ -76,6 +76,9 @@ pub struct CheckOptions {
     /// instead of those within the revision.
     #[serde(default)]
     pub refs_file: Option<String>,
+    /// History mode: commits reachable from these are not read.
+    #[serde(default)]
+    pub not: Vec<String>,
     pub require_patterns: bool,
     pub allow_file: Option<String>,
     pub no_allow: bool,
@@ -318,7 +321,7 @@ pub fn check_history(repo: &str, rev: &str, opts: &CheckOptions) -> Res<CheckRep
 
     let mut private = Found::default();
     let mut secrets = Found::default();
-    walk(repo, rev, &refs, &mut |item| {
+    walk_since(repo, rev, &refs, &opts.not, &mut |item| {
         if let Some(rules) = &rules {
             for hit in private_hits(item, rules, &exclude, false)? {
                 let shown = mask_path(item.path, rules, false)?;
@@ -348,7 +351,13 @@ pub fn check_history(repo: &str, rev: &str, opts: &CheckOptions) -> Res<CheckRep
     let origin = opts.allow_file.as_deref().unwrap_or(ALLOW_FILE);
     let is_private = |kind: &str| rules.as_ref().is_some_and(|r| r.has_kind(kind));
     let judged = |kind: &str| rules.is_some() || secrets::is_secret_kind(kind) || is_private(kind);
-    for (kind, stale) in stale_entries(&allow, origin, judged) {
+    // with commits left unread, an entry that accepted nothing may name one of them
+    let stale = if opts.not.is_empty() {
+        stale_entries(&allow, origin, judged)
+    } else {
+        Vec::new()
+    };
+    for (kind, stale) in stale {
         findings.push(CheckFinding {
             path: stale.path,
             line: stale.line,

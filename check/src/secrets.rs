@@ -328,13 +328,15 @@ fn scan_line(
             let distinct: HashSet<char> = val_trim.chars().collect();
             let has_digit = val_trim.chars().any(|c| c.is_ascii_digit());
             let placeholder = val_trim.contains("${");
+            // the forge's hooks judge the shapes on the line in lower case
+            let lower = val_trim.to_ascii_lowercase();
             if val_trim.chars().count() >= 20
                 && distinct.len() >= 10
                 && has_digit
                 && !placeholder
-                && !r.sealed.is_match(val_trim)
-                && !r.kebab.is_match(val_trim)
-                && !r.dotted.is_match(val_trim)
+                && !r.sealed.is_match(&lower)
+                && !r.kebab.is_match(&lower)
+                && !r.dotted.is_match(&lower)
             {
                 let excerpt = masked_excerpt(line, &[(m.start(), m.end())]);
                 out.push(CheckFinding {

@@ -53,6 +53,23 @@ struct CheckArgs {
         conflicts_with = "sweep"
     )]
     refs: Option<String>,
+    /// with --history: commits reachable from REV are not read (repeatable)
+    #[arg(
+        long,
+        value_name = "REV",
+        action = ArgAction::Append,
+        requires = "history",
+        conflicts_with = "sweep"
+    )]
+    not: Vec<String>,
+    /// findings of this kind are reported and do not stop (repeatable)
+    #[arg(
+        long,
+        value_name = "KIND",
+        action = ArgAction::Append,
+        conflicts_with = "sweep"
+    )]
+    report_only: Vec<String>,
     /// require a pattern file (exit 2 when none is supplied)
     #[arg(long)]
     require_patterns: bool,
@@ -134,30 +151,39 @@ fn parts_json(report: &CheckReport) -> Value {
     Value::Object(map)
 }
 
-fn findings_json(report: &CheckReport) -> Value {
+fn findings_json(report: &CheckReport, report_only: &[String]) -> Value {
     Value::Array(
         report
             .findings
             .iter()
             .map(|f| {
-                json!({
+                let mut value = json!({
                     "path": f.path,
                     "line": f.line,
                     "part": f.part.to_string(),
                     "kind": f.kind,
                     "excerpt": f.excerpt,
-                })
+                });
+                if report_only.contains(&f.kind) {
+                    value["report_only"] = Value::Bool(true);
+                }
+                value
             })
             .collect(),
     )
 }
 
-fn emit_text(out: &mut dyn Write, report: &CheckReport) {
+fn emit_text(out: &mut dyn Write, report: &CheckReport, report_only: &[String]) {
     let counts = part_counts(report);
     for f in &report.findings {
+        let note = if report_only.contains(&f.kind) {
+            " (reported only)"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "{}:{}: {}: {}: {}",
+            "{}:{}: {}: {}: {}{note}",
             f.path, f.line, f.part, f.kind, f.excerpt
         );
     }
@@ -172,25 +198,37 @@ fn emit_text(out: &mut dyn Write, report: &CheckReport) {
     }
 }
 
-fn emit_json(out: &mut dyn Write, report: &CheckReport) {
+fn emit_json(out: &mut dyn Write, report: &CheckReport, report_only: &[String]) {
     let value = json!({
         "parts": parts_json(report),
-        "findings": findings_json(report),
+        "findings": findings_json(report, report_only),
     });
     let _ = writeln!(out, "{}", leakscan::json::to_string(&value));
 }
 
-fn emit_report(out: &mut dyn Write, report: &CheckReport, json: bool) -> i32 {
+/// Writes the report; the status says whether a finding of a kind that stops is in it. The
+/// kinds of `report_only` are listed, marked, and do not fail their part.
+fn emit_report(
+    out: &mut dyn Write,
+    report: &CheckReport,
+    report_only: &[String],
+    json: bool,
+) -> i32 {
+    let stops = |f: &crate::CheckFinding| !report_only.contains(&f.kind);
+    let mut shown = report.clone();
+    for (part, status) in &mut shown.parts {
+        if *status == PartStatus::Fail
+            && !report.findings.iter().any(|f| f.part == *part && stops(f))
+        {
+            *status = PartStatus::Pass;
+        }
+    }
     if json {
-        emit_json(out, report);
+        emit_json(out, &shown, report_only);
     } else {
-        emit_text(out, report);
+        emit_text(out, &shown, report_only);
     }
-    if report.findings.is_empty() {
-        0
-    } else {
-        1
-    }
+    i32::from(report.findings.iter().any(stops))
 }
 
 fn sweep_row_text(row: &SweepRow) -> String {
@@ -372,6 +410,7 @@ fn execute(
         patterns_file,
         pattern_list_file,
         refs_file: args.refs.clone(),
+        not: args.not.clone(),
         require_patterns: args.require_patterns,
         allow_file: args.allow.clone(),
         no_allow: args.no_allow,
@@ -424,7 +463,7 @@ fn execute(
             ));
         }
         let report = crate::check_history(&repo, &rev, &opts)?;
-        return Ok(emit_report(out, &report, json));
+        return Ok(emit_report(out, &report, &args.report_only, json));
     }
 
     // --git mode.
@@ -439,7 +478,7 @@ fn execute(
         }
         let repo = args.git.clone().expect("checked above");
         let report = crate::check_git(&repo, &rev, &opts)?;
-        return Ok(emit_report(out, &report, json));
+        return Ok(emit_report(out, &report, &args.report_only, json));
     }
 
     // --rev without a git target is a usage error.
@@ -456,7 +495,7 @@ fn execute(
         .filter(|p| !p.is_empty())
         .unwrap_or_else(|| ".".to_string());
     let report = crate::check_tree(Path::new(&root), &opts)?;
-    Ok(emit_report(out, &report, json))
+    Ok(emit_report(out, &report, &args.report_only, json))
 }
 
 /// Run with the real environment; returns the exit status.
