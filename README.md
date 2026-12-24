@@ -50,6 +50,8 @@ In history mode a judged finding is accepted by an entry of its own form, `@comm
 
 Output is `path:line: kind: excerpt`, sorted, with every matched string and every matched part of a path replaced by `***` (`--reveal` prints them; line 0 means the path itself matched). `--format json` gives the same findings for tools. Exit status: 0 clean, 1 findings, 2 usage or configuration error.
 
+A long line is judged like any other. Where an expression gives up on a whole line (look-around and back-references cost more the longer the line is), the line is read again in windows of 4 KiB that overlap by 1 KiB; a match of up to 512 bytes is found wherever it stands. Where it gives up on a window too, the line is a finding of its own, `not-judged`, naming the kind of the expression and the length of the line: never silence and never a pass. The rest of the repository is reported either way.
+
 The scan is a text scan, not an information-flow proof: a value that is split, encoded or generated at evaluation time is not detected, and nothing the pattern file does not name is found.
 
 ## cidx-guard

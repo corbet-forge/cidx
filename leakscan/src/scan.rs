@@ -4,11 +4,19 @@
 use std::collections::BTreeSet;
 
 use crate::pyish;
-use crate::rules::{search, AllowEntry, Res, Rules, ALLOW_FILE};
+use fancy_regex::Regex;
+
+use crate::rules::{AllowEntry, Res, Rules, ALLOW_FILE};
 
 pub const MASK: &str = "***";
 pub const EXCERPT_WIDTH: usize = 160;
 pub const BINARY_PROBE: usize = 8000;
+/// The kind of a line or path an expression gave up on: it was not judged, so it is never a pass.
+pub const NOT_JUDGED: &str = "not-judged";
+/// A line an expression gives up on as a whole is read in windows of this many bytes,
+const WINDOW: usize = 4096;
+/// that overlap by this many: a match of up to half of it is found whole, wherever it stands.
+const OVERLAP: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Finding {
@@ -36,18 +44,119 @@ impl Finding {
     }
 }
 
-/// Every private span of `text` (byte offsets), overlapping or touching spans merged.
-fn spans(text: &str, rules: &Rules) -> Res<Vec<(usize, usize)>> {
+/// The matches of `regex` in one piece of text, and whether it gave up on the way.
+fn matches(regex: &Regex, text: &str) -> (Vec<(usize, usize)>, bool) {
+    let mut found = Vec::new();
+    for one in regex.find_iter(text) {
+        match one {
+            Ok(one) => found.push((one.start(), one.end())),
+            Err(_) => return (found, true),
+        }
+    }
+    (found, false)
+}
+
+/// The matches of `regex` in `text`: of the whole text, or, where the expression gives up on that, of overlapping windows.
+/// A match of a window counts if it starts away from a cut, where the window shows the text as it is. The second value says
+/// that a window was given up on too: what stands there is not judged.
+fn matches_in(regex: &Regex, text: &str) -> (Vec<(usize, usize)>, bool) {
+    let (mut found, gave_up) = matches(regex, text);
+    if !gave_up || text.len() <= WINDOW {
+        return (found, gave_up);
+    }
+    let boundary = |mut at: usize| {
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    };
+    let mut gave_up = false;
+    let mut start = 0;
+    loop {
+        let last = start + WINDOW >= text.len();
+        let end = if last {
+            text.len()
+        } else {
+            boundary(start + WINDOW)
+        };
+        let from = if start == 0 { 0 } else { OVERLAP / 2 };
+        let next = if last {
+            text.len()
+        } else {
+            boundary(end - OVERLAP)
+        };
+        let to = if last {
+            end - start + 1
+        } else {
+            next - start + OVERLAP / 2
+        };
+        let (window, failed) = matches(regex, &text[start..end]);
+        gave_up |= failed;
+        found.extend(
+            window
+                .into_iter()
+                .filter(|(at, _)| (from..to).contains(at))
+                .map(|(a, b)| (start + a, start + b)),
+        );
+        if last {
+            return (found, gave_up);
+        }
+        start = next;
+    }
+}
+
+/// What one line or path holds: the kinds, and the kinds whose expression could not judge it.
+fn judge<'r>(text: &str, rules: &'r Rules) -> (BTreeSet<&'r str>, BTreeSet<&'r str>) {
+    let mut kinds = BTreeSet::new();
+    let mut unjudged = BTreeSet::new();
+    for pattern in &rules.patterns {
+        let kind = pattern.kind.as_str();
+        // most lines hold nothing: ask once whether there is anything
+        let hit = match pattern.regex.is_match(text) {
+            Ok(hit) => hit,
+            Err(_) => {
+                let (found, gave_up) = matches_in(&pattern.regex, text);
+                if gave_up {
+                    unjudged.insert(kind);
+                }
+                !found.is_empty()
+            }
+        };
+        if hit {
+            kinds.insert(kind);
+        }
+    }
+    (kinds, unjudged)
+}
+
+/// The findings for what could not be judged; the line is not quoted, since nothing says what in it is private.
+fn not_judged(path: &str, line: usize, text: &str, kinds: BTreeSet<&str>) -> Option<Finding> {
+    if kinds.is_empty() {
+        return None;
+    }
+    let kinds: Vec<&str> = kinds.into_iter().collect();
+    Some(Finding::new(
+        path,
+        line,
+        NOT_JUDGED,
+        &format!(
+            "{} characters: not judged by the expression of kind {}",
+            text.chars().count(),
+            kinds.join(", ")
+        ),
+    ))
+}
+
+/// Every private span of `text` (byte offsets), overlapping or touching spans merged; `None` where an expression could not
+/// judge all of it, so that nothing of it may be shown.
+fn spans(text: &str, rules: &Rules) -> Option<Vec<(usize, usize)>> {
     let mut all: Vec<(usize, usize)> = Vec::new();
     for pattern in &rules.patterns {
-        for found in pattern.regex.find_iter(text) {
-            let found = found.map_err(|e| {
-                crate::rules::ConfigError(format!("a regular expression gave up on a line: {e}"))
-            })?;
-            if found.end() > found.start() {
-                all.push((found.start(), found.end()));
-            }
+        let (found, gave_up) = matches_in(&pattern.regex, text);
+        if gave_up {
+            return None;
         }
+        all.extend(found.into_iter().filter(|(start, end)| end > start));
     }
     all.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::new();
@@ -57,7 +166,7 @@ fn spans(text: &str, rules: &Rules) -> Res<Vec<(usize, usize)>> {
             _ => merged.push((start, end)),
         }
     }
-    Ok(merged)
+    Some(merged)
 }
 
 /// The line with every private string masked, trimmed to a readable width.
@@ -65,7 +174,10 @@ pub fn excerpt_of(text: &str, rules: &Rules, reveal: bool) -> Res<String> {
     let mut shown = String::new();
     let mut cursor = 0;
     let mut first_hit: Option<usize> = None;
-    for (start, end) in spans(text, rules)? {
+    let Some(found) = spans(text, rules) else {
+        return Ok(MASK.to_string());
+    };
+    for (start, end) in found {
         shown.push_str(&text[cursor..start]);
         if first_hit.is_none() {
             first_hit = Some(shown.chars().count());
@@ -97,7 +209,10 @@ pub fn mask_path(path: &str, rules: &Rules, reveal: bool) -> Res<String> {
     }
     let mut out = String::new();
     let mut cursor = 0;
-    for (start, end) in spans(path, rules)? {
+    let Some(found) = spans(path, rules) else {
+        return Ok(MASK.to_string());
+    };
+    for (start, end) in found {
         out.push_str(&path[cursor..start]);
         out.push_str(MASK);
         cursor = end;
@@ -123,23 +238,15 @@ pub fn scan_text(path: &str, text: &str, rules: &Rules, reveal: bool) -> Res<Vec
         if line.is_empty() {
             continue;
         }
-        let mut kinds: BTreeSet<&str> = BTreeSet::new();
-        for pattern in &rules.patterns {
-            if search(&pattern.regex, line)? {
-                let mut allowed = false;
-                if let Some(list) = rules.allow_lines.get(&pattern.kind) {
-                    for regex in list {
-                        if search(regex, line)? {
-                            allowed = true;
-                            break;
-                        }
-                    }
-                }
-                if !allowed {
-                    kinds.insert(pattern.kind.as_str());
-                }
-            }
-        }
+        let (mut kinds, unjudged) = judge(line, rules);
+        kinds.retain(|kind| {
+            // a line an allow expression gives up on is not allowed
+            !rules.allow_lines.get(*kind).is_some_and(|list| {
+                list.iter()
+                    .any(|regex| !matches_in(regex, line).0.is_empty())
+            })
+        });
+        found.extend(not_judged(path, index + 1, line, unjudged));
         if !kinds.is_empty() {
             let shown = excerpt_of(line, rules, reveal)?;
             for kind in kinds {
@@ -151,20 +258,18 @@ pub fn scan_text(path: &str, text: &str, rules: &Rules, reveal: bool) -> Res<Vec
 }
 
 pub fn scan_path_name(path: &str, rules: &Rules, reveal: bool) -> Res<Vec<Finding>> {
-    let mut kinds: BTreeSet<&str> = BTreeSet::new();
-    for pattern in &rules.patterns {
-        if search(&pattern.regex, path)? {
-            kinds.insert(pattern.kind.as_str());
-        }
-    }
+    let (kinds, unjudged) = judge(path, rules);
+    let mut found: Vec<Finding> = not_judged(path, 0, path, unjudged).into_iter().collect();
     if kinds.is_empty() {
-        return Ok(Vec::new());
+        return Ok(found);
     }
     let shown = excerpt_of(path, rules, reveal)?;
-    Ok(kinds
-        .into_iter()
-        .map(|kind| Finding::new(path, 0, kind, &shown))
-        .collect())
+    found.extend(
+        kinds
+            .into_iter()
+            .map(|kind| Finding::new(path, 0, kind, &shown)),
+    );
+    Ok(found)
 }
 
 pub fn is_binary(data: &[u8]) -> bool {

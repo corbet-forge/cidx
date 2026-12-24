@@ -703,3 +703,84 @@ fn test_pattern_list_alone_or_beside_a_pattern_file() {
     assert_eq!(both.status, 1);
     assert_eq!(both.out.lines().count(), 2, "{}", both.out);
 }
+
+/// Look-around and a back-reference: the engine counts its steps for these, and a long line runs out of them.
+const HARD: &str = r"
+serial   (?<![0-9a-f:])(?:[0-9a-f]{2}:){5}[0-9a-f]{2}(?![0-9a-f:])
+host     (?<![a-z])zyxhost[0-9]+(?![a-z])
+@allow-line serial \b([0-9a-f]{2})(?::\1){5}\b
+";
+
+fn scan_of(patterns: &str, files: &[(&str, &str)]) -> Run {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tree = tmp.path().join("tree");
+    fs::create_dir(&tree).expect("tree");
+    for (name, text) in files {
+        fs::write(tree.join(name), text).expect("write");
+    }
+    let git = Command::new("git")
+        .args(["init", "-q"])
+        .arg(&tree)
+        .status()
+        .expect("git");
+    assert!(git.success());
+    let list = tmp.path().join("patterns");
+    fs::write(&list, patterns).expect("patterns");
+    run(&[
+        "--patterns",
+        list.to_str().expect("utf-8"),
+        tree.to_str().expect("utf-8"),
+    ])
+}
+
+#[test]
+fn a_value_in_the_middle_of_a_very_long_line_is_found_and_so_is_the_rest() {
+    let address = ["3c", "5a", "7d", "91", "0e", "44"].join(":");
+    let half = "ab \u{e9} ".repeat(125_000);
+    let long = format!("{half}{address} {half}\n");
+    assert!(long.len() > 1_500_000);
+    let run = scan_of(
+        HARD,
+        &[("golden.json", &long), ("other", "on zyxhost7 today\n")],
+    );
+    assert_eq!(run.status, 1, "{}{}", run.out, run.err);
+    assert!(run.out.contains("golden.json:1: serial: "), "{}", run.out);
+    assert!(run.out.contains("other:1: host: "), "{}", run.out);
+    assert!(!run.out.contains("not-judged"), "{}", run.out);
+    assert!(!run.out.contains(&address), "the value is not shown");
+}
+
+#[test]
+fn a_value_on_every_seam_of_the_windows_is_found_once_it_is_there() {
+    // longer than the step budget, with the value moved across the cuts
+    for at in [0, 3060, 3071, 3580, 4090, 7160, 1_199_990] {
+        let line = format!("{}zyxhost7 {}", " ".repeat(at), " ".repeat(1_200_000 - at));
+        let run = scan_of(HARD, &[("f", &line)]);
+        assert_eq!(
+            run.out.matches("f:1: host: ").count(),
+            1,
+            "at {at}: {}{}",
+            run.out,
+            run.err
+        );
+    }
+}
+
+#[test]
+fn a_line_an_expression_cannot_judge_is_a_finding_and_hides_nothing_else() {
+    let hopeless = format!("{}!\n", "a".repeat(5000));
+    let run = scan_of(
+        "host (?:(a)|\\1)+(?=b)\nperson \\bAlice\\b\n",
+        &[("bad", &hopeless), ("other", "Alice\n")],
+    );
+    assert_eq!(run.status, 1, "{}{}", run.out, run.err);
+    assert!(
+        run.out.contains(
+            "bad:1: not-judged: 5001 characters: not judged by the expression of kind host"
+        ),
+        "{}",
+        run.out
+    );
+    assert!(run.out.contains("other:1: person: "), "{}", run.out);
+    assert!(!run.out.contains("aaaaaaaa"), "{}", run.out);
+}
