@@ -17,7 +17,7 @@
 //! declared commit in the allow list skips that commit. Moved history: a finding in a blob that
 //! is in the history of the PINNED commit of the declared source of a moved repository
 //! (`moved-from.list`) adds nothing new to the forge and is waived (strict included, never the
-//! file-name class), and only when the first scan rejects.
+//! file-name class): its lines are not read again.
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -248,6 +248,7 @@ struct Awk<'a> {
     known: &'a HashSet<String>,
     res: ScanOut,
     shown: HashSet<String>,
+    skipped: HashSet<String>,
     commit: String,
     file: String,
     blob: String,
@@ -297,18 +298,6 @@ fn shapes() -> Shapes {
 
 impl Awk<'_> {
     fn report(&mut self, id: &str, why: &str, cls: &str) {
-        if cls != "path" && !self.blob.is_empty() && self.known.contains(&self.blob) {
-            self.res.moved.push_str(&format!(
-                "ts={} repo={} rule={} class={} action=moved file={} blob={}\n",
-                self.cx.ts,
-                self.cx.repo,
-                id,
-                cls,
-                git::printable(&self.file),
-                self.blob
-            ));
-            return;
-        }
         let act_reject = format!(" {} ", self.cx.cfg.enforce).contains(&format!(" {cls} "));
         let way = match cls {
             "strict" => "only the inline marker on a fixture line: # push-guard: allow <reason>".to_string(),
@@ -349,8 +338,13 @@ impl Awk<'_> {
         }
     }
 
+    /// Whether the content of the file at hand is in a declared source already: it is not read again.
+    fn known_blob(&self) -> bool {
+        !self.blob.is_empty() && self.known.contains(&self.blob)
+    }
+
     fn endfile(&mut self) {
-        if !self.file.is_empty() && self.yaml && self.isnew && !self.enc {
+        if !self.file.is_empty() && self.yaml && self.isnew && !self.enc && !self.known_blob() {
             self.lineno = 1;
             self.report(
                 "unencrypted-secrets-yaml",
@@ -423,6 +417,18 @@ impl Awk<'_> {
         }
         if let Some(added) = line.strip_prefix('+') {
             self.lineno += 1;
+            if self.known_blob() {
+                if self.skipped.insert(self.blob.clone()) {
+                    self.res.moved.push_str(&format!(
+                        "ts={} repo={} rule=moved-blob action=moved file={} blob={}\n",
+                        self.cx.ts,
+                        self.cx.repo,
+                        git::printable(&self.file),
+                        self.blob
+                    ));
+                }
+                return;
+            }
             // the shell hook's awk ended a record at a NUL: what follows one never waived a
             // finding or vouched for a secrets file
             let head = added.split('\0').next().unwrap_or_default();
@@ -511,6 +517,7 @@ fn scan(
         known,
         res: ScanOut::default(),
         shown: HashSet::new(),
+        skipped: HashSet::new(),
         commit: String::new(),
         file: String::new(),
         blob: String::new(),
@@ -524,7 +531,10 @@ fn scan(
     };
     if let Some(stdout) = child.stdout.take() {
         for raw in BufReader::new(stdout).split(b'\n') {
-            let Ok(raw) = raw else { break };
+            // a diff read in part is not a diff judged
+            let Ok(raw) = raw else {
+                return fault("git diff-tree could not be read");
+            };
             awk.feed(&String::from_utf8_lossy(&raw), &s);
         }
     }
@@ -614,14 +624,12 @@ fn scan_push(stdin: &str) -> Result<bool, Fault> {
         let allow_text =
             git::stdout(&["show", &format!("{tip}:{}", cfg.repo_allow_file)]).unwrap_or_default();
         let allow = Allow::parse(&allow_text);
-        let mut result = scan(&cx, &allow, &HashSet::new(), &todo_text)?;
-        // a finding that rejects may be waived for moved history: only for a declared source,
-        // and only blobs the source already holds
+        // moved history: the blobs the pinned declared sources hold are collected first, and their
+        // lines are not read again (their file names are)
+        let mut known = HashSet::new();
         let wiki = std::env::var("GITEA_REPO_IS_WIKI").is_ok_and(|w| w == "true");
-        if result.rej && !wiki {
+        if !wiki {
             if let Ok(list) = std::fs::read_to_string(format!("{gd}/{moved_file}")) {
-                let mut known = HashSet::new();
-                let mut listed = 0usize;
                 for line in list.split('\n') {
                     let f: Vec<&str> = fields(line).collect();
                     if f.len() != 3 || f[0] != repo_lc || f[1] == repo_lc {
@@ -666,21 +674,18 @@ fn scan_push(stdin: &str) -> Result<bool, Fault> {
                     }
                     if let Some(o) = source(&["rev-list", "--objects", at]) {
                         for l in String::from_utf8_lossy(&o.stdout).lines() {
-                            listed += 1;
                             if let Some(id) = l.split_whitespace().next() {
                                 known.insert(id.to_string());
                             }
                         }
                     }
                 }
-                if listed > 0 {
-                    result = scan(&cx, &allow, &known, &todo_text)?;
-                }
             }
         }
+        let result = scan(&cx, &allow, &known, &todo_text)?;
         if !result.moved.is_empty() {
             eprintln!(
-                "secret-scan: {} finding(s) waived: the same blob is already in the declared source of this moved repository (moved_from); new or changed lines are still scanned.",
+                "secret-scan: {} files of the moved history are already in the declared source and were not read again (moved_from; new or changed lines are still scanned).",
                 result.moved.lines().count()
             );
             append_log(&gd, &cfg.findings_log, &result.moved);

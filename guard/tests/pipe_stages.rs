@@ -182,12 +182,12 @@ fn secret_scan_keeps_its_refusal_when_the_moved_source_listing_fails() {
     // control: with a working git the waiver lets the old commit through and says so
     let o = f.hook("secret-scan", &c, "refs/heads/main");
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stderr.contains("waived"), "{}", o.stderr);
+    assert!(o.stderr.contains("were not read again"), "{}", o.stderr);
     // the stage fails: nothing is waived, the push is refused as the old hook refused it
     let path = failing_git(&f, "*\" rev-list --objects \"*");
     let o = hook_with(&f, "secret-scan", &c, &path);
     assert_eq!(o.code, 1, "{}", o.stderr);
     assert!(o.stderr.contains("REJECT"), "{}", o.stderr);
     assert!(!o.stderr.contains("could not run"), "{}", o.stderr);
-    assert!(!o.stderr.contains("finding(s) waived"), "{}", o.stderr);
+    assert!(!o.stderr.contains("were not read again"), "{}", o.stderr);
 }

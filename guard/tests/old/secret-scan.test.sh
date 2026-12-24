@@ -56,6 +56,14 @@ for pair in "private-key:$pk" "age-key:$age" "age-key:$agepq" "github-token:$gh"
   DESC="$id is accepted in warn mode but reported"; run secret-scan "$s" "${warn[@]}"; check bash -c '[ "$1" -eq 0 ] && grep -q "WARN" <<<"$2"' _ "$rc" "$out"
 done
 
+# every other literal the cheap test before a rule knows (a rule whose regex stands there is only run on a line that holds one)
+for pair in "github-token:github""_pat_$(printf 'a%.0s' $(seq 1 60))" "github-token:gh""s_$(printf 'a%.0s' $(seq 1 36))" "aws-key:AS""IAIOSFODNN7EXAMPLE" "stripe-key:rk_li""ve_$(printf 'c%.0s' $(seq 1 24))" \
+  "slack-token:xox""p-1234567890-abcdefghij" "generic-secret:API""_KEY = Zq8xK2mPv9LrT4wYh7Nc" "generic-secret:api""key: Zq8xK2mPv9LrT4wYh7Nc" "generic-secret:Pass""wd=Zq8xK2mPv9LrT4wYh7Nc" "generic-secret:client_sec""ret: Zq8xK2mPv9LrT4wYh7Nc" "generic-secret:TOK""EN=Zq8xK2mPv9LrT4wYh7Nc"; do
+  id=${pair%%:*}; val=${pair#*:}
+  s=$(mk "add $id" "app/conf.txt=x = $val")
+  run secret-scan "$s" "${enforce[@]}"; DESC="$id is found behind the cheap test (${val:0:6}...)"; check grep -q "\[$id\] app/conf.txt:1" <<<"$out"
+done
+
 s=$(mk clean "app/a.txt=hello world" "app/b.txt=password: \${DB_PASSWORD}")
 DESC="clean content and placeholders pass in enforce mode"; check accepts secret-scan "$s" "${enforce[@]}"
 s=$(mk sops "secrets/prod.yml=db: ENC[AES256_GCM,data:abcdefghijklmnopqrstuvwxyz0123456789,tag:x]")
@@ -136,8 +144,8 @@ DESC="moved: ... the same without any moved-from.list"; rm -f "$tmp/g/moved-from
 DESC="moved: a source that holds the blob but is declared for another repository does not help"; declare_src "org/else org/src $old"; rund "$old"; check test "$rc" -ne 0
 declare_src "org/dest org/src $old"
 DESC="moved: the declared, pinned source lets the old commit through"; rund "$old"; check test "$rc" -eq 0
-DESC="moved: ... and says so"; check grep -q "waived" <<<"$out"
-DESC="moved: ... the findings log records it as action=moved with the blob"; check grep -q "rule=age-key class=strict action=moved file=fixture.txt blob=" "$tmp/g/findings.log"
+DESC="moved: ... and says so"; check grep -q "files of the moved history are already in the declared source and were not read again" <<<"$out"
+DESC="moved: ... the findings log records it as rule=moved-blob action=moved with the blob"; check grep -q "rule=moved-blob action=moved file=fixture.txt blob=" "$tmp/g/findings.log"
 DESC="moved: ... the log and the message never hold the key"; check bash -c '! grep -qF -e "$1" "$2" && ! grep -qF -e "$1" <<<"$3"' _ "$age" "$tmp/g/findings.log" "$out"
 DESC="moved: a source that is declared with the destination itself is ignored"; declare_src "org/dest org/dest $old"; rund "$old"; check test "$rc" -ne 0
 DESC="moved: a line in the old two-field form (no pinned commit) waives nothing"; declare_src "org/dest org/src"; rund "$old"; check test "$rc" -ne 0
@@ -151,6 +159,33 @@ n=$(mq "key in a new file with the marker" "added.txt=another = $age # push-guar
 tomove "$n"; DESC="moved: the inline marker still works on new work"; rund "$n"; check test "$rc" -eq 0
 n=$(mq "a new commit without a finding" "docs.txt=hello")
 tomove "$n"; DESC="moved: a clean new commit on top of the moved history passes"; rund "$n"; check test "$rc" -eq 0
+# a moved file put into a subfolder (same blob, new path) passes: the blob is known, the new path is not forbidden; its content is not read again
+sfixture=$("${M[@]}" rev-parse "$old:fixture.txt")
+"${M[@]}" reset -q --hard "$old"; mkdir -p "$tmp/mwork/sub"; "${M[@]}" mv fixture.txt sub/fixture.txt
+"${M[@]}" commit -q -m "moved history: the fixture into a subfolder"; subf=$("${M[@]}" rev-parse HEAD)
+tomove "$subf"; declare_src "org/dest org/src $old"
+DESC="moved: a moved file put into a subfolder (same blob, new path) is accepted"; rund "$subf"; check test "$rc" -eq 0
+DESC="moved: ... the skipped blob is the unchanged fixture blob"; check grep -q "rule=moved-blob action=moved file=sub/fixture.txt blob=$sfixture" "$tmp/g/findings.log"
+# merge commit on top of moved history: the merge's first-parent diff (inherited fixture) is a known blob, a secret added on the merged branch is a new blob
+"${M[@]}" reset -q --hard "$old"; printf 'merged = %s\n' "$age" > "$tmp/mwork/merged.txt"; "${M[@]}" add -A; "${M[@]}" commit -q -m "branch: a new key alongside the moved history"; brc=$("${M[@]}" rev-parse HEAD)
+"${M[@]}" reset -q --hard "$old"; printf 'clean line\n' > "$tmp/mwork/mainline.txt"; "${M[@]}" add -A; "${M[@]}" commit -q -m "mainline: clean on top of moved history"; mainc=$("${M[@]}" rev-parse HEAD)
+"${M[@]}" merge -q --no-edit -m "merge moved history with a secret from a branch" "$brc" >/dev/null; mergec=$("${M[@]}" rev-parse HEAD)
+tomove "$mergec"; declare_src "org/dest org/src $old"
+DESC="moved: a merge commit on top of moved history: a secret added on the merged branch is refused (new blob)"; rund "$mergec"; check test "$rc" -ne 0
+DESC="moved: ... the merge names the new file, not the moved fixture"; check bash -c 'grep -q "merged.txt" <<<"$1" && ! grep -q "REJECT.* fixture.txt" <<<"$1"' _ "$out"
+"${M[@]}" reset -q --hard "$mainc"; echo clean > "$tmp/mwork/cleanbr.txt"; "${M[@]}" add -A; "${M[@]}" commit -q -m "clean branch head on moved history"; cleanbr=$("${M[@]}" rev-parse HEAD)
+"${M[@]}" reset -q --hard "$mainc"; "${M[@]}" merge -q --no-edit -m "merge of a clean branch on moved history" "$cleanbr" >/dev/null; mergeclean=$("${M[@]}" rev-parse HEAD)
+tomove "$mergeclean"; declare_src "org/dest org/src $old"
+DESC="moved: a clean merge commit on top of moved history passes"; rund "$mergeclean"; check test "$rc" -eq 0
+# a CHANGED blob of a moved file is a new blob: a finding in it is refused (the fixture blob itself stays known)
+n=$(mq "moved fixture changed, key added" "fixture.txt=$(printf 'fixture = %s\nchanged = %s' "$age" "$age")")
+tomove "$n"; declare_src "org/dest org/src $old"
+DESC="moved: a finding in a changed blob of a moved file is refused (new blob)"; rund "$n"; check test "$rc" -ne 0
+# a moved (known) blob under a FORBIDDEN file name is refused: the file-name rule is still checked for known blobs
+"${M[@]}" reset -q --hard "$old"; "${M[@]}" rm -q fixture.txt; printf 'fixture = %s\n' "$age" > "$tmp/mwork/.env"
+"${M[@]}" add -A; "${M[@]}" commit -q -m "moved fixture content under a forbidden name"; badname=$("${M[@]}" rev-parse HEAD)
+tomove "$badname"; declare_src "org/dest org/src $old"
+DESC="moved: a finding in a moved file whose NAME is forbidden is refused (name rule still applies to known blobs)"; rund "$badname"; check grep -q "REJECT \[secret-file-name\] .env" <<<"$out"
 # a forbidden file name is not covered by the blob waiver, even if the blob is in the pinned history
 "${M[@]}" reset -q --hard "$old"; printf 'A=1\n' > "$tmp/mwork/.env"; "${M[@]}" add -A; "${M[@]}" commit -q -m "env in the old repository"; envc=$("${M[@]}" rev-parse HEAD)
 "${M[@]}" push -q "$repos/org/src.git" "$envc:refs/heads/main" -f; tomove "$envc"; declare_src "org/dest org/src $envc"
