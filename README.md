@@ -39,6 +39,7 @@ Pattern file (UTF-8, one directive per line, `#` starts a comment):
 | `<kind> <regex>` | a pattern; `<kind>` is a lowercase word such as `host` or `address`, `<regex>` a regular expression that runs to the end of the line |
 | `@ignore-path <glob>` | files whose path matches are never scanned |
 | `@allow-line <kind> <regex>` | a line that matches is not reported for that kind (licence and authorship lines) |
+| `@allow-in <glob> <kind> <regex>` | in the files the glob matches (`*` crosses `/`), what the expression matches is taken out of a line before that kind looks at it; the rest of the line is judged. A kind of `*` means every kind of the patterns. `cidx check` also drops a key or token finding of exactly the named kind on a line the expression matches |
 
 A deployment that keeps its private values as a list for `grep -i -E -f` (one expression per line, blank lines and lines starting with `#` left out) gives that file with `--pattern-list FILE`, alone or beside a pattern file, to `leak-scan` and `cidx check` alike: every line is matched without regard to case and reports the kind `private-identifier`. The form is never guessed from the content. The expressions are read by the dialect below.
 

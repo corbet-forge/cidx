@@ -42,6 +42,16 @@ pub struct Rules {
     pub patterns: Vec<Pattern>,
     pub ignore_paths: Vec<Glob>,
     pub allow_lines: BTreeMap<String, Vec<Regex>>,
+    pub allow_in: Vec<AllowIn>,
+}
+
+/// `@allow-in`: in the files of `glob`, what `regex` matches is not reported for `kind`.
+#[derive(Debug)]
+pub struct AllowIn {
+    pub glob: Glob,
+    /// a kind, or `*` for every kind of the patterns
+    pub kind: String,
+    pub regex: Regex,
 }
 
 /// The kind every line of a pattern list reports.
@@ -52,6 +62,7 @@ impl Rules {
     pub fn extend(&mut self, other: Rules) {
         self.patterns.extend(other.patterns);
         self.ignore_paths.extend(other.ignore_paths);
+        self.allow_in.extend(other.allow_in);
         for (kind, lines) in other.allow_lines {
             self.allow_lines.entry(kind).or_default().extend(lines);
         }
@@ -135,6 +146,19 @@ pub fn parse_patterns(text: &str, origin: &str) -> Res<Rules> {
                 .entry(sub[0].to_string())
                 .or_default()
                 .push(regex);
+        } else if head == "@allow-in" {
+            let sub = pyish::split_ws(rest, 2);
+            if sub.len() != 3 || !(sub[1] == "*" || is_kind(sub[1])) {
+                return Err(ConfigError(format!(
+                    "{origin}:{lineno}: @allow-in needs a path glob, a kind and a regex"
+                )));
+            }
+            let regex = compile(pyish::strip(sub[2]), origin, lineno)?;
+            rules.allow_in.push(AllowIn {
+                glob: Glob::new(sub[0]),
+                kind: sub[1].to_string(),
+                regex,
+            });
         } else if head.starts_with('@') {
             return Err(ConfigError(format!(
                 "{origin}:{lineno}: unknown directive {head}"

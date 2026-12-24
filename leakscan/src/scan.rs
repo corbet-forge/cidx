@@ -209,6 +209,43 @@ pub fn is_ignored(path: &str, rules: &Rules, extra: &[pyish::Glob]) -> bool {
     })
 }
 
+/// Whether `kind` is still found in `line` once what `@allow-in` allows in this file is taken out of it; the rest of the
+/// line is judged as before.
+fn still_holds(path: &str, line: &str, kind: &str, rules: &Rules) -> bool {
+    let mut left = line.as_bytes().to_vec();
+    let mut taken = false;
+    for allow in &rules.allow_in {
+        if (allow.kind == "*" || allow.kind == kind) && allow.glob.matches(path) {
+            // an expression that could not judge the line as a whole takes nothing out of it
+            let (spans, gave_up) = matches_in(&allow.regex, line);
+            for (start, end) in spans.into_iter().filter(|_| !gave_up) {
+                left[start..end].fill(b' ');
+                taken |= end > start;
+            }
+        }
+    }
+    if !taken {
+        return true;
+    }
+    // whole matches are replaced, so no character is cut in two
+    let left = String::from_utf8_lossy(&left);
+    rules
+        .patterns
+        .iter()
+        .filter(|pattern| pattern.kind == kind)
+        .any(|pattern| {
+            let (found, gave_up) = matches_in(&pattern.regex, &left);
+            gave_up || !found.is_empty()
+        })
+}
+
+/// Whether `@allow-in` names this kind of key or token (by name, `*` does not reach them), this file and something in this line.
+pub fn secret_allowed(path: &str, line: &str, kind: &str, rules: &Rules) -> bool {
+    rules.allow_in.iter().any(|allow| {
+        allow.kind == kind && allow.glob.matches(path) && holds(&allow.regex, line) == Some(true)
+    })
+}
+
 pub fn scan_text(path: &str, text: &str, rules: &Rules, reveal: bool) -> Res<Vec<Finding>> {
     let mut found = Vec::new();
     for (index, raw) in text.split('\n').enumerate() {
@@ -224,6 +261,7 @@ pub fn scan_text(path: &str, text: &str, rules: &Rules, reveal: bool) -> Res<Vec
                 .get(*kind)
                 .is_some_and(|list| list.iter().any(|regex| holds(regex, line) == Some(true)))
         });
+        kinds.retain(|kind| still_holds(path, line, kind, rules));
         found.extend(not_judged(path, index + 1, line, unjudged));
         if !kinds.is_empty() {
             let shown = excerpt_of(line, rules, reveal)?;

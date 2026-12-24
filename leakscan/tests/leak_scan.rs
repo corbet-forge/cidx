@@ -808,3 +808,35 @@ fn an_allow_line_holds_on_the_whole_line_or_not_at_all() {
     assert_eq!(run.status, 1, "{}{}", run.out, run.err);
     assert!(run.out.contains("f:1: host: "), "{}", run.out);
 }
+
+#[test]
+fn allow_in_takes_out_what_it_matches_in_the_named_files_only() {
+    let rules = "person \\bAlice\\b\nperson \\balic\\b\nmail [a-z]+@example\\.org\n\
+                 @allow-in *CLA.md person \\bAlice\\b\n@allow-in * mail \\bbot@example\\.org\n";
+    let run = scan_of(
+        rules,
+        &[
+            ("CLA.md", "Alice\n"),
+            ("other", "Alice\n"),
+            ("LICENSE", "bot@example.org\n"),
+            ("m", "bot@example.org and eve@example.org\n"),
+        ],
+    );
+    assert!(!run.out.contains("CLA.md"), "{}", run.out);
+    assert!(run.out.contains("other:1: person"), "{}", run.out);
+    assert!(!run.out.contains("LICENSE"), "{}", run.out);
+    assert!(run.out.contains("m:1: mail"), "{}", run.out);
+    // the rest of an allowed line is still judged
+    let run = scan_of(rules, &[("CLA.md", "Alice, login alic\n")]);
+    assert!(run.out.contains("CLA.md:1: person"), "{}", run.out);
+}
+
+#[test]
+fn an_allow_in_expression_that_gives_up_takes_out_nothing() {
+    let rules = "host zyxhost[0-9]+\n@allow-in * host zyxhost7|(?:(a)|\\1)+(?=b)\n";
+    let run = scan_of(rules, &[("f", "zyxhost7\n")]);
+    assert_eq!(run.status, 0, "{}{}", run.out, run.err);
+    let line = format!("zyxhost7 {}\n", "a".repeat(60));
+    let run = scan_of(rules, &[("f", &line)]);
+    assert!(run.out.contains("f:1: host: "), "{}{}", run.out, run.err);
+}

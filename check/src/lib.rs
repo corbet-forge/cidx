@@ -23,6 +23,7 @@ use leakscan::scan::{mask_path, Finding};
 use leakscan::source::{
     git_tree_entries, git_tree_heads, git_tree_links, index_links, iter_directory, Entry,
 };
+use leakscan::walk::What;
 use leakscan::walk::{parse_refs, refs_within, walk_since};
 use serde::{Deserialize, Serialize};
 
@@ -253,6 +254,24 @@ fn evaluate(
         let _ = hist;
     }
     secret_findings.extend(secrets::scan_entries(entries, &allow_for_secrets, &exclude));
+    if let Some(rules) = &rules {
+        secret_findings.retain(|found| {
+            !entries
+                .iter()
+                .find(|(path, _)| *path == found.path)
+                .and_then(|(_, data)| {
+                    let text = String::from_utf8_lossy(data);
+                    let line = text.split('\n').nth(found.line.checked_sub(1)?)?;
+                    Some(leakscan::scan::secret_allowed(
+                        &found.path,
+                        line,
+                        &found.kind,
+                        rules,
+                    ))
+                })
+                .unwrap_or(false)
+        });
+    }
     findings.extend(secret_findings);
 
     // Licence (tree at the revision / directory)
@@ -333,6 +352,11 @@ pub fn check_history(repo: &str, rev: &str, opts: &CheckOptions) -> Res<CheckRep
             return Ok(());
         }
         for hit in secrets::history_hits(item, &allow) {
+            if let (Some(rules), What::Line { text, .. }) = (&rules, &item.what) {
+                if leakscan::scan::secret_allowed(item.path, text, &hit.kind, rules) {
+                    continue;
+                }
+            }
             let shown = match &rules {
                 Some(rules) => mask_path(item.path, rules, false)?,
                 None => item.path.to_string(),
