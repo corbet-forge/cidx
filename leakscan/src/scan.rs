@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use crate::pyish;
-use fancy_regex::Regex;
+use fancy_regex::{Regex, RegexBuilder};
 
 use crate::rules::{AllowEntry, Res, Rules, ALLOW_FILE};
 
@@ -13,10 +13,10 @@ pub const EXCERPT_WIDTH: usize = 160;
 pub const BINARY_PROBE: usize = 8000;
 /// The kind of a line or path an expression gave up on: it was not judged, so it is never a pass.
 pub const NOT_JUDGED: &str = "not-judged";
-/// A line an expression gives up on as a whole is read in windows of this many bytes,
-const WINDOW: usize = 4096;
-/// that overlap by this many: a match of up to half of it is found whole, wherever it stands.
-const OVERLAP: usize = 1024;
+/// The steps an expression with look-around or back-references may take on a line: the engine's own number, or this many for each
+/// byte of a longer line.
+const STEPS_PER_BYTE: usize = 16;
+const STEPS: usize = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Finding {
@@ -56,52 +56,33 @@ fn matches(regex: &Regex, text: &str) -> (Vec<(usize, usize)>, bool) {
     (found, false)
 }
 
-/// The matches of `regex` in `text`: of the whole text, or, where the expression gives up on that, of overlapping windows.
-/// A match of a window counts if it starts away from a cut, where the window shows the text as it is. The second value says
-/// that a window was given up on too: what stands there is not judged.
-fn matches_in(regex: &Regex, text: &str) -> (Vec<(usize, usize)>, bool) {
-    let (mut found, gave_up) = matches(regex, text);
-    if !gave_up || text.len() <= WINDOW {
-        return (found, gave_up);
+/// `regex` with a number of steps that fits `text`, where that is more than it has already.
+fn longer(regex: &Regex, text: &str) -> Option<Regex> {
+    let steps = text.len().saturating_mul(STEPS_PER_BYTE);
+    if steps <= STEPS {
+        return None;
     }
-    let boundary = |mut at: usize| {
-        while !text.is_char_boundary(at) {
-            at -= 1;
-        }
-        at
-    };
-    let mut gave_up = false;
-    let mut start = 0;
-    loop {
-        let last = start + WINDOW >= text.len();
-        let end = if last {
-            text.len()
-        } else {
-            boundary(start + WINDOW)
-        };
-        let from = if start == 0 { 0 } else { OVERLAP / 2 };
-        let next = if last {
-            text.len()
-        } else {
-            boundary(end - OVERLAP)
-        };
-        let to = if last {
-            end - start + 1
-        } else {
-            next - start + OVERLAP / 2
-        };
-        let (window, failed) = matches(regex, &text[start..end]);
-        gave_up |= failed;
-        found.extend(
-            window
-                .into_iter()
-                .filter(|(at, _)| (from..to).contains(at))
-                .map(|(a, b)| (start + a, start + b)),
-        );
-        if last {
-            return (found, gave_up);
-        }
-        start = next;
+    RegexBuilder::new(regex.as_str())
+        .backtrack_limit(steps)
+        .build()
+        .ok()
+}
+
+/// The matches of `regex` in the whole of `text`, and whether it gave up on the way, also with the steps a long line gets:
+/// then nothing is said about the rest of it. A line is never read in pieces: a piece can show a match, never that there is none.
+fn matches_in(regex: &Regex, text: &str) -> (Vec<(usize, usize)>, bool) {
+    let (found, gave_up) = matches(regex, text);
+    match longer(regex, text) {
+        Some(regex) if gave_up => matches(&regex, text),
+        _ => (found, gave_up),
+    }
+}
+
+/// Whether `regex` matches somewhere in the whole of `text`; `None` where it gave up.
+fn holds(regex: &Regex, text: &str) -> Option<bool> {
+    match regex.is_match(text) {
+        Ok(hit) => Some(hit),
+        Err(_) => longer(regex, text)?.is_match(text).ok(),
     }
 }
 
@@ -112,14 +93,11 @@ fn judge<'r>(text: &str, rules: &'r Rules) -> (BTreeSet<&'r str>, BTreeSet<&'r s
     for pattern in &rules.patterns {
         let kind = pattern.kind.as_str();
         // most lines hold nothing: ask once whether there is anything
-        let hit = match pattern.regex.is_match(text) {
-            Ok(hit) => hit,
-            Err(_) => {
-                let (found, gave_up) = matches_in(&pattern.regex, text);
-                if gave_up {
-                    unjudged.insert(kind);
-                }
-                !found.is_empty()
+        let hit = match holds(&pattern.regex, text) {
+            Some(hit) => hit,
+            None => {
+                unjudged.insert(kind);
+                !matches_in(&pattern.regex, text).0.is_empty()
             }
         };
         if hit {
@@ -241,10 +219,10 @@ pub fn scan_text(path: &str, text: &str, rules: &Rules, reveal: bool) -> Res<Vec
         let (mut kinds, unjudged) = judge(line, rules);
         kinds.retain(|kind| {
             // a line an allow expression gives up on is not allowed
-            !rules.allow_lines.get(*kind).is_some_and(|list| {
-                list.iter()
-                    .any(|regex| !matches_in(regex, line).0.is_empty())
-            })
+            !rules
+                .allow_lines
+                .get(*kind)
+                .is_some_and(|list| list.iter().any(|regex| holds(regex, line) == Some(true)))
         });
         found.extend(not_judged(path, index + 1, line, unjudged));
         if !kinds.is_empty() {

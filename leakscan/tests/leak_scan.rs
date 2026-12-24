@@ -751,8 +751,8 @@ fn a_value_in_the_middle_of_a_very_long_line_is_found_and_so_is_the_rest() {
 }
 
 #[test]
-fn a_value_on_every_seam_of_the_windows_is_found_once_it_is_there() {
-    // longer than the step budget, with the value moved across the cuts
+fn a_value_anywhere_in_a_long_line_is_found_once() {
+    // longer than the engine's own number of steps
     for at in [0, 3060, 3071, 3580, 4090, 7160, 1_199_990] {
         let line = format!("{}zyxhost7 {}", " ".repeat(at), " ".repeat(1_200_000 - at));
         let run = scan_of(HARD, &[("f", &line)]);
@@ -783,4 +783,28 @@ fn a_line_an_expression_cannot_judge_is_a_finding_and_hides_nothing_else() {
     );
     assert!(run.out.contains("other:1: person: "), "{}", run.out);
     assert!(!run.out.contains("aaaaaaaa"), "{}", run.out);
+}
+
+const APART: &str = "(?<![a-z])zyxowner\\b[^\\n]{0,2000}?\\bzyxsecret(?![a-z])";
+
+#[test]
+fn a_match_longer_than_any_piece_of_a_long_line_is_found_and_not_printed() {
+    let value = format!("zyxowner {} zyxsecret", "q7 ".repeat(300));
+    // begins late in a piece of 4 KiB and ends beyond it, where reading a long line in pieces lost it
+    let line = format!("{}zyxhost7 {value} end\n", " ".repeat(3072 * 600 + 3571));
+    let patterns = format!("person {APART}\nhost zyxhost[0-9]+\n");
+    let run = scan_of(&patterns, &[("f", &line)]);
+    assert!(run.out.contains("f:1: person: "), "{}{}", run.out, run.err);
+    assert!(run.out.contains("f:1: host: "), "{}", run.out);
+    assert!(!run.out.contains("q7 q7"), "{}", run.out);
+    assert!(!run.out.contains("zyxowner"), "{}", run.out);
+}
+
+#[test]
+fn an_allow_line_holds_on_the_whole_line_or_not_at_all() {
+    let line = format!("zyxexample {}zyxhost7\n", "ab ".repeat(700_000));
+    let patterns = "host (?<![a-z])zyxhost[0-9]+\n@allow-line host zyxexample(?![^\\n]*zyxhost)\n";
+    let run = scan_of(patterns, &[("f", &line)]);
+    assert_eq!(run.status, 1, "{}{}", run.out, run.err);
+    assert!(run.out.contains("f:1: host: "), "{}", run.out);
 }
