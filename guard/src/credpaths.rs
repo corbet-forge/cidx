@@ -32,11 +32,12 @@ pub fn run(stdin: &str) -> i32 {
             continue;
         }
         if kind == "tree" {
-            let Some(listing) = git::stdout(&["ls-tree", "-r", "--name-only", &target]) else {
+            let Some(listing) = git::stdout(&["ls-tree", "-r", "-z", "--name-only", &target])
+            else {
                 return git_failed(&format!("listing the tree of {}", update.name));
             };
             let hits: Vec<&str> = listing
-                .lines()
+                .split_terminator('\0')
                 .filter(|line| component.is_match(&format!("/{line}")))
                 .collect();
             if !hits.is_empty() {
@@ -45,7 +46,7 @@ pub fn run(stdin: &str) -> i32 {
                     update.name
                 );
                 for line in hits {
-                    eprintln!("  {line}");
+                    eprintln!("  {}", git::printable(line));
                 }
                 bad = true;
             }
@@ -53,8 +54,8 @@ pub fn run(stdin: &str) -> i32 {
         }
         let tip = target;
         // All commits new to the repository (the refs are not updated yet, so --all is what the
-        // forge already has), with no cap; a merge is judged against its first parent. git
-        // quotes a path with control characters, so a line starting with \001 is a commit.
+        // forge already has), with no cap; a merge is judged against its first parent. With -z the
+        // names are as they are; a record of \001 and an object id is a commit.
         let Some(new) = git::stdout(&["rev-list", &tip, "--not", "--all"]) else {
             return git_failed(&format!("listing the new commits of {}", update.name));
         };
@@ -68,7 +69,8 @@ pub fn run(stdin: &str) -> i32 {
                 "-r",
                 "--root",
                 "--name-only",
-                "--diff-filter=ACMR",
+                "-z",
+                "--diff-filter=ACMRT",
                 "-m",
                 "--first-parent",
                 "--format=%x01%H",
@@ -81,11 +83,17 @@ pub fn run(stdin: &str) -> i32 {
         let mut commit = String::new();
         let mut seen = std::collections::HashSet::new();
         if let Some(stdout) = child.stdout.take() {
-            for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
-                let line = String::from_utf8_lossy(&line).into_owned();
-                if let Some(c) = line.strip_prefix('\u{1}') {
+            let mut first = false;
+            for record in BufReader::new(stdout).split(0).map_while(Result::ok) {
+                let mut line = String::from_utf8_lossy(&record).into_owned();
+                if let Some(c) = line.strip_prefix('\u{1}').filter(|c| is_object_id(c)) {
                     commit = c.to_string();
+                    first = true;
                     continue;
+                }
+                // git ends the commit's own line before its first name
+                if std::mem::take(&mut first) && line.starts_with('\n') {
+                    line.remove(0);
                 }
                 if line.is_empty() {
                     continue;
@@ -97,7 +105,7 @@ pub fn run(stdin: &str) -> i32 {
                             update.name
                         ));
                     }
-                    out.push_str(&format!("  {line}\n"));
+                    out.push_str(&format!("  {}\n", git::printable(&line)));
                 }
             }
         }
@@ -110,6 +118,10 @@ pub fn run(stdin: &str) -> i32 {
         }
     }
     i32::from(bad)
+}
+
+fn is_object_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// A hook that cannot read the objects cannot judge them: refuse.

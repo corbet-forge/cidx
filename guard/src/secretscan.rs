@@ -300,7 +300,12 @@ impl Awk<'_> {
         if cls != "path" && !self.blob.is_empty() && self.known.contains(&self.blob) {
             self.res.moved.push_str(&format!(
                 "ts={} repo={} rule={} class={} action=moved file={} blob={}\n",
-                self.cx.ts, self.cx.repo, id, cls, self.file, self.blob
+                self.cx.ts,
+                self.cx.repo,
+                id,
+                cls,
+                git::printable(&self.file),
+                self.blob
             ));
             return;
         }
@@ -325,7 +330,7 @@ impl Awk<'_> {
             "  {} [{}] {}:{} {}. Way out: {}\n",
             if act_reject { "REJECT" } else { "WARN  " },
             id,
-            self.file,
+            git::printable(&self.file),
             self.lineno,
             why,
             way
@@ -337,7 +342,7 @@ impl Awk<'_> {
             id,
             cls,
             if act_reject { "reject" } else { "warn" },
-            self.file
+            git::printable(&self.file)
         ));
         if act_reject {
             self.res.rej = true;
@@ -387,12 +392,14 @@ impl Awk<'_> {
         // a file header only BEFORE the first hunk of a file: after it an added line that starts
         // with `++ ` also shows as `+++ `
         if !self.hunk && line.starts_with("+++ ") {
-            self.file = line.chars().skip(6).collect();
+            // a type change has a section that only deletes: it names no new file
+            self.file = git::header_path(&line[4..]).unwrap_or_default();
             self.prev.clear();
             self.enc = false;
             let slashed = format!("/{}", self.file);
             self.yaml = cfg.yaml_pat.is_match(&slashed);
-            if cfg.path_pat.is_match(&slashed)
+            if !self.file.is_empty()
+                && cfg.path_pat.is_match(&slashed)
                 && !cfg.path_ok.is_match(&slashed)
                 && !self.allow.allowed(&self.file, "secret-file-name", "path")
             {
@@ -492,7 +499,7 @@ fn scan(
         "--no-color",
         "--no-ext-diff",
         "--full-index",
-        "--diff-filter=ACMR",
+        "--diff-filter=ACMRT",
         "--format=%x01%H",
     ];
     let Some(mut child) = git::spawn_with_input(&args, todo.to_string()) else {

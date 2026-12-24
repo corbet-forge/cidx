@@ -217,3 +217,119 @@ fn nothing_behind_a_nul_byte_waives_a_finding() {
         assert!(o.stderr.contains(found), "{found}: {}", o.stderr);
     }
 }
+
+/// A commit that turns the link `name` into a regular file with `content`; its objects reach the bare repository.
+fn link_becomes_file(f: &Forge, name: &str, content: &str) -> (String, String) {
+    git(&f.work, &["reset", "-q", "--hard", &f.base]);
+    let full = f.work.join(name);
+    fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("README", &full).unwrap();
+    git(&f.work, &["add", "-A"]);
+    git(&f.work, &["commit", "-q", "-m", "a link"]);
+    let linked = git(&f.work, &["rev-parse", "HEAD"]);
+    fs::remove_file(&full).unwrap();
+    fs::write(&full, format!("{content}\n")).unwrap();
+    git(&f.work, &["add", "-A"]);
+    git(&f.work, &["commit", "-q", "-m", "a file"]);
+    let changed = git(&f.work, &["rev-parse", "HEAD"]);
+    f.objects(&changed);
+    (linked, changed)
+}
+
+#[test]
+fn a_link_that_becomes_a_file_is_scanned() {
+    let f = Forge::new();
+    let (_, c) = link_becomes_file(&f, "a.txt", &fake_token());
+    let o = f.hook("secret-scan", &c, "refs/heads/main");
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("a.txt:1"), "{}", o.stderr);
+    let (_, clean) = link_becomes_file(&f, "a.txt", "hello");
+    let o = f.hook("secret-scan", &clean, "refs/heads/main");
+    assert_eq!(o.code, 0, "{}", o.stderr);
+}
+
+#[test]
+fn a_link_that_becomes_a_file_in_a_credential_directory_is_refused() {
+    let f = Forge::new();
+    let (linked, c) = link_becomes_file(&f, ".ci-credentials/key", "hello");
+    // the commit with the link alone is refused as an added file; judge the change by itself
+    git(&f.bare, &["update-ref", "refs/heads/linked", &linked]);
+    let o = f.hook("credential-paths", &c, "refs/heads/main");
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains(".ci-credentials/key"), "{}", o.stderr);
+}
+
+#[test]
+fn a_name_with_a_space_or_a_quotation_mark_hides_no_file_name() {
+    let f = Forge::new();
+    for name in [
+        "my dir/.env",
+        "a\"b/.env",
+        "a\\b/.env",
+        "a b\"c/.env",
+        "a\nb/.env",
+    ] {
+        let c = f.commit(&f.base, "x", &[(name, "hello")]);
+        let o = f.hook("secret-scan", &c, "refs/heads/main");
+        assert_eq!(o.code, 1, "{name:?}: {}", o.stderr);
+        assert!(
+            o.stderr.contains("secret-file-name"),
+            "{name:?}: {}",
+            o.stderr
+        );
+    }
+}
+
+#[test]
+fn a_quoted_name_hides_nothing_in_a_credential_directory() {
+    let f = Forge::new();
+    for name in [
+        ".ci-credentials/a\"b",
+        ".ci-credentials/a\\b",
+        ".ci-credentials/a b",
+        ".ci-credentials/a\nb",
+        "x\"y/.ci-credentials/z",
+    ] {
+        let c = f.commit(&f.base, "x", &[(name, "hello")]);
+        let o = f.hook("credential-paths", &c, "refs/heads/main");
+        assert_eq!(o.code, 1, "{name:?}: {}", o.stderr);
+        // the same names in a tagged tree
+        let tree = git(&f.work, &["rev-parse", &format!("{c}^{{tree}}")]);
+        f.objects_of(&tree);
+        let o = f.hook("credential-paths", &tree, "refs/tags/t");
+        assert_eq!(o.code, 1, "tree {name:?}: {}", o.stderr);
+    }
+}
+
+#[test]
+fn an_ordinary_file_with_a_space_or_a_quotation_mark_passes() {
+    let f = Forge::new();
+    for name in [
+        "my dir/notes.txt",
+        "say \"hello\".txt",
+        "back\\slash",
+        "a b",
+    ] {
+        let c = f.commit(&f.base, "x", &[(name, "hello")]);
+        for hook in ["secret-scan", "credential-paths"] {
+            let o = f.hook(hook, &c, "refs/heads/main");
+            assert_eq!(o.code, 0, "{hook} {name:?}: {}", o.stderr);
+        }
+    }
+}
+
+/// The finding names the file as it is, so that the waiver a pusher writes for it matches.
+#[test]
+fn a_waiver_matches_the_name_as_it_is() {
+    let f = Forge::new();
+    let c = f.commit(
+        &f.base,
+        "x",
+        &[
+            (".push-guard-allow", "my*/.env secret-file-name"),
+            ("my dir/.env", "hello"),
+        ],
+    );
+    let o = f.hook("secret-scan", &c, "refs/heads/main");
+    assert_eq!(o.code, 0, "{}", o.stderr);
+}

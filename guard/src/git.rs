@@ -57,6 +57,63 @@ pub fn spawn_with_input(args: &[&str], input: String) -> Option<Child> {
     Some(child)
 }
 
+/// The path a `---`/`+++` header of a patch names, without the trailing tab git puts behind a name with a space and with
+/// its C-style quoting (a quotation mark, a backslash or a control byte in the name) undone. `None` for `/dev/null`.
+pub fn header_path(header: &str) -> Option<String> {
+    let header = header.strip_suffix('\t').unwrap_or(header);
+    let name = match header.strip_prefix('"').and_then(|h| h.strip_suffix('"')) {
+        Some(quoted) => unquote(quoted),
+        None => header.to_string(),
+    };
+    if name == "/dev/null" {
+        return None;
+    }
+    Some(name.chars().skip(2).collect())
+}
+
+fn unquote(quoted: &str) -> String {
+    let mut out = Vec::with_capacity(quoted.len());
+    let mut bytes = quoted.bytes().peekable();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        match bytes.next() {
+            Some(b'a') => out.push(7),
+            Some(b'b') => out.push(8),
+            Some(b't') => out.push(b'\t'),
+            Some(b'n') => out.push(b'\n'),
+            Some(b'v') => out.push(11),
+            Some(b'f') => out.push(12),
+            Some(b'r') => out.push(b'\r'),
+            Some(first @ b'0'..=b'7') => {
+                let mut value = u32::from(first - b'0');
+                while let Some(d) = bytes.next_if(|d| matches!(d, b'0'..=b'7')) {
+                    value = value * 8 + u32::from(d - b'0');
+                }
+                out.push(value as u8);
+            }
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A path as a message or a log line may carry it: a control byte in a name does not start a line of its own.
+pub fn printable(path: &str) -> String {
+    path.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+
 /// One `old new ref` line of a pre-receive hook, split like `read -r old new ref`.
 pub struct RefUpdate {
     pub old: String,
