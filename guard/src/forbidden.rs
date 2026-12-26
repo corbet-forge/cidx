@@ -62,15 +62,19 @@ pub fn run(stdin: &str) -> i32 {
             if !git::output(&["cat-file", "-e", &spec]).is_some_and(|o| o.status.success()) {
                 continue;
             }
-            if git::output(&["merge-base", "--is-ancestor", c, &tip])
-                .is_some_and(|o| o.status.success())
-            {
-                eprintln!(
+            // 0 it is an ancestor, 1 it is not; anything else is no answer, and no answer refuses
+            match git::output(&["merge-base", "--is-ancestor", c, &tip]).and_then(|o| o.status.code()) {
+                Some(1) => continue,
+                Some(0) => eprintln!(
                     "REJECTED {}: it contains {c}, a commit that must never come back to {repo} (forbidden_commits in the forge's state file).",
                     update.name
-                );
-                bad = true;
+                ),
+                _ => eprintln!(
+                    "REJECTED {}: git could not say whether it contains {c}; the push is refused because it cannot be judged.",
+                    update.name
+                ),
             }
+            bad = true;
         }
     }
     i32::from(bad)

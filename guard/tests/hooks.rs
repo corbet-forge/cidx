@@ -217,3 +217,38 @@ fn forbidden_commits_rejects_when_its_list_is_missing() {
     );
     assert_eq!(ok.code, 0, "{}", ok.stderr);
 }
+
+#[test]
+fn forbidden_commits_refuses_a_push_whose_history_it_cannot_walk() {
+    let f = Forge::new();
+    let old = f.commit(&f.base, "the old history", &[("a.txt", "one")]);
+    let middle = f.commit(&f.base, "a change", &[("b.txt", "two")]);
+    let tip = f.commit(&middle, "another", &[("c.txt", "three")]);
+    git(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            f.bare.to_str().unwrap(),
+            &format!("{old}:refs/heads/old"),
+            &format!("{tip}:refs/heads/next"),
+        ],
+    );
+    let list = f.guard.join("forbidden.list");
+    std::fs::write(&list, format!("org/repo {old}\n")).unwrap();
+    let env = [("GUARD_FORBIDDEN_LIST", list.to_str().unwrap())];
+    let push = format!("{} {tip} refs/heads/main", f.base);
+    let ok = f.run(bin(), "forbidden-commits", &push, &env);
+    assert_eq!(ok.code, 0, "{}", ok.stderr);
+    // the commit between the tip and the root is gone: git cannot say whether the old one is an ancestor
+    let gone = find_object(&f.bare, &middle);
+    std::fs::remove_file(gone).unwrap();
+    let o = f.run(bin(), "forbidden-commits", &push, &env);
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("cannot be judged"), "{}", o.stderr);
+}
+
+/// The loose object of `oid` in a bare repository.
+fn find_object(bare: &std::path::Path, oid: &str) -> std::path::PathBuf {
+    bare.join("objects").join(&oid[..2]).join(&oid[2..])
+}
