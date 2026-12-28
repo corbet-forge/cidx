@@ -7,7 +7,6 @@
 //! names the place in the pushed repository and never what was found in the twin: the message reaches whoever pushes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -26,6 +25,12 @@ const PIECE: usize = 40;
 /// One private piece starts at every line and at every STEP characters: a copied line of PIECE characters is always found, and so
 /// is any copied run of PIECE + STEP, wherever it stands and however it is wrapped or indented.
 const STEP: usize = 20;
+/// The house licence as every public repository carries it. Its words are never private, wherever the twin repeats them
+/// (a register of licences, the twin's own LICENSE.md).
+const HOUSE: [&str; 2] = [
+    include_str!("../house/LICENSE.md"),
+    include_str!("../house/REUSE.toml"),
+];
 /// Shorter names ("a", "v2") are in every text.
 const SHORTEST_NAME: usize = 3;
 /// Pictures and fonts are no UTF-8; any other file that is not would hide its text (UTF-16) from this check.
@@ -228,21 +233,37 @@ fn pieces(text: &str) -> Vec<Piece> {
         }
         chars.push((c, line, std::mem::take(&mut start)));
     }
-    let windows = chars.windows(PIECE).enumerate();
-    windows
+    // The fingerprint rolls from one character to the next: a private repository's whole history is millions of pieces.
+    let first = (1..PIECE).fold(1, |power, _| times(power, BASE));
+    let letter = |c: char| usize::from(c.is_alphanumeric());
+    let (mut print, mut letters, mut found) = (0, 0, Vec::new());
+    for (end, (c, ..)) in chars.iter().enumerate() {
+        if let Some((gone, ..)) = end.checked_sub(PIECE).map(|at| chars[at]) {
+            print = (print + PRIME - times(u64::from(gone), first)) % PRIME;
+            letters -= letter(gone);
+        }
+        print = (times(print, BASE) + u64::from(*c)) % PRIME;
+        letters += letter(*c);
         // a ruler or the edge of a table is no text
-        .filter(|(_, w)| w.iter().filter(|(c, ..)| c.is_alphanumeric()).count() >= PIECE / 2)
-        .map(|(at, w)| {
-            let mut print = DefaultHasher::new();
-            w.iter().for_each(|(c, ..)| c.hash(&mut print));
-            let (_, line, start) = w[0];
-            Piece {
-                print: print.finish(),
+        if end + 1 >= PIECE && letters >= PIECE / 2 {
+            let at = end + 1 - PIECE;
+            let (_, line, start) = chars[at];
+            found.push(Piece {
+                print,
                 line,
                 indexed: start || at % STEP == 0,
-            }
-        })
-        .collect()
+            });
+        }
+    }
+    found
+}
+
+/// The fingerprint is the piece read as a number to this base, modulo a prime (2^61 - 1) that leaves room for a sum in 64 bits.
+const PRIME: u64 = (1 << 61) - 1;
+const BASE: u64 = 0x0b5a_d4ce_da1c_e2a9;
+
+fn times(a: u64, b: u64) -> u64 {
+    (u128::from(a) * u128::from(b) % u128::from(PRIME)) as u64
 }
 
 fn is_picture(path: &str) -> bool {
@@ -386,8 +407,8 @@ impl Twin {
             })
             .map_err(|e| format!("the private repository: {e}"))?;
         }
-        for line in allowed.lines() {
-            for piece in pieces(line) {
+        for text in allowed.lines().chain(HOUSE) {
+            for piece in pieces(text) {
                 found.remove(&piece.print);
             }
         }
@@ -689,4 +710,21 @@ fn usage() -> i32 {
         "usage: cidx-guard clean-copy --twin PRIVATE_REPOSITORY [--repo PUBLIC_REPOSITORY] [--show] [REV]"
     );
     2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A piece has the same fingerprint wherever it stands, and another text has another one.
+    #[test]
+    fn a_fingerprint_does_not_depend_on_the_place() {
+        let copied = "Ein Satz, der überall denselben Abdruck hat, wo er auch steht.";
+        let prints = |text: &str| -> Vec<u64> { pieces(text).iter().map(|p| p.print).collect() };
+        let alone = prints(copied);
+        assert_eq!(alone.len(), copied.chars().count() + 1 - PIECE);
+        assert_eq!(alone.iter().collect::<HashSet<_>>().len(), alone.len());
+        let within = prints(&format!("{}\n  {copied} und weiter", "x9 ".repeat(100)));
+        assert!(within.windows(alone.len()).any(|w| w == alone));
+    }
 }

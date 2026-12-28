@@ -10,6 +10,8 @@ const RULES: &str =
     "folders = [\".\", \"src\", \"works\"]\ntypes = [\"rs\", \"md\", \"toml\"]\nworks = [\"works\"]\n";
 const SENTENCE: &str = "She speaks slowly, as if every word had to cross a river first.";
 
+const HOUSE_LICENCE: &str = "| tool | `LGPL-3.0-only WITH LGPL-3.0-linking-exception` | agreed with nobody but the two of us at the river |\n";
+
 struct Pair {
     forge: Forge,
     private: PathBuf,
@@ -286,6 +288,7 @@ fn common_ground_is_not_private() {
         ("src/styles.rs", licence),
         (".gitkeep", ""),
         ("works/dr.moon/a.md", "The moon.\n"),
+        ("works/register.md", HOUSE_LICENCE),
     ] {
         fs::create_dir_all(source.join(path).parent().unwrap()).unwrap();
         fs::write(source.join(path), text).unwrap();
@@ -297,8 +300,21 @@ fn common_ground_is_not_private() {
         &["push", "-q", p.private.to_str().unwrap(), "main"],
     );
     let text = format!("{licence}\n// styles by dr who");
-    let o = p.push("x", &[("src/a.rs", &text), ("works/.gitkeep", "")]);
+    let house = [
+        ("LICENSE.md", include_str!("../house/LICENSE.md")),
+        ("REUSE.toml", include_str!("../house/REUSE.toml")),
+    ];
+    let files = [&house[..], &[("src/a.rs", &text), ("works/.gitkeep", "")]].concat();
+    let o = p.push("x", &files);
     assert_eq!(o.code, 0, "{}", o.stderr);
+    // the rest of the private line that names the licence stays private
+    p.refused(
+        &[(
+            "src/a.rs",
+            "agreed with nobody but the two of us at the river",
+        )],
+        "src/a.rs:1: a text of the private",
+    );
     p.refused(
         &[("src/a.rs", "// Dr. Moon")],
         "src/a.rs:1: a name of the private",
