@@ -18,13 +18,17 @@ fn main() -> ExitCode {
         match args.get(1) {
             Some(first) => (first.clone(), &args[2..]),
             None => {
-                eprintln!("usage: cidx-guard secret-scan|ai-attribution|forbidden-commits|credential-paths|patterns");
+                eprintln!("usage: cidx-guard secret-scan|ai-attribution|forbidden-commits|credential-paths|clean-copy|patterns");
                 return ExitCode::from(2);
             }
         }
     };
     if hook == "patterns" {
         return ExitCode::from(guard::patterns_command(rest) as u8);
+    }
+    // with arguments it judges two repositories by hand; the hook has none
+    if hook == "clean-copy" && !rest.is_empty() {
+        return ExitCode::from(guard::cleancopy::by_hand(rest) as u8);
     }
     let stdin = guard::read_stdin();
     ExitCode::from(guard::run_hook(&hook, &stdin) as u8)

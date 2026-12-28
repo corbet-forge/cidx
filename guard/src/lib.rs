@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! The forge's pre-receive guards: what a push may not bring in, decided before the content is
-//! on the forge. Four hooks (`secret-scan`, `ai-attribution`, `forbidden-commits`,
-//! `credential-paths`) in one program; the policy data (`patterns.sh`, the lists) stays beside
+//! on the forge. Five hooks (`secret-scan`, `ai-attribution`, `forbidden-commits`,
+//! `credential-paths`, `clean-copy`) in one program; the policy data (`patterns.sh`, the lists) stays beside
 //! it as files, read when the hook runs.
 
 pub mod aiattr;
+pub mod cleancopy;
 pub mod credpaths;
 pub mod ere;
 pub mod forbidden;
@@ -18,11 +19,12 @@ use std::io::Read;
 #[derive(Debug)]
 pub struct Fault(pub String);
 
-pub const HOOKS: [&str; 4] = [
+pub const HOOKS: [&str; 5] = [
     "secret-scan",
     "ai-attribution",
     "forbidden-commits",
     "credential-paths",
+    "clean-copy",
 ];
 
 /// The directory of the guard's data files: `$GUARD_DIR`, else the directory of the program
@@ -51,6 +53,7 @@ pub fn run_hook(hook: &str, stdin: &str) -> i32 {
         "ai-attribution" => aiattr::run(stdin),
         "forbidden-commits" => forbidden::run(stdin),
         "credential-paths" => credpaths::run(stdin),
+        "clean-copy" => cleancopy::run(stdin),
         other => {
             eprintln!("cidx-guard: unknown hook {other}");
             2

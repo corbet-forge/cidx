@@ -9,7 +9,7 @@ The guards of what may leave or enter: the scanner that finds private values in 
 | Package | Kind | What |
 |---|---|---|
 | [`leakscan`](leakscan/) | library and program `leak-scan` | finds private values from a pattern file the caller supplies; tree, revision (`--git`), history (`--history`), sweep over a directory of repositories (`--sweep`) |
-| [`guard`](guard/) | library and program `cidx-guard` | the four pre-receive hooks `secret-scan`, `ai-attribution`, `forbidden-commits`, `credential-paths` in one program; `cidx-guard patterns ai` prints one pattern of the policy file |
+| [`guard`](guard/) | library and program `cidx-guard` | the five pre-receive hooks `secret-scan`, `ai-attribution`, `forbidden-commits`, `credential-paths`, `clean-copy` in one program; `cidx-guard patterns ai` prints one pattern of the policy file |
 | [`check`](check/) | library and program `cidx` | unified exchange check (`cidx check`): private values, built-in secrets, and REUSE-compatible licence compliance |
 
 ## leak-scan
@@ -57,7 +57,7 @@ The scan is a text scan, not an information-flow proof: a value that is split, e
 
 ## cidx-guard
 
-Forgejo runs `hooks/pre-receive.d/*` of every repository. The program is linked there under the name of each hook (`secret-scan`, `ai-attribution`, `forbidden-commits`, `credential-paths`) and decides from its own name; `cidx-guard <hook>` does the same by hand. The push arrives on stdin (`<old> <new> <ref>` per updated ref); exit 1 and a message on stderr refuse it, exit 0 accepts. A hook that cannot decide refuses (fail closed).
+Forgejo runs `hooks/pre-receive.d/*` of every repository. The program is linked there under the name of each hook (`secret-scan`, `ai-attribution`, `forbidden-commits`, `credential-paths`, `clean-copy`) and decides from its own name; `cidx-guard <hook>` does the same by hand. The push arrives on stdin (`<old> <new> <ref>` per updated ref); exit 1 and a message on stderr refuse it, exit 0 accepts. A hook that cannot decide refuses (fail closed).
 
 | Hook | Refuses a push whose new commits |
 |---|---|
@@ -65,10 +65,31 @@ Forgejo runs `hooks/pre-receive.d/*` of every repository. The program is linked 
 | `ai-attribution` | carry AI attribution in message or identity (branches named after an AI tool are exempt) |
 | `forbidden-commits` | have a commit of the generated list as an ancestor |
 | `credential-paths` | add or change a file inside a runner credential directory |
+| `clean-copy` | carry something of a private repository into its public twin (below) |
 
 The policy is data beside the program, read when a hook runs (`$GUARD_DIR`, else the directory of the program): `patterns.sh` (plain `name='value'` assignments, POSIX extended regular expressions), `secret-scan-allow.list`, `moved-from.list`, `forbidden-commits.list`, and the log `findings.log` that `secret-scan` appends to. `cidx-guard patterns ai|ai-branch [--file patterns.sh]` prints one pattern, so a program outside the forge uses the same source instead of a copy. `GUARD_FORBIDDEN_LIST` points `forbidden-commits` at another list (tests only; the installed hook reads the fixed default list path, and refuses every push while that file is missing, so the installer must deliver it before it links the hook).
 
 A pattern that cannot be translated faithfully is an error, never a silent change: an escape with a meaning of its own in grep and awk (a backslash before a letter, a digit, `<` or `>`: `\s`, `\w`, `\b`, `\<`, `\1`), a quantifier right after a quantifier (`x+?`, which is "optional" to grep and "as few as possible" to the engine) or `(?` makes the hook refuse the push, a `secret_rules` line with fewer than three fields or a class other than `strict`, `token`, `generic` does the same, and `cidx-guard patterns` exits non-zero. Write a character class instead of an escape.
+
+### clean-copy
+
+A public repository `cln-<name>` holds the tools of the private `<name>` beside it, never its content. The tools are changed in the public one and merged into the private one. The hook judges every push to a repository whose name starts with `cln-`; any other repository passes at once. The rules are `clean.toml` on the default branch of the **private** repository, so a push to the public one cannot widen them:
+
+```toml
+folders = [".", "src", "docs", "works"]   # "." = files at the root; the others with everything below them
+types = ["rs", "toml", "md", "LICENSE"]   # endings, or whole file names
+works = ["works"]                         # empty in the public one: only README.md or .gitkeep directly in it
+```
+
+Everything in the private repository, now or ever, at a path these rules keep out of the public one is private: a folder nobody thought of too. Outside the `works` folders, what the private repository also has at a public path (a licence line, the word "styles") is public; a work is private wherever else it stands. The push is refused when a new commit has a path outside the rules, a symbolic link, a submodule, a Git LFS file, a file that is neither UTF-8 text nor a picture or font, a file identical to a private one, text copied from one (a whole line of 40 or more characters, or any 60 in a row, however wrapped or indented), or the name of a private file or folder as whole words (in a file, a path, a message, a tag; neither case nor accents count; paths that start with a dot give no names). Every new commit is judged, not only the last state. A wiki push is refused, and every push while the private repository or its `clean.toml` cannot be read.
+
+A refusal names the place in the public repository, never what was found. A common word that is also a file name goes into `clean-names-ok.txt` of the private repository, one word or line per line; that file may never be in the public one.
+
+Who wrote a commit is not judged, and neither is a commit the public repository already has: judge its whole history by hand first.
+
+By hand, over a whole history and before anything is published: `cidx-guard clean-copy --twin PRIVATE [--repo PUBLIC] [--show] [REV]`. `--show` prints the private names it found, for your own eyes.
+
+It does not see a paraphrase, a picture made from the content, issues or releases.
 
 ## Deliberate differences from the shell hooks
 
