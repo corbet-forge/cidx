@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const RULES: &str =
@@ -84,15 +84,12 @@ impl Pair {
         let f = &self.forge;
         git(&f.work, &["reset", "-q", "--hard", parent]);
         git(&f.work, &["clean", "-qfd"]);
+        // straight into the index: not every file system takes a name that is not UTF-8, git does
         for (path, content) in files {
-            use std::ffi::OsStr;
-            use std::os::unix::ffi::OsStrExt;
-            let rel = Path::new(OsStr::from_bytes(path));
-            let full = f.work.join(rel);
-            fs::create_dir_all(full.parent().unwrap()).unwrap();
-            fs::write(&full, content).unwrap();
+            let blob = git_stdin(&f.work, &["hash-object", "-w", "--stdin"], content);
+            let entry = [format!("100644 {blob}\t").as_bytes(), path, b"\0"].concat();
+            git_stdin(&f.work, &["update-index", "-z", "--index-info"], entry);
         }
-        git(&f.work, &["add", "-A"]);
         git(&f.work, &["commit", "-q", "--allow-empty", "-m", message]);
         let sha = git(&f.work, &["rev-parse", "HEAD"]);
         f.objects(&sha);

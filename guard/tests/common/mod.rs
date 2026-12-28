@@ -259,7 +259,7 @@ pub fn run_with_stdin(dir: &str, args: &[&str], input: &str) {
 }
 
 /// Run git in `dir` with `input` on stdin and return its stdout.
-pub fn git_stdin(dir: &Path, args: &[&str], input: &str) -> String {
+pub fn git_stdin(dir: &Path, args: &[&str], input: impl AsRef<[u8]>) -> String {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -274,7 +274,7 @@ pub fn git_stdin(dir: &Path, args: &[&str], input: &str) -> String {
         .stdin
         .take()
         .unwrap()
-        .write_all(input.as_bytes())
+        .write_all(input.as_ref())
         .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "git {args:?}");
