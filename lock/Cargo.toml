@@ -1,0 +1,47 @@
+[package]
+name = "cflk"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
+description = "Folder lock: locks single folders and files inside a Git repository, each with its own key; the forge only holds locked blocks"
+repository = "https://example.invalid/cidx"
+keywords = ["git", "encryption", "openbao", "age"]
+categories = ["command-line-utilities", "cryptography"]
+
+[lib]
+name = "cflk"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cflk"
+path = "src/main.rs"
+
+[dependencies]
+age = { version = "0.13", default-features = false }
+age-core = "0.13"
+anyhow = "1"
+base64 = "0.22"
+hmac = "0.13"
+rand = "0.10"
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+# The encryption of the connection comes from graviola: it needs no C compiler, so the program is one static file like its neighbours, and it has
+# the key exchange that a quantum computer does not open either.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-graviola = "0.4"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json"] }
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"

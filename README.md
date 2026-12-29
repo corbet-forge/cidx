@@ -10,6 +10,7 @@ The guards of what may leave or enter: the scanner that finds private values in 
 |---|---|---|
 | [`leakscan`](leakscan/) | library and program `leak-scan` | finds private values from a pattern file the caller supplies; tree, revision (`--git`), history (`--history`), sweep over a directory of repositories (`--sweep`) |
 | [`guard`](guard/) | library and program `cidx-guard` | the five pre-receive hooks `secret-scan`, `ai-attribution`, `forbidden-commits`, `credential-paths`, `clean-copy` in one program; `cidx-guard patterns ai` prints one pattern of the policy file |
+| [`lock`](lock/) | library and program `cflk` | locks single folders and files inside a repository, each with a key of its own; the forge only ever holds locked blocks |
 | [`check`](check/) | library and program `cidx` | unified exchange check (`cidx check`): private values, built-in secrets, and REUSE-compatible licence compliance |
 
 ## leak-scan

@@ -26,7 +26,7 @@ command = ["ccid:run-declared-checks"]
 # one static x86_64 Linux binary per package (leakscan, guard and cidx, one [[program]] each, each a product with its own version
 # file), built only when a release is dispatched on main; promotion adds SHA256SUMS. The program names are the crate names (and
 # cidx for check); the assets keep the binary names the README gives (leak-scan, cidx-guard and cidx).
-# The tags are leakscan-v<version>, guard-v<version> and cidx-v<version>.
+# The tags are leakscan-v<version>, guard-v<version>, cidx-v<version> and cflk-v<version>.
 [checks.leakscan-release-build]
 kind = "commands"
 commands = [["bash", ".ci/release-build.sh"]]
@@ -39,6 +39,11 @@ commands = [["bash", ".ci/release-build.sh"]]
 cache = false
 
 [checks.cidx-release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build.sh"]]
+cache = false
+
+[checks.cflk-release-build]
 kind = "commands"
 commands = [["bash", ".ci/release-build.sh"]]
 cache = false

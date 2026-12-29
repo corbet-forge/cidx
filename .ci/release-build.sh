@@ -3,9 +3,10 @@
 #   leakscan    leak-scan, finds private values from a pattern file the caller supplies
 #   guard       cidx-guard, the forge's pre-receive guards in one program
 #   cidx        cidx, unified exchange check (private values, built-in secrets, licence compliance)
+#   cflk        cflk, locks folders and files inside a repository
 # Each file is one static x86_64 Linux binary (musl, linked by the toolchain's own rust-lld), named
 # <binary>-v<version>-x86_64-unknown-linux-musl. The version and the output directory come from the release run;
-# promotion adds SHA256SUMS. None of the crates links C code (no -sys crate in Cargo.lock), so no C compiler for
+# promotion adds SHA256SUMS. None of the crates links C code (the -sys crates in Cargo.lock are declarations only), so no C compiler for
 # musl is needed. None of the three binaries has a --version flag (leak-scan and cidx disable it; cidx-guard takes a hook name),
 # so leak-scan is checked by --help, cidx by --help and check --help, and cidx-guard by the usage line it prints with no arguments.
 set -euo pipefail
@@ -15,7 +16,7 @@ set -euo pipefail
 target=x86_64-unknown-linux-musl
 # The released programs, as program:directory:package:binary (every package of the list must say the release's version).
 # cidr hands one program per build (`CIDR_RELEASE_PROGRAM` is that program's name in .ci/release.toml); only it is built.
-all_programs=(leakscan:leakscan:leakscan:leak-scan guard:guard:guard:cidx-guard cidx:check:check:cidx)
+all_programs=(leakscan:leakscan:leakscan:leak-scan guard:guard:guard:cidx-guard cidx:check:check:cidx cflk:lock:cflk:cflk)
 programs=()
 for program in "${all_programs[@]}"; do
   [ "${program%%:*}" = "$CIDR_RELEASE_PROGRAM" ] && programs+=("$program")
@@ -74,6 +75,8 @@ for program in "${programs[@]}"; do
     rc=0
     msg=$(env -i "$out" 2>&1 >/dev/null) || rc=$?
     { { [ "$rc" = 2 ]; } && printf '%s' "$msg" | grep -q 'usage'; } || { echo "$out does not start as expected (exit $rc): $msg" >&2; exit 1; }
+  elif [ "$bin" = "cflk" ]; then
+    [ "$(env -i "$out" --version)" = "cflk $CIDR_RELEASE_VERSION" ] || { echo "$out --version does not say cflk $CIDR_RELEASE_VERSION" >&2; exit 1; }
   elif [ "$bin" = "cidx" ]; then
     env -i "$out" --help 2>/dev/null | grep -q 'Usage: cidx' || { echo "$out --help does not print its usage line" >&2; exit 1; }
     env -i "$out" check --help 2>/dev/null | grep -q 'Usage: cidx check' || { echo "$out check --help does not print its usage line" >&2; exit 1; }
