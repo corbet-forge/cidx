@@ -1,0 +1,114 @@
+# cflk from the inside
+
+For whoever changes the code. What it does for people stands in the [README](README.md), and the reason for a single step as a comment beside it. This page has what fits beside no single line: what lies where, what has to hold at every moment, in which order things are done, and what goes wrong otherwise.
+
+## The parts
+
+| File | What it does |
+|---|---|
+| `src/main.rs` | the commands. Under the name `git-remote-cflk` the same program answers git (`helper.rs`), and git also calls `cflk filter`, `cflk lfs-agent`, `cflk merge-notes` and `cflk hook` |
+| `src/outer.rs` | the ordinary repository: which locked folders are open in it, locking, opening |
+| `src/unit.rs` | one locked folder: its state (`look`), commit, save, laying out its files |
+| `src/join.rs`, `src/exchange.rs` | joining what others have saved; many files change places, and a death in the middle is put right |
+| `src/moving.rs` | another name or place |
+| `src/sync.rs`, `src/store.rs` | blocks to and from the forge; how a state lies there |
+| `src/seal.rs`, `src/keys.rs` | the lock on one block (`age`); the key server |
+| `src/lfs.rs` | big files |
+| `src/guard.rs` | refuses commits and pushes that would carry something locked openly |
+| `src/memo.rs`, `src/place.rs`, `src/git.rs` | what this computer remembers; files on the disk; calling git |
+
+## What lies where on a computer
+
+In the `.git` of the ordinary repository:
+
+| Place | What |
+|---|---|
+| `cflk/<number>/git/` | the open repository of one locked folder; the file `.git` in the folder points there |
+| `cflk/<number>/memo.json` | what is remembered about it: its place, how far opening or locking has come, the newest state seen |
+| `cflk/<number>/journal.json` | only while files change places: which one lies where, which one comes |
+| `cflk/<number>/nowhere/` | always empty: git works in it while the folder itself is gone |
+| `cflk/<number>/notes/` | only until a push has arrived: big files that are at the forge already |
+| `cflk/<number>/tmp-*/` | the blocks of one push or fetch, gone afterwards |
+| `cflk/store/` | what the forge holds, locked. Only a copy, it can be deleted at any time |
+| `info/exclude`, `config` | the lines that hide each locked place; two hooks (`cflk-commit`, `cflk-push`) |
+
+And in the folder itself, only while files are written: `.cflk-new-<number>/`.
+
+A folder locked inside another one lies beside that in `cflk/`, not in it. It hangs on the number of the outer one and the way from there (`memo::Where`), so whoever renames the outer one changes nothing in it and needs no right to it.
+
+## Who waits for whom
+
+Files that are only locked, never read. They are waited for in this order only, or two programs could wait for each other for ever.
+
+| Lock | Held by | For |
+|---|---|---|
+| `cflk/open.lock` | `open`, `move` | one of them at a time; the second one gives up |
+| `<number>/making` | the first locking of a folder | hours, for an archive. Never waited for: the second one gives up |
+| `<number>/work` | `save`, `open`, `git` after a death | the files of a folder and git's list of them |
+| `cflk/lock` | whoever changes places, ignore lists or the list of the ordinary repository | moments, never while something is sent |
+| `<number>/lock` | fetch and push | the blocks of a folder |
+| `cflk/store.lock` | the same, shared | only making the store anew needs it alone |
+
+Every git that is started under `work` or `lock` holds that lock too (`Repo::hold`): a killed `cflk` may leave one behind that goes on for a moment, and the next `cflk` must not put anything right before that has ended.
+
+## What holds at every moment
+
+1. **A folder is hidden and watched before anything of it is sent or laid out.** Locking an archive takes hours, and meanwhile somebody says `git add -A`.
+2. **The new version lies whole on the disk before the old one goes, and what says so comes last.** Objects before the branch, files before the memo, everything before the journal goes (`place::on_disk`). The other way round a power cut leaves a branch or a memo that speaks of something that is not there.
+3. **Files are swapped, never written over.** `rename` over a file throws away what an editor has saved there in that moment. So the two change places in one step, then the old one is looked at, and when it is not the expected one it goes back.
+4. **A missing file is not a deleted one until it is known who took it.** Git takes files away when the repository around is switched to an old version, `cflk` while it joins, and a killed `cflk open` had not laid them out yet. `Look::gone`, `Unit::taken`, `Memo::laying` and the journal say which it was, and nothing is saved before that is clear.
+5. **Nothing is guessed.** What cannot be read is an error, not "empty" or "no" (`git::what_lies`, `Repo::yes`): a wrong guess deletes something here for everybody.
+6. **What comes from the forge was written by somebody else.** Every word of a head is checked before it gets into a call of git (`store::check`), and also before it is sent. A state older than one that was seen is refused, a block of another state does not fit to the head (`Head::b`, `Head::l`).
+7. **This computer locks only for the emergency keys of its own settings**, never for one that a folder brings along; and takes no address, token or key from a repository.
+
+## The order of the big steps
+
+**Lock:** new number, repository and memo → hidden, guard → commit in the folder's repository → key at the server → blocks to the forge → pointer in the folder, taken out of the list of the repository around it → over. An error before the forge has anything takes all of it back, unless big files have been uploaded. After a death, and from the forge on, the same command goes on where it was (`Memo::locking`).
+
+**Save:** `look` → is anything missing or open around it? → rules for big files → commit → guard → push. When somebody was faster, theirs is joined and it is tried again.
+
+**A push** (`sync::send`): big files first → a pack with what the last block does not hold, together with smaller blocks before it (so there are few, and each byte is sent only a few times) → a new commit without parent that names the old blocks again → pushed only if the branch still stands where it was seen. Never with a `+`: that lifts this condition.
+
+**Open:** the new state of all folders in one request → new blocks → new places → join, or lay out → big files last, all at once.
+
+**Join** (`join.rs`): git computes the tree and writes no file → the new files are written aside → journal → swap one after the other → git's list → branch → journal away. A death before the branch has moved: everything of ours goes back. After that: only the end is missing. Everything is known again by its number on the disk, size and time (`place::Mark`), not by its content: rules for line ends or big files change what git calls a content.
+
+## Big files
+
+Inside, a big file is what git-lfs makes of it: a note in git, the content beside. At the forge its locked form is an ordinary LFS file of the repository; `l/` holds the way from one to the other, by a keyed hash.
+
+- Two filters: `cflk`'s own calls of git use `cflk filter`, which only computes the note. `git add` goes through git-lfs, because that keeps a copy, and the file may change before it is sent.
+- Notes are replaced by the files afterwards, all at once (`lfs::bring`); one by one each would cost a journey, and git would hold a film in memory.
+- A note counts only when it is to the letter what git-lfs writes. Everything else is somebody's text.
+- A rule for a new kind of big file changes the form of all files of that ending. Five places have to know that: `stage` (renormalises, also what somebody has noted by hand before), `join` (joins once more by all rules), `guard` (a note and its file are the same content), `lfs::merge` (git must not put its marks into notes), and `look`: the rule for a single file lies beside its repository and holds as soon as somebody else's first big version arrives, before the two are joined.
+
+## What surprises in git
+
+| | |
+|---|---|
+| `git merge` writes files in place and over ignored ones | so only `git merge-tree` is used |
+| Its usual way to compare lines takes minutes for long exports | `diff-algorithm=patience` |
+| `git config --global` shows one of two personal files | all settings are listed with their origin |
+| Names with umlauts come in quotes, with `--format` even after `-z` | `-z` everywhere, no `--format` for names, and names are bytes |
+| An unknown answer code | 0 and 1 are answers, everything else is a git that could not work |
+| A killed git leaves `index.lock` | `core.lockfilePid`, so that a dead one can be told from a living one |
+| `git add` with a list of names compares each of them with every file | `update-index --stdin`, or an archive of 100,000 mails takes minutes longer |
+| `cat-file --batch-check` looks twice for each object that is not there | with many names the guard lists all that there is instead (`--batch-all-objects`) |
+| An object file that a power cut left empty counts as there, and is never written again | the README says how to get a folder anew |
+| Settings of a person change what commands print | plumbing commands, and `tests/settings/odd` |
+| Hooks go on after one has refused, and git-lfs then sends big files openly | a refusal ends the `git push` itself |
+
+## Tests
+
+`cargo test` runs everything once, with parts chosen by chance. More of it:
+
+| | |
+|---|---|
+| `CFLK_KILLS=all cargo test --test kills --test join` | death at every single step; takes its time. Two of the four kinds need `strace` |
+| `CFLK_MOMENT="…"` | one of these alone, by the name that a failure prints |
+| `CFLK_DAYS=200 cargo test --test everyday` | days of ordinary work by chance; `CFLK_DAY=<number>` repeats one |
+| `CFLK_STORMS=50 cargo test --test storm` | several programs at once, killed now and then; `CFLK_STORM=<number>`, `CFLK_STEPS` |
+| `CFLK_SETTINGS=tests/settings/odd cargo test` | everything with strange settings of git |
+| `CFLK_LANGUAGE=de cargo test` | everything with a git that speaks another language |
+
+For every repair there is a test that fails without it. Whoever adds one takes the repair out once more and looks whether that is so.

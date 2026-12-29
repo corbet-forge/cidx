@@ -25,7 +25,7 @@ pub fn run(unit: &Unit) -> Result<()> {
             )?,
             "list" => {
                 // everything is brought in already here: the names lie in the same locked head as the list of the blocks
-                let head = unit.bring(keys.as_ref(), true)?;
+                let head = unit.bring(keys.as_ref(), None)?;
                 writeln!(
                     out,
                     ":object-format {}",
@@ -53,6 +53,7 @@ pub fn run(unit: &Unit) -> Result<()> {
             }
             "" => {
                 if !push.is_empty() {
+                    unit.complete()?;
                     let wants = std::mem::take(&mut push);
                     for (name, no) in unit.push(keys.as_ref(), &wants, false, seen.clone())? {
                         match no {

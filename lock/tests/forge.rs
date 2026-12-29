@@ -11,7 +11,7 @@ fn put(w: &World, id: &str, place: &str, blob: &str) {
             .trim()
             .to_string()
     };
-    let r = format!("refs/cflk/{id}");
+    let r = format!("refs/heads/cflk/{id}");
     let (dir, name) = place.rsplit_once('/').unwrap_or(("", place));
     let tree = |t: &str, name: &str, line: &str| {
         let lines: String = g(&["ls-tree", t])
@@ -68,33 +68,43 @@ fn a_forge_that_changes_swaps_or_turns_back_is_noticed() {
             .trim()
             .to_string()
     };
-    let first = g(&["rev-parse", &format!("refs/cflk/{one}")]);
+    let first = g(&["rev-parse", &format!("refs/heads/cflk/{one}")]);
     let refused = |name: &str, why: &str| {
         let p = w.person(name);
         let said = p.fails("cflk", &["open"]);
         assert!(said.contains(why), "{name}: {said}");
         assert!(!p.has("one/a.txt"), "{name}");
-        g(&["update-ref", &format!("refs/cflk/{one}"), &first]);
+        g(&["update-ref", &format!("refs/heads/cflk/{one}"), &first]);
     };
     // the head of the other folder
     put(
         &w,
         &one,
         "h",
-        &g(&["rev-parse", &format!("refs/cflk/{two}:h")]),
+        &g(&["rev-parse", &format!("refs/heads/cflk/{two}:h")]),
     );
     refused("ben", "does not open");
     // one byte changed in the block
     let block = format!(
         "b/{}",
-        g(&["ls-tree", "--name-only", &format!("refs/cflk/{one}:b")])
+        g(&[
+            "ls-tree",
+            "--name-only",
+            &format!("refs/heads/cflk/{one}:b")
+        ])
     );
-    let mut bytes = w.all_of(&format!("refs/cflk/{one}:{block}"));
+    let mut bytes = w.all_of(&format!("refs/heads/cflk/{one}:{block}"));
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
     std::fs::write(w.dir.path().join("changed"), &bytes).unwrap();
     put(&w, &one, &block, &g(&["hash-object", "-w", "../changed"]));
     refused("carl", "block");
+    // Something beside what the head knows: nobody asks for it, but the next save would pass it on to everybody. A second list of big files likewise.
+    let junk = g(&["rev-parse", &format!("refs/heads/cflk/{two}:h")]);
+    put(&w, &one, "b/more.0", &junk);
+    refused("emil", "the blocks of another state");
+    put(&w, &one, "l", &junk);
+    refused("fritz", "the notes of another state");
     // cut short
     std::fs::write(w.dir.path().join("changed"), &bytes[..bytes.len() - 40]).unwrap();
     put(&w, &one, &block, &g(&["hash-object", "-w", "../changed"]));
@@ -103,11 +113,11 @@ fn a_forge_that_changes_swaps_or_turns_back_is_noticed() {
     // an older state, offered to somebody who has seen a newer one
     anna.write("one/a.txt", "newer\n");
     anna.run("cflk", &["save"]);
-    g(&["update-ref", &format!("refs/cflk/{one}"), &first]);
+    g(&["update-ref", &format!("refs/heads/cflk/{one}"), &first]);
     let said = anna.fails("git", &["-C", "one", "pull"]);
     assert!(said.contains("an older state"), "{said}");
     // or none at all: it is not silently created anew
-    g(&["update-ref", "-d", &format!("refs/cflk/{one}")]);
+    g(&["update-ref", "-d", &format!("refs/heads/cflk/{one}")]);
     anna.write("one/a.txt", "newest\n");
     assert!(anna
         .fails("cflk", &["save"])
@@ -174,10 +184,10 @@ fn the_emergency_key_opens_everything_without_the_key_server() {
     let ids = cflk::seal::emergency_identities(&std::fs::read_to_string(&key).unwrap()).unwrap();
     let open = |what: &str| {
         let mut out = Vec::new();
-        let locked = w.all_of(&format!("refs/cflk/{id}:{what}"));
+        let locked = w.all_of(&format!("refs/heads/cflk/{id}:{what}"));
         age::Decryptor::new(&locked[..])
             .unwrap()
-            .decrypt(ids.iter().map(|i| i.as_ref()))
+            .decrypt(ids.iter().map(|i| i as &dyn age::Identity))
             .unwrap()
             .read_to_end(&mut out)
             .unwrap();
@@ -212,4 +222,46 @@ fn the_emergency_key_opens_everything_without_the_key_server() {
         ]),
         "one, changed\n"
     );
+}
+
+/// It need not be called `origin`: somebody has renamed it, and later the old home of the repository stays beside the new one.
+#[test]
+fn the_forge_may_have_any_name() {
+    let w = World::new();
+    let (anna, ben) = (w.person("anna"), w.person("ben"));
+    anna.begin();
+    anna.write("law/a.txt", "one\n");
+    anna.run("cflk", &["lock", "law"]);
+    ben.run("cflk", &["open"]);
+    let arrives = |text: &str| {
+        anna.write("law/a.txt", text);
+        anna.run("cflk", &["save"]);
+        ben.run("cflk", &["open"]);
+        assert_eq!(ben.read("law/a.txt"), text);
+    };
+    anna.run("git", &["remote", "rename", "origin", "forge"]);
+    arrives("two\n");
+    let old = "https://example.invalid/old.git";
+    anna.run("git", &["remote", "add", "old", old]);
+    anna.write("law/a.txt", "not sent\n");
+    let said = anna.fails("cflk", &["save"]);
+    assert!(said.contains("`git config cflk.remote <name>`"), "{said}");
+    anna.run("git", &["config", "cflk.remote", "forge"]);
+    arrives("three\n");
+    // the other way round: the new one is called as the old one was
+    anna.run("git", &["config", "--unset", "cflk.remote"]);
+    anna.run("git", &["remote", "rename", "forge", "origin"]);
+    arrives("four\n");
+    // and a repository that has none yet
+    for r in ["origin", "old"] {
+        anna.run("git", &["remote", "remove", r]);
+    }
+    anna.write("tax/a.txt", "one\n");
+    let said = anna.fails("cflk", &["lock", "tax"]);
+    assert!(said.contains("no forge yet"), "{said}");
+    let forge = w.forge().display().to_string();
+    anna.run("git", &["remote", "add", "origin", &forge]);
+    anna.run("cflk", &["lock", "tax"]);
+    ben.run("cflk", &["open"]);
+    assert_eq!(ben.read("tax/a.txt"), "one\n");
 }

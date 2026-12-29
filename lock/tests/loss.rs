@@ -1,8 +1,9 @@
 //! Ways to lose something, as a second reader described them on 2026-12-29. Each test is one course of events that lost or could have lost a file.
 
 mod world;
+use serde_json::json;
 use std::{io::Write, path::Path, process::Stdio};
-use world::{files, World};
+use world::{bad_git, files, with_bad_git, World};
 
 fn film(seed: u32) -> Vec<u8> {
     (seed..seed + 300_000)
@@ -107,13 +108,40 @@ fn a_new_branch_without_a_commit_of_its_own_is_saved_too() {
     anna.write("law/a.txt", "one\n");
     anna.run("cflk", &["lock", "law"]);
     assert!(anna.run("cflk", &["save"]).contains("nothing new"));
-    anna.run("git", &["-C", "law", "switch", "-q", "-c", "keep-this"]);
-    anna.run("cflk", &["save"]);
+    // git compares the last two with `main`, there or here, and so sees nothing new in them
+    let ways = [
+        &["keep-this"][..],
+        &["and-this", "origin/main"],
+        &["this-too", "--track", "main"],
+    ];
+    for how in ways {
+        anna.run("git", &[&["-C", "law", "switch", "-q", "-c"], how].concat());
+        assert!(!anna.run("cflk", &["save"]).contains("nothing new"));
+        assert!(anna.run("cflk", &["save"]).contains("nothing new"));
+    }
+    let follows = |b: &str| {
+        let ask = format!("{b}@{{upstream}}");
+        let said = anna.run("git", &["-C", "law", "rev-parse", "--abbrev-ref", &ask]);
+        said.trim().to_string()
+    };
+    // set where nothing was set, and what a person has set stays (`branch.autoSetupMerge = always` lets git set the branch it comes from)
+    let always = anna.command("git", &["config", "branch.autoSetupMerge"]);
+    let always = { always }.output().unwrap().stdout == b"always\n";
+    let own = if always { "main" } else { "origin/keep-this" };
+    assert_eq!(follows("keep-this"), own);
+    assert_eq!(follows("and-this"), "origin/main");
     let ben = w.person("ben");
     ben.run("cflk", &["open"]);
-    assert!(ben
-        .run("git", &["-C", "law", "branch", "-r"])
-        .contains("origin/keep-this"));
+    let there = ben.run("git", &["-C", "law", "branch", "-r"]);
+    for how in ways {
+        assert!(there.contains(&format!("origin/{}", how[0])), "{there}");
+    }
+    // and what somebody else saves in such a branch arrives in it
+    ben.run("git", &["-C", "law", "switch", "-q", "this-too"]);
+    ben.write("law/a.txt", "ben's\n");
+    ben.run("cflk", &["save"]);
+    anna.run("cflk", &["open"]);
+    assert_eq!(anna.read("law/a.txt"), "ben's\n");
 }
 
 #[test]
@@ -179,7 +207,7 @@ fn the_same_folder_locked_twice_in_the_same_moment_is_one() {
             .count()
     });
     assert_eq!(good, 1);
-    let there = w.git(&["-C", "forge.git", "for-each-ref", "refs/cflk"]);
+    let there = w.git(&["-C", "forge.git", "for-each-ref", "refs/heads/cflk"]);
     assert_eq!(there.lines().count(), 1, "{there}");
     the_next_one_has_it(&w, "ben", &anna.repo, "law");
 }
@@ -266,21 +294,12 @@ fn opening_that_was_killed_goes_on_and_does_not_count_as_deleting() {
     }
     ben.write(
         &format!(
-            "law/.cflk-new-{}/10/a.txt",
+            "law/.cflk-new-{}/new/10/a.txt",
             git.parent().unwrap().file_name().unwrap().to_str().unwrap()
         ),
         "1",
     );
-    ben.run(
-        "git",
-        &[
-            "--git-dir",
-            git.to_str().unwrap(),
-            "config",
-            "cflk.unfinished",
-            "files",
-        ],
-    );
+    ben.remembers("law", "laying", json!("Files"));
 
     assert!(ben
         .run("cflk", &["status"])
@@ -452,19 +471,9 @@ fn the_end_of_locking_that_was_killed_is_made_up_for() {
         anna.write("law/a.txt", "one\n");
         anna.run("cflk", &["lock", "law"]);
         // as a kill leaves it: at the forge, and nothing done around it
-        let git = anna.repo.join(".git/cflk").join(anna.id("law")).join("git");
         std::fs::remove_file(anna.repo.join("law/.git")).unwrap();
         std::fs::write(anna.repo.join(".git/info/exclude"), "").unwrap();
-        anna.run(
-            "git",
-            &[
-                "--git-dir",
-                git.to_str().unwrap(),
-                "config",
-                "cflk.locking",
-                "true",
-            ],
-        );
+        anna.remembers("law", "locking", json!(true));
         anna.write("law/b.txt", "written since\n");
         anna.run("git", &["add", "law"]);
         assert!(!anna.run("git", &["ls-files", "law"]).is_empty());
@@ -492,19 +501,9 @@ fn an_opening_that_goes_on_later_takes_no_older_files_for_changes() {
     anna.write("law/b.txt", "one\n");
     anna.run("cflk", &["lock", "law"]);
     ben.run("cflk", &["open"]);
-    let git = ben.repo.join(".git/cflk").join(ben.id("law")).join("git");
     std::fs::remove_file(ben.repo.join("law/.git")).unwrap();
     std::fs::remove_file(ben.repo.join("law/b.txt")).unwrap();
-    ben.run(
-        "git",
-        &[
-            "--git-dir",
-            git.to_str().unwrap(),
-            "config",
-            "cflk.unfinished",
-            "files",
-        ],
-    );
+    ben.remembers("law", "laying", json!("Files"));
     // meanwhile anna goes on, in the file ben already has and in the one he lacks
     anna.write("law/a.txt", "two\n");
     anna.write("law/b.txt", "two\n");
@@ -515,43 +514,6 @@ fn an_opening_that_goes_on_later_takes_no_older_files_for_changes() {
         ("two\n".into(), "two\n".into())
     );
     assert!(ben.run("cflk", &["save"]).contains("nothing new"));
-}
-
-/// A `git` that does something wrong once, at the first call that contains `at`.
-fn bad_git(p: &world::Person, at: &str, wrong: &str) -> String {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = p.home.join("bad");
-    std::fs::create_dir_all(&dir).unwrap();
-    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|d| d.join("git"))
-        .find(|g| g.exists())
-        .unwrap();
-    let (real, done) = (real.display(), dir.join("done"));
-    let text = format!("#!/bin/sh\ncase \"$*\" in *'{at}'*) if [ ! -e '{0}' ]; then : > '{0}'; {wrong}; fi;; esac\nexec {real} \"$@\"\n", done.display());
-    std::fs::write(dir.join("git"), text.replace("REAL", &real.to_string())).unwrap();
-    std::fs::set_permissions(dir.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    dir.display().to_string()
-}
-
-fn with_bad_git(p: &world::Person, dir: &str, args: &[&str]) -> (bool, String) {
-    let mut c = p.command("cflk", args);
-    let path = c
-        .get_envs()
-        .find(|(k, _)| *k == "PATH")
-        .and_then(|(_, v)| v)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    let o = c.env("PATH", format!("{dir}:{path}")).output().unwrap();
-    assert!(
-        Path::new(dir).join("done").exists(),
-        "the bad moment never came"
-    );
-    (
-        o.status.success(),
-        String::from_utf8_lossy(&o.stderr).into_owned(),
-    )
 }
 
 #[test]
@@ -565,7 +527,7 @@ fn a_file_git_was_killed_over_is_not_taken_for_whole() {
     anna.run("cflk", &["lock", "law"]);
     let ben = w.person("ben");
     let law = ben.repo.join("law");
-    let bad = bad_git(&ben, "checkout-index", &format!("REAL \"$@\"; for f in '{}'/.cflk-new-*/1*.txt; do printf half > \"$f\"; done; exit 137", law.display()));
+    let bad = bad_git(&ben, "checkout-index", &format!("REAL \"$@\"; for f in '{}'/.cflk-new-*/new/1*.txt; do printf half > \"$f\"; done; exit 137", law.display()));
     let (good, said) = with_bad_git(&ben, &bad, &["open"]);
     assert!(good, "{said}");
     for n in 0..20 {
@@ -738,15 +700,34 @@ fn a_damaged_settings_file_is_not_an_empty_folder() {
     anna.write("a/list.txt", "never sent\n");
     anna.run("cflk", &["git", "a/list.txt", "commit", "-qam", "not sent"]);
     let mine = anna.run("cflk", &["git", "a/list.txt", "rev-parse", "HEAD"]);
+    // git's settings: whatever `open` says to that, nothing of mine goes
     let good = std::fs::read(git.join("config")).unwrap();
     for bad in [&b"[core\n\tbare"[..], b"", b"[core]\n\tbare = false\n"] {
         std::fs::write(git.join("config"), bad).unwrap();
-        anna.fails("cflk", &["open"]);
+        let _ = anna.command("cflk", &["open"]).output().unwrap();
         assert_eq!(anna.read("a/list.txt"), "never sent\n");
         assert!(git.join("objects").exists());
     }
-    std::fs::remove_file(git.join("config")).unwrap();
-    anna.fails("cflk", &["open"]);
+    std::fs::write(git.join("config"), &good).unwrap();
+    // and what cflk itself remembers
+    let memo = git.with_file_name("memo.json");
+    let right = std::fs::read(&memo).unwrap();
+    for bad in [&b"{\"file\": tr"[..], b"", b"{}"] {
+        std::fs::write(&memo, bad).unwrap();
+        for what in ["open", "save", "status"] {
+            let said = anna.fails("cflk", &[what]);
+            assert!(said.contains("memo.json is damaged"), "{said}");
+        }
+        assert_eq!(anna.read("a/list.txt"), "never sent\n");
+        assert!(git.join("objects").exists());
+    }
+    std::fs::remove_file(&memo).unwrap();
+    let said = anna.fails("cflk", &["open"]);
+    assert!(
+        said.contains("may hold work that is nowhere else"),
+        "{said}"
+    );
+    std::fs::write(&memo, right).unwrap();
     std::fs::write(git.join("config"), good).unwrap();
     assert_eq!(
         anna.run("cflk", &["git", "a/list.txt", "rev-parse", "HEAD"]),
@@ -849,10 +830,10 @@ fn a_big_file_damaged_at_the_forge_counts_as_lost() {
 fn a_part_that_git_took_away_is_not_taken_for_deleted() {
     let w = World::new();
     let (anna, ben) = (w.person("anna"), w.person("ben"));
-    anna.begin();
+    // it lay open in the very first commit, and she does not want to see what is in that
     anna.write("law/a.txt", "one\n");
-    anna.run("git", &["add", "law"]);
-    anna.run("git", &["commit", "-qm", "open"]);
+    anna.begin();
+    anna.run("git", &["config", "log.showRoot", "false"]);
     anna.run("cflk", &["lock", "law"]);
     anna.run("git", &["commit", "-qm", "law is locked"]);
     anna.write("law/b.txt", "came later\n");
@@ -875,6 +856,137 @@ fn a_part_that_git_took_away_is_not_taken_for_deleted() {
     assert!(!ben.has("law/a.txt") && !ben.has("law/b.txt") && ben.has("law/c.txt"));
 }
 
+/// It lay open on a side branch only, and joining that did not take it over. Git leaves such a branch out when it is asked for the history of a file.
+#[test]
+fn a_part_that_lay_open_on_a_side_branch_is_asked_about_too() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    anna.run("git", &["checkout", "-qb", "side"]);
+    anna.write("law/a.txt", "one\n");
+    anna.run("git", &["add", "law"]);
+    anna.run("git", &["commit", "-qm", "a draft"]);
+    anna.run("git", &["checkout", "-q", "main"]);
+    anna.run(
+        "git",
+        &["merge", "-q", "-s", "ours", "-m", "not yet", "side"],
+    );
+    anna.run("git", &["push", "-q", "origin", "main"]);
+    let ben = w.person("ben");
+    ben.write("law/a.txt", "one\n");
+    ben.write("law/b.txt", "two\n");
+    ben.run("cflk", &["lock", "law"]);
+    std::fs::remove_file(ben.repo.join("law/a.txt")).unwrap();
+    let said = ben.fails("cflk", &["save"]);
+    assert!(said.contains("a.txt is missing here"), "{said}");
+}
+
+/// A folder in a folder. What lies directly around it knows nothing of the time before the locking, but the ordinary repository does.
+#[test]
+fn the_repository_around_the_one_around_it_is_asked_too() {
+    let w = World::new();
+    let (anna, ben) = (w.person("anna"), w.person("ben"));
+    anna.begin();
+    anna.write("docs/x.txt", "x\n");
+    anna.write("docs/court/a.txt", "old\n");
+    anna.run("git", &["add", "docs"]);
+    anna.run("git", &["commit", "-qm", "open"]);
+    anna.run("cflk", &["lock", "docs/court", "docs"]);
+    anna.run("git", &["commit", "-qm", "docs are locked"]);
+    anna.write("docs/court/a.txt", "new\n");
+    anna.write("docs/court/b.txt", "came later\n");
+    anna.run("cflk", &["save"]);
+    // git writes the old version over the file, with or without asking
+    anna.run("git", &["checkout", "-qf", "HEAD~1"]);
+    assert_eq!(anna.read("docs/court/a.txt"), "old\n");
+    let said = anna.run("cflk", &["status"]);
+    let both = said.matches("lies open in the repository around it too");
+    assert_eq!(both.count(), 2, "{said}");
+    let said = anna.fails("cflk", &["save"]);
+    let what = "the repository around it holds docs/court open again";
+    let help = "`git rm -r --cached docs/court`";
+    assert!(said.contains(what) && said.contains(help), "{said}");
+    // and back again: git takes the file away
+    anna.run("git", &["checkout", "-qf", "-"]);
+    assert!(!anna.has("docs/court/a.txt") && anna.has("docs/court/b.txt"));
+    let said = anna.fails("cflk", &["save"]);
+    assert!(said.contains("docs/court: a.txt is missing here"), "{said}");
+    anna.run("cflk", &["open"]);
+    assert_eq!(anna.read("docs/court/a.txt"), "new\n");
+    ben.run("git", &["pull", "-q", "origin", "main"]);
+    ben.run("cflk", &["open"]);
+    assert_eq!(ben.read("docs/court/a.txt"), "new\n");
+}
+
+/// Killed in the middle of joining, some files are away for the moment. Whoever goes on with git itself and not with cflk must not send that to everybody.
+#[test]
+fn gits_own_push_does_not_send_what_a_death_has_left() {
+    let w = World::new();
+    let (anna, ben) = (w.person("anna"), w.person("ben"));
+    anna.begin();
+    for n in 0..4 {
+        anna.write(&format!("law/{n}.txt"), format!("{n}\n"));
+    }
+    anna.run("cflk", &["lock", "law"]);
+    ben.run("cflk", &["open"]);
+    anna.run("git", &["-C", "law", "mv", "0.txt", "new.txt"]);
+    anna.run("cflk", &["save"]);
+    ben.write("law/ben.txt", "ben's\n");
+    let mut n = 1;
+    let half = loop {
+        // until the old name is away and the new one not there yet
+        let [_, b] = world::twins(&w, [&anna, &ben]);
+        assert!(world::dies_at(&b, n, &["save"]), "that moment never came");
+        if !b.has("law/0.txt") && !b.has("law/new.txt") {
+            break b;
+        }
+        n += 1;
+    };
+    // git takes the file for deleted; and when it says that somebody else was faster, some people insist
+    half.run("git", &["-C", "law", "commit", "-qam", "by hand"]);
+    let said = half.fails("git", &["-C", "law", "push", "--force"]);
+    assert!(said.contains("law is being brought up to date"), "{said}");
+    // `cflk git` puts it right first
+    half.run("cflk", &["git", "law", "log", "--oneline"]);
+    assert!(half.has("law/0.txt") && !half.has("law/new.txt"));
+    half.run("cflk", &["save"]);
+    let all = world::files(&half.repo.join("law"));
+    let mut all: Vec<_> = all.iter().filter_map(|f| f.file_name()).collect();
+    all.sort();
+    let want = [".git", "1.txt", "2.txt", "3.txt", "ben.txt", "new.txt"];
+    assert_eq!(all, want);
+    // and one that was not opened to its end
+    half.write("law/more.txt", "more\n");
+    half.run("git", &["-C", "law", "add", "more.txt"]);
+    half.run("git", &["-C", "law", "commit", "-qm", "more"]);
+    half.remembers("law", "laying", "Files".into());
+    for (program, args) in [
+        ("git", &["-C", "law", "push"][..]),
+        ("cflk", &["git", "law", "status"]),
+    ] {
+        let said = half.fails(program, args);
+        assert!(said.contains("law was not opened completely"), "{said}");
+    }
+}
+
+/// One cflk is busy with other folders, and meanwhile another one moves this folder. What lies at the old place by then is something else.
+#[test]
+fn a_folder_that_was_moved_meanwhile_is_not_saved_at_its_old_place() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    anna.write("law/a.txt", "one\n");
+    anna.run("cflk", &["lock", "law"]);
+    let outer = cflk::outer::Outer::here(&anna.repo).unwrap();
+    let u = outer.units().unwrap().remove(0);
+    assert_eq!(u.place, "law");
+    drop(u.work(true).unwrap());
+    anna.run("cflk", &["move", "law", "papers/law"]);
+    anna.write("law/a.txt", "something else\n");
+    let said = format!("{:#}", u.work(true).unwrap_err());
+    assert!(said.contains("law was moved in this moment"), "{said}");
+}
+
 #[test]
 fn a_git_that_dies_while_the_files_are_laid_out_leaves_the_folder_unfinished() {
     let w = World::new();
@@ -885,24 +997,16 @@ fn a_git_that_dies_while_the_files_are_laid_out_leaves_the_folder_unfinished() {
     anna.run("cflk", &["lock", "law"]);
     let ben = w.person("ben");
     ben.run("cflk", &["open"]);
-    let git = ben.repo.join(".git/cflk").join(ben.id("law")).join("git");
     std::fs::remove_file(ben.repo.join("law/.git")).unwrap();
     std::fs::remove_file(ben.repo.join("law/b.txt")).unwrap();
-    ben.run(
-        "git",
-        &[
-            "--git-dir",
-            git.to_str().unwrap(),
-            "config",
-            "cflk.unfinished",
-            "files",
-        ],
-    );
+    ben.remembers("law", "laying", json!("Files"));
     for (n, at) in [
         "--verify HEAD",
         "ls-files -z",
-        "ls-files -s",
-        "--batch-check",
+        "status --porcelain",
+        "--diff-filter=U",
+        "checkout-index",
+        "check-ignore",
     ]
     .iter()
     .enumerate()
@@ -955,27 +1059,18 @@ fn a_git_that_dies_over_a_question_is_no_answer() {
     anna.write("law/b.txt", "two\n");
     anna.run("cflk", &["lock", "law"]);
     ben.run("cflk", &["open"]);
-    let git = ben.repo.join(".git/cflk").join(ben.id("law")).join("git");
     ben.write("law/a.txt", "noted\n");
     ben.run("git", &["-C", "law", "add", "a.txt"]);
     anna.write("law/c.txt", "newer\n");
     anna.run("cflk", &["save"]);
-    ben.run(
-        "git",
-        &[
-            "--git-dir",
-            git.to_str().unwrap(),
-            "config",
-            "cflk.unfinished",
-            "files",
-        ],
-    );
+    ben.remembers("law", "laying", json!("Files"));
     for at in [
-        "--get cflk.unfinished",
-        "--get cflk.turn",
-        "--get cflk.file",
-        "--get cflk.locking",
-        "--get cflk.place",
+        "status --porcelain",
+        "ls-files -z",
+        "--diff-filter=U",
+        "fetch",
+        "index-pack",
+        "update-ref",
         "cat-file -e",
     ] {
         let bad = bad_git(&ben, at, "kill -9 $$");
@@ -1093,7 +1188,7 @@ fn a_single_file_that_is_not_there_is_not_locked() {
     let said = anna.fails("cflk", &["lock", "a/list.txt"]);
     assert!(said.contains("a/list.txt"), "{said}");
     assert!(w
-        .git(&["-C", "forge.git", "for-each-ref", "refs/cflk"])
+        .git(&["-C", "forge.git", "for-each-ref", "refs/heads/cflk"])
         .is_empty());
 }
 
@@ -1135,10 +1230,10 @@ fn a_single_file_saved_while_it_is_exchanged_stays() {
     anna.begin();
     anna.write("a/film.mkv", "small\n");
     anna.run("cflk", &["lock", "a/film.mkv"]);
-    // an editor saves after the comparison and before the file is moved aside; or while the old one is looked at there
+    // an editor saves before the comparison, or between that and the moment in which the new one takes its place
     let moments = [
-        ("ben", "rev-parse --verify HEAD:film.mkv"),
-        ("carl", "film.mkv.old"),
+        ("ben", "hash-object --no-filters"),
+        ("carl", "checkout-index"),
     ];
     let people = moments.map(|(n, at)| (w.person(n), at));
     for (p, _) in &people {
@@ -1148,13 +1243,163 @@ fn a_single_file_saved_while_it_is_exchanged_stays() {
     anna.run("cflk", &["save"]);
     for (p, at) in &people {
         let mine = p.repo.join("a/film.mkv");
+        // git has to look into the file, and by the new rule for big ones it takes the small one for changed
+        let file = std::fs::File::options().write(true).open(&mine).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
         let bad = bad_git(p, at, &format!("echo mine > '{}'", mine.display()));
         with_bad_git(p, &bad, &["open"]);
         assert_eq!(p.read("a/film.mkv"), "mine\n", "{at}");
         let said = p.fails("cflk", &["save"]);
         assert!(
-            said.contains("changed the same lines in a/film.mkv"),
+            said.contains("a/film.mkv: both sides changed film.mkv"),
             "{at}: {said}"
         );
+    }
+}
+
+/// What the repository around it ignored stays ignored in the locked folder on this computer, so nobody else has it. When somebody else saves a file of that
+/// name, git would write it over the one that lies here: for git an ignored file is worth nothing. The same for a file where a folder comes, and the other
+/// way round.
+#[test]
+fn an_ignored_file_is_not_written_over_by_somebody_elses() {
+    for (mine, theirs) in [
+        (".env", ".env"),
+        ("build", "build/a.txt"),
+        ("build/x/a.txt", "build"),
+    ] {
+        for own in [false, true] {
+            let w = World::new();
+            let (anna, ben) = (w.person("anna"), w.person("ben"));
+            anna.begin();
+            anna.write(".gitignore", ".env\nbuild\n");
+            anna.write("law/a.txt", "one\n");
+            anna.write(&format!("law/{mine}"), "only anna has this\n");
+            anna.run("cflk", &["lock", "law"]);
+            ben.run("cflk", &["open"]);
+            assert!(!ben.has(&format!("law/{mine}")));
+            ben.write(&format!("law/{theirs}"), "ben's\n");
+            ben.run("cflk", &["save"]);
+            if own {
+                anna.write("law/a.txt", "two\n");
+            }
+            let said = anna.fails("cflk", &[if own { "save" } else { "open" }]);
+            let has = anna.read(&format!("law/{mine}"));
+            assert_eq!(has, "only anna has this\n", "{own}: {said}");
+            assert!(said.contains("cflk: law: somebody has saved"), "{said}");
+            // moved away, and it goes on
+            let top = mine.split('/').next().unwrap();
+            let law = anna.repo.join("law");
+            std::fs::rename(law.join(top), anna.home.join("kept")).unwrap();
+            anna.run("cflk", &["save"]);
+            anna.run("cflk", &["open"]);
+            assert_eq!(anna.read(&format!("law/{theirs}")), "ben's\n", "{own}");
+        }
+    }
+}
+
+/// Git puts a new file of somebody else into the folder that was renamed here meanwhile: so what is written over is not what the other side has changed, but
+/// what comes out of joining.
+#[test]
+fn an_ignored_file_in_a_renamed_folder_is_not_written_over() {
+    let w = World::new();
+    let (anna, ben) = (w.person("anna"), w.person("ben"));
+    anna.begin();
+    // her own ignore list, for everything on her computer
+    std::fs::write(anna.home.join("ignore"), ".env\n").unwrap();
+    let list = anna.home.join("ignore").display().to_string();
+    anna.run("git", &["config", "--global", "core.excludesFile", &list]);
+    for n in ["a", "b", "c"] {
+        anna.write(&format!("law/old/{n}.txt"), format!("{n}\n"));
+    }
+    anna.run("cflk", &["lock", "law"]);
+    ben.run("cflk", &["open"]);
+    ben.write("law/old/.env", "ben's\n");
+    ben.run("cflk", &["save"]);
+    let law = anna.repo.join("law");
+    std::fs::rename(law.join("old"), law.join("new")).unwrap();
+    anna.write("law/new/.env", "only anna has this\n");
+    // all of it has other names now, which could also mean that all of it is gone: somebody has to say it
+    let said = anna.fails("cflk", &["save"]);
+    assert!(said.contains("other names now"), "{said}");
+    anna.run("cflk", &["git", "law", "rm", "-rq", "--cached", "."]);
+    let said = anna.fails("cflk", &["save"]);
+    assert_eq!(anna.read("law/new/.env"), "only anna has this\n", "{said}");
+    assert!(said.contains("somebody has saved new/.env"), "{said}");
+    std::fs::rename(law.join("new/.env"), anna.home.join("mine")).unwrap();
+    // git wants to know whether it belongs into the renamed one
+    let said = anna.fails("cflk", &["save"]);
+    assert!(said.contains("cflk git law add new/.env"), "{said}");
+    assert_eq!(anna.read("law/new/.env"), "ben's\n");
+    anna.run("cflk", &["git", "law", "add", "new/.env"]);
+    anna.run("cflk", &["save"]);
+    ben.run("cflk", &["open"]);
+    assert!(ben.has("law/new/a.txt") && !ben.has("law/old"));
+}
+
+/// Somebody has put another history in the place of a branch. That cannot be joined, but it must not stop everything else.
+#[test]
+fn a_history_with_another_beginning_is_named_and_blocks_nothing() {
+    let w = World::new();
+    let (anna, ben) = (w.person("anna"), w.person("ben"));
+    anna.begin();
+    anna.write("law/a.txt", "one\n");
+    anna.run("cflk", &["lock", "law"]);
+    ben.run("cflk", &["open"]);
+    ben.run("git", &["-C", "law", "checkout", "-q", "--orphan", "new"]);
+    ben.run("git", &["-C", "law", "commit", "-qm", "begun anew"]);
+    ben.run("git", &["-C", "law", "branch", "-qM", "main"]);
+    ben.run(
+        "git",
+        &["-C", "law", "push", "-q", "--force", "origin", "main"],
+    );
+    anna.write("law/b.txt", "anna's\n");
+    for _ in 0..2 {
+        let said = anna.fails("cflk", &["save"]);
+        assert!(said.contains("another beginning"), "{said}");
+        anna.run("cflk", &["status"]);
+        anna.run("cflk", &["open"]);
+    }
+    let said = "merge -q --no-edit --allow-unrelated-histories origin/main";
+    let all: Vec<&str> = ["git", "law"].into_iter().chain(said.split(' ')).collect();
+    anna.run("cflk", &all);
+    anna.run("cflk", &["save"]);
+    ben.run("cflk", &["open"]);
+    assert_eq!(ben.read("law/b.txt"), "anna's\n");
+}
+
+/// Somebody who does not see the locked folder uses its place. Git writes that over what lies here, and nothing can stop it; but it must not be saved as
+/// somebody's work, and what was saved comes back in the way the message says.
+#[test]
+fn open_files_pulled_to_the_place_of_a_locked_folder_are_not_taken_in() {
+    let w = World::new();
+    let (anna, carl) = (w.person("anna"), w.person("carl"));
+    anna.begin();
+    anna.write("law/a.txt", "anna's paper\n");
+    anna.write("law/b.txt", "another one\n");
+    anna.run("cflk", &["lock", "law"]);
+    carl.run("git", &["pull", "-q", "origin", "main"]);
+    carl.write("law/a.txt", "carl's\n");
+    for args in [
+        &["add", "law"][..],
+        &["commit", "-qm", "law"],
+        &["push", "-q", "origin", "HEAD:main"],
+    ] {
+        carl.run("git", args);
+    }
+    anna.run("git", &["pull", "-q", "origin", "main"]);
+    assert_eq!(anna.read("law/a.txt"), "carl's\n");
+    let said = anna.fails("cflk", &["save"]);
+    assert!(said.contains("cflk git law restore"), "{said}");
+    anna.run("cflk", &["git", "law", "restore", "a.txt"]);
+    anna.run("git", &["rm", "-qr", "--cached", "law"]);
+    anna.run("git", &["commit", "-qm", "not here"]);
+    anna.run("cflk", &["save"]);
+    let ben = w.person("ben");
+    anna.run("git", &["push", "-q", "origin", "HEAD:main"]);
+    ben.run("git", &["pull", "-q", "origin", "main"]);
+    ben.run("cflk", &["open"]);
+    for p in [&anna, &ben] {
+        assert_eq!(p.read("law/a.txt"), "anna's paper\n", "{}", p.name);
+        assert_eq!(p.read("law/b.txt"), "another one\n", "{}", p.name);
     }
 }

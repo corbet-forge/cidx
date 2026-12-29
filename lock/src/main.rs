@@ -1,9 +1,12 @@
 use anyhow::{bail, ensure, Context, Result};
 use cflk::{
-    git, helper,
+    git, guard, helper,
     keys::{self, key_name},
     lfs,
-    unit::{Outer, Unit},
+    memo::Laying,
+    outer::{unit_of, Outer},
+    side_by_side,
+    unit::{about, Unit},
 };
 use std::path::{Path, PathBuf};
 
@@ -12,21 +15,25 @@ cflk - locks folders and files in a Git repository; the forge only ever holds lo
 
   cflk lock <path>...            lock a folder or a file, with a key of its own (also inside a locked folder)
   cflk open                      open everything you have the right to, and bring open folders up to date
+  cflk open <path>...            fetch the big files there, on a computer where git-lfs is set to leave them out
   cflk save [-m <text>] [<path>] commit what changed and push it, joined with what others did (without a path: all)
   cflk status                    what is locked here, and what is not saved yet
+  cflk move <path> <new path>    give a locked folder another name or place, here and for everybody
   cflk git <path> <args>...      git in a locked file's own history, e.g. `cflk git passport.pdf log`
   cflk tidy <path>               pack a folder's blocks anew into one; versions that no branch holds any more go,
                                  and here the second copies of big files that git-lfs keeps
   cflk rule <path>...            the exact lines for the key server that give somebody the right to a folder
 
 Inside a locked folder all of git works: add, commit, log, merge, pull, push.
+`cflk lock` for something that is locked already puts it back when the forge has lost it.
 
 On this computer (environment, or `git config --global`), never from a repository:
-  BAO_ADDR,  cflk.server         the key server
-  BAO_TOKEN, cflk.tokenCommand   how to get a token for it (else ~/.vault-token)
+  BAO_ADDR,  cflk.server         the key server, https://...
+  BAO_TOKEN, cflk.tokenCommand   how to get a token for it (else ~/.vault-token); the command is asked again when one has run out
   BAO_NAMESPACE, cflk.namespace  the namespace in it, if there is one
   BAO_CACERT, cflk.ca            its certificate, when the system does not know it
-  cflk.emergency                 the public emergency keys (age1pq...); needed to lock
+  cflk.classicTls true           also talk to a server that cannot do the key exchange that withstands quantum computers
+  cflk.emergency                 the public emergency keys (age1pq...); needed to lock and to save
   CFLK_EMERGENCY_FILE            the secret ones: opens everything without the key server
 ";
 
@@ -35,8 +42,16 @@ fn main() {
     let as_helper = Path::new(&args[0])
         .file_name()
         .is_some_and(|n| n == "git-remote-cflk");
-    let r = if as_helper || args.get(1).is_some_and(|a| a == "lfs-agent") {
+    let word = args.get(1).map_or("", String::as_str);
+    let r = if as_helper || word == "lfs-agent" {
         called_by_git(as_helper)
+    } else if let ("merge-notes", [_, _, began, ours, theirs]) = (word, &args[..]) {
+        match lfs::merge(began.as_ref(), ours.as_ref(), theirs.as_ref()) {
+            Ok(false) => std::process::exit(1), // for git: somebody has to decide
+            done => done.map(drop),
+        }
+    } else if word == "filter" {
+        lfs::filter(std::io::stdin().lock(), std::io::stdout().lock()) // called by git too, see lfs::bring
     } else {
         run(&args[1..])
     };
@@ -47,8 +62,18 @@ fn main() {
 }
 
 fn called_by_git(as_helper: bool) -> Result<()> {
-    let o = git_dir()?;
-    let unit = Unit::load(o.parent().context("not in a locked folder")?)?;
+    let git = git_dir()?;
+    let (id, common) = unit_of(&git).context("not in a locked folder")?;
+    // for the repository around it only its place on the disk is needed here; whichever working copy it is does not matter
+    let outer = Outer {
+        git: git::Repo::bare(&common),
+        store: std::sync::Arc::new(cflk::store::Store::at(&common)),
+        top: common.clone(),
+        from: Some(id.clone()),
+        common,
+    };
+    let unit = outer.all()?.into_iter().find(|u| u.id == id);
+    let unit = unit.context("this locked folder is not known here")?;
     if as_helper {
         helper::run(&unit)
     } else {
@@ -58,13 +83,24 @@ fn called_by_git(as_helper: bool) -> Result<()> {
 
 /// Where git stands when it calls us (here its own variables count).
 fn git_dir() -> Result<PathBuf> {
-    let o = std::process::Command::new("git")
+    let mut c = std::process::Command::new("git");
+    for name in git::SECRET {
+        c.env_remove(name);
+    }
+    let o = c
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .output()?;
     ensure!(o.status.success(), "not in a Git repository");
     Ok(PathBuf::from(
         String::from_utf8(o.stdout)?.trim_end_matches('\n'),
     ))
+}
+
+/// The repository around `from`; what was killed in the middle is finished first.
+fn ready(from: &Path) -> Result<Outer> {
+    let outer = Outer::here(from)?;
+    outer.settle()?;
+    Ok(outer)
 }
 
 fn run(args: &[String]) -> Result<()> {
@@ -81,14 +117,13 @@ fn run(args: &[String]) -> Result<()> {
             let keys = keys::from_environment()?;
             for p in rest {
                 let p = std::path::absolute(p)?;
-                let outer = Outer::here(p.parent().context("the root cannot be locked")?)?;
-                let id = outer.lock(
-                    keys.as_ref(),
-                    &p,
-                    &remote(&outer)?,
-                    &git::emergency_keys(),
-                    "Lock",
-                )?;
+                ensure!(
+                    !p.join(".git").is_dir(),
+                    "{} is a whole repository; `cflk` locks folders and files in one",
+                    p.display()
+                );
+                let outer = ready(p.parent().context("the root cannot be locked")?)?;
+                let id = outer.lock(keys.as_ref(), &p, "Lock")?;
                 println!(
                     "{} is locked with the key {}",
                     outer.place_of(&p)?,
@@ -96,123 +131,108 @@ fn run(args: &[String]) -> Result<()> {
                 );
             }
         }
-        "open" => {
-            ensure!(
-                rest.is_empty(),
-                "`cflk open` opens everything you have the right to; it takes no path"
-            );
-            let outer = Outer::here(&here)?;
+        "open" if !rest.is_empty() => {
             let keys = keys::from_environment()?;
-            let (opened, closed) = outer.open(keys.as_ref(), &remote(&outer)?)?;
+            for p in rest {
+                let p = std::path::absolute(p)?;
+                let from = if p.is_dir() { Some(&*p) } else { p.parent() };
+                let outer = ready(from.context("no folder")?)?;
+                outer.fetch(keys.as_ref(), &p)?;
+            }
+        }
+        "open" => {
+            let outer = ready(&here)?;
+            let keys = keys::from_environment()?;
+            let (opened, closed) = outer.open(keys.as_ref())?;
+            let mut here = outer.units()?;
+            here.retain(|u| outer.mine(u).is_ok());
             println!(
                 "{opened} newly opened, {} open here, {closed} stay locked (no right to them)",
-                outer.units()?.len()
+                here.len()
             );
         }
-        "save" => {
-            let (mut message, mut paths, mut it) = ("Save".to_string(), Vec::new(), rest.iter());
-            while let Some(a) = it.next() {
-                match a.as_str() {
-                    "-m" => message = it.next().context("-m needs a text")?.clone(),
-                    _ => paths.push(std::path::absolute(a)?),
-                }
-            }
-            let outer = Outer::here(
-                paths
-                    .first()
-                    .map_or(here.as_path(), |p| p.parent().unwrap_or(p)),
-            )?;
-            let units = if paths.is_empty() {
-                outer.units()?
-            } else {
-                paths.iter().map(|p| of(&outer, p)).collect::<Result<_>>()?
-            };
-            ensure!(!units.is_empty(), "nothing is locked here");
-            let keys = keys::from_environment()?;
-            for u in units {
-                // without a path: only folders with something to save, the others need no journey to the forge
-                if paths.is_empty() && !u.has_news(&outer.top)? {
-                    println!("{}: nothing new", u.place()?);
-                    continue;
-                }
-                let new = u.save(keys.as_ref(), &outer.top, &message)?;
-                println!(
-                    "{}: {}",
-                    u.place()?,
-                    if new { "saved" } else { "nothing new" }
-                );
-            }
-        }
+        "save" => save(&here, rest)?,
         "status" => {
-            for u in Outer::here(&here)
-                .and_then(|o| Ok((o.units()?, o)))
-                .map(|(u, o)| u.into_iter().map(move |u| (u, o.top.clone())))?
-            {
-                let (u, top) = u;
-                let g = match u.open(&top) {
-                    Ok(g) => g,
-                    Err(e) => {
-                        println!("{}  {}  {e:#}", key_name(&u.id), u.place()?);
-                        continue;
-                    }
-                };
-                if u.unfinished()? {
-                    println!(
-                        "{}  {}  not opened completely, `cflk open` goes on",
-                        key_name(&u.id),
-                        u.place()?
-                    );
-                    continue;
+            let outer = ready(&here)?;
+            let units = outer.units()?;
+            let open = outer.also_open(&units)?;
+            let mut failed = Vec::new();
+            let said = side_by_side(&units, |u| state(&outer, u, open.contains(&u.id)));
+            for (u, line) in units.iter().zip(said) {
+                match line {
+                    Ok(line) => println!("{line}"),
+                    // one whose repository is damaged does not hide the others
+                    Err(e) => failed.push(about(&u.place, &e)),
                 }
-                if u.gone(&top)? {
-                    println!(
-                        "{}  {}  nothing of it lies here any more, `cflk open` brings it back",
-                        key_name(&u.id),
-                        u.place()?
-                    );
-                    continue;
-                }
-                let changed = g.out(&["status", "--porcelain"])?.lines().count();
-                let mut args = vec!["rev-list".to_string(), "--count".into()];
-                args.extend(u.ahead());
-                let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                let ahead = g.out(&args).unwrap_or_default();
-                let kind = if u.is_file() { "file" } else { "folder" };
-                let state = match (changed, ahead.as_str()) {
-                    (0, "0") => "saved".to_string(),
-                    (0, n) => format!("{n} commit(s) not at the forge yet"),
-                    (c, _) => format!("{c} change(s) not saved yet"),
-                };
-                println!("{:<8}{}  {}  {state}", kind, key_name(&u.id), u.place()?);
             }
+            for (said, _) in outer.begun()? {
+                println!("{said}");
+            }
+            outer.strays()?;
+            // every clone has the locked branches, so this needs no journey
+            let all = outer.git.out(&[
+                "for-each-ref",
+                "--format=%(refname:lstrip=-1)",
+                "refs/remotes/*/cflk/*",
+            ])?;
+            let mut more: Vec<&str> = all.lines().collect();
+            more.sort();
+            more.dedup();
+            more.retain(|id| !units.iter().any(|u| u.id == *id));
+            if !more.is_empty() {
+                println!("{} locked at the forge and not open here; `cflk open` opens what you have the right to", more.len());
+            }
+            ensure!(failed.is_empty(), "{}", failed.join("\n"));
+        }
+        "move" => {
+            let [from, to] = rest else {
+                bail!("`cflk move <path> <new path>`");
+            };
+            let (from, to) = (std::path::absolute(from)?, std::path::absolute(to)?);
+            let outer = ready(from.parent().context("no folder")?)?;
+            let keys = keys::from_environment()?;
+            let (from, to) = outer.rename(keys.as_ref(), &from, &to)?;
+            println!("{from} is {to} now");
         }
         "git" => {
             let (p, rest) = rest.split_first().context("which locked folder or file?")?;
             let p = std::path::absolute(p)?;
-            let outer = Outer::here(p.parent().context("no folder")?)?;
-            let s = of(&outer, &p)?.open(&outer.top)?.cmd(rest).status()?;
-            std::process::exit(s.code().unwrap_or(1));
+            let outer = ready(p.parent().context("no folder")?)?;
+            let u = of(&outer, &p)?;
+            if u.broke_off()? {
+                drop(u.work(true)?); // that puts it right first
+            }
+            u.complete()?;
+            let mut c = u.for_people()?.cmd(rest);
+            c.stdin(std::process::Stdio::inherit());
+            // for a pull or push in there, which asks this program for the content
+            for name in git::SECRET {
+                if let Some(v) = std::env::var_os(name) {
+                    c.env(name, v);
+                }
+            }
+            std::process::exit(c.status()?.code().unwrap_or(1));
         }
         "tidy" => {
             let p = std::path::absolute(rest.first().context("which locked folder?")?)?;
-            let outer = Outer::here(p.parent().context("no folder")?)?;
+            let outer = ready(p.parent().context("no folder")?)?;
             let (unit, keys) = (of(&outer, &p)?, keys::from_environment()?);
             unit.push(keys.as_ref(), &[], true, None)?;
-            match unit.make_room(keys.as_ref())? >> 20 {
+            match unit.make_room()? >> 20 {
                 0 => {}
-                mb => println!("{}: {mb} MB of second copies cleared here", unit.place()?),
+                mb => println!("{}: {mb} MB of second copies cleared here", unit.place),
             }
         }
         "rule" => {
             ensure!(!rest.is_empty(), "which locked folder or file?");
             for p in rest {
                 let p = std::path::absolute(p)?;
-                let outer = Outer::here(p.parent().context("no folder")?)?;
+                let outer = ready(p.parent().context("no folder")?)?;
                 let u = of(&outer, &p)?;
-                let mount = keys::mount();
+                let mount = keys::mount()?;
                 println!(
                     "# {} (leave out the second line for somebody who only reads)",
-                    u.place()?
+                    u.place
                 );
                 for what in ["decrypt", "encrypt"] {
                     println!(
@@ -222,9 +242,189 @@ fn run(args: &[String]) -> Result<()> {
                 }
             }
         }
+        // git calls this, see guard.rs
+        "hook" => {
+            let event = rest.first().map(String::as_str);
+            let done = ready(&here).and_then(|outer| match (event, rest.get(1)) {
+                (Some("pre-commit"), _) => guard::commit(&outer),
+                (Some("pre-push"), Some(remote)) => guard::push(&outer, remote),
+                _ => bail!("only git calls this"),
+            });
+            if let (Err(e), Some("pre-push")) = (&done, event) {
+                eprintln!("cflk: {e:#}");
+                guard::end_push();
+                std::process::exit(1);
+            }
+            done?;
+        }
         other => bail!("unknown: {other} (see `cflk help`)"),
     }
     Ok(())
+}
+
+fn save(here: &Path, args: &[String]) -> Result<()> {
+    let (mut message, mut paths, mut it) = ("Save".to_string(), Vec::new(), args.iter());
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-m" => message = it.next().context("-m needs a text")?.clone(),
+            _ => paths.push(std::path::absolute(a)?),
+        }
+    }
+    let outer = ready(
+        paths
+            .first()
+            .map_or(here, |p| p.parent().unwrap_or(p.as_path())),
+    )?;
+    let mut units = if paths.is_empty() {
+        outer.units()?
+    } else {
+        paths.iter().map(|p| of(&outer, p)).collect::<Result<_>>()?
+    };
+    // whoever saves everything and then closes the lid has to hear that one of them is nowhere else yet
+    let begun = if paths.is_empty() {
+        outer.begun()?
+    } else {
+        Vec::new()
+    };
+    ensure!(
+        !units.is_empty() || !begun.is_empty(),
+        "nothing is locked here"
+    );
+    let mut failed = Vec::new();
+    for (said, at_work) in begun {
+        if at_work {
+            eprintln!("cflk: {said}");
+        } else {
+            failed.push(said);
+        }
+    }
+    outer.strays()?;
+    if paths.is_empty() {
+        units.retain(|u| {
+            let there = outer.mine(u).err();
+            there.iter().for_each(|e| eprintln!("{e:#}"));
+            there.is_none()
+        });
+        // only folders with something to save: the others need no journey to the forge, and no key
+        let open = outer.also_open(&units)?;
+        let news = side_by_side(&units, |u| -> Result<bool> {
+            let m = u.memo()?;
+            if open.contains(&u.id) {
+                return Ok(true); // `Unit::save` says what to do
+            }
+            // what a death has left aside may be somebody's work too
+            let half = m.renamed || m.locking || m.laying != Laying::Over || u.broke_off()?;
+            let news = half || u.look()?.news();
+            if !news {
+                u.point()?; // somebody may have deleted it, see `Unit::save`
+            }
+            Ok(news)
+        });
+        let mut news = news.into_iter();
+        units.retain(|u| match news.next() {
+            Some(Ok(false)) => {
+                println!("{}: nothing new", u.place);
+                false
+            }
+            Some(Err(e)) => {
+                failed.push(about(&u.place, &e));
+                false
+            }
+            _ => true,
+        });
+    }
+    if !units.is_empty() {
+        let keys = keys::from_environment()?;
+        for u in units {
+            // one that cannot be saved does not keep the others from it
+            match outer
+                .mine(&u)
+                .and_then(|()| u.save(keys.as_ref(), &outer, &message))
+            {
+                Ok(new) => println!("{}: {}", u.place, if new { "saved" } else { "nothing new" }),
+                Err(e) => failed.push(format!("{e:#}")),
+            }
+        }
+    }
+    ensure!(failed.is_empty(), "{}", failed.join("\n"));
+    Ok(())
+}
+
+/// The line of `cflk status` for one of them.
+fn state(outer: &Outer, u: &Unit, also_open: bool) -> Result<String> {
+    let kind = if u.file { "file" } else { "folder" };
+    let line = |state: &str| format!("{kind:<8}{}  {}  {state}", key_name(&u.id), u.place);
+    if outer.mine(u).is_err() {
+        return Ok(line(&format!(
+            "open in another working copy: {}",
+            u.top.display()
+        )));
+    }
+    let memo = u.memo()?;
+    if memo.locking {
+        return Ok(line(
+            "not locked completely, `cflk lock` once more finishes it",
+        ));
+    }
+    if memo.laying != Laying::Over {
+        return Ok(line("not opened completely, `cflk open` goes on"));
+    }
+    let look = u.look()?;
+    if look.gone {
+        let what = outer.moved_by_hand(u)?.map(|(what, _)| what);
+        return Ok(line(what.as_deref().unwrap_or("nothing of it lies here any more, at least not under the old names; `cflk save` says more")));
+    }
+    let mut state = Vec::new();
+    if also_open {
+        state.push("lies open in the repository around it too, `cflk save` says more".into());
+    }
+    let undecided = look.undecided.len();
+    if undecided > 0 {
+        state.push(format!(
+            "both sides changed {undecided} file(s), `cflk save` says what to do"
+        ));
+    }
+    if look.changed > undecided {
+        state.push(format!(
+            "{} change(s) not saved yet",
+            look.changed - undecided
+        ));
+    }
+    match look.apart {
+        None => state.push("a branch that is not at the forge yet".into()),
+        Some((0, 0)) => {}
+        Some((own, theirs)) => {
+            if own > 0 {
+                state.push(format!("{own} commit(s) not at the forge yet"));
+            }
+            if theirs > 0 {
+                let how = if own > 0 {
+                    "`cflk save` joins them"
+                } else {
+                    "`cflk open` takes them in"
+                };
+                state.push(format!("{theirs} commit(s) of others, {how}"));
+            }
+        }
+    }
+    if memo.renamed {
+        state.push("its new place is not at the forge yet".into());
+    }
+    if u.broke_off()? {
+        state.push("it broke off while it was brought up to date, `cflk open` goes on".into());
+    }
+    let left_out = look.notes && !memo.notes && lfs::on_demand(u)?;
+    if (memo.notes || look.notes) && !left_out {
+        state.push("big files are missing here, `cflk open` fetches them".into());
+    }
+    if state.is_empty() {
+        state.push("saved".into());
+    }
+    if left_out {
+        state
+            .push("big files were left out here, `cflk open <file or folder>` fetches them".into());
+    }
+    Ok(line(&state.join("; ")))
 }
 
 /// The locked thing at exactly this path, or the one it lies in.
@@ -233,9 +433,4 @@ fn of(outer: &Outer, p: &Path) -> Result<Unit> {
     outer
         .holder(&place)?
         .with_context(|| format!("{place} is not in a locked folder that is open here"))
-}
-
-fn remote(outer: &Outer) -> Result<String> {
-    let set = git::Repo::bare(&outer.common).get("cflk.remote")?;
-    Ok(set.unwrap_or_else(|| "origin".into()))
 }

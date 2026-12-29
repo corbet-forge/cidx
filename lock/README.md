@@ -5,8 +5,10 @@ Locks single folders, and single files, inside an ordinary Git repository. Each 
 ```sh
 cflk lock contracts                 # a folder; or a single file; or a folder inside a locked folder
 cflk open                           # on another computer: opens everything this person has the right to
+cflk open contracts/scan.pdf        # where big files are left out until they are wanted: fetches this one
 cflk save -m "new draft"            # commit and push, joined with what others did; or git itself: cd contracts && git commit … && git push
 cflk status
+cflk move contracts papers/old      # another name or place, here and for everybody
 cflk rule contracts                 # the exact lines for the key server that give somebody the right
 ```
 
@@ -19,8 +21,8 @@ A locked folder is a small Git repository of its own whose content reaches the f
 | Where is the open repository? | in `.git/cflk/<number>/git` of the repository around it; a `.git` file in the folder points there. So history, merging, blame, branches all work inside |
 | What does the repository around it show? | nothing: the folder is on its ignore list on this computer (`.git/info/exclude`), and there is no trace of it in what is committed |
 | A folder in a locked folder? | the same thing again, with its own key. Who may open the outer one sees only one more unnamed block |
-| What does the forge hold? | one reference `refs/cflk/<number>` for each locked folder, beside the branches of the same repository. An ordinary clone does not fetch it |
-| How much bigger is it? | 0.1 to 0.8 % more than the same history in plain Git, measured with real histories of 60 versions; big files 0.025 % |
+| What does the forge hold? | one branch `cflk/<number>` for each locked folder, beside the ordinary ones. So every clone, mirror and backup of the repository has the locked blocks too |
+| How much bigger is it? | some 2 kB for each block: 0.1 to 5 % more than the same history in plain Git, big files 0.025 % |
 | What does the key server do? | it wraps and unwraps the small random key of each block. The folder's key never leaves it, the content never goes there |
 | And if the key server is lost? | everything is also locked for an emergency key, see below |
 
@@ -30,24 +32,47 @@ The repository's name, how many locked folders there are, how many blocks and bi
 
 What it can do: refuse, or hold something back. A changed or swapped block does not open. An older state is refused by everybody who has seen a newer one; somebody who opens a folder for the first time cannot know.
 
+## Against quantum computers
+
+Whoever copies the blocks today must not be able to open them in twenty years. The content is locked with ChaCha20-Poly1305 and the folder keys are AES-256: a quantum computer does not help against either. The emergency key is a pair of ML-KEM-768 and X25519, so both would have to fall. The connection to the key server is TLS 1.3 with the key exchange X25519MLKEM768, and nothing else is offered: an older server is refused, not silently accepted. `git config --global cflk.classicTls true` allows it.
+
 ## Setting up a computer
 
-`cflk` in the `PATH`, and beside it the same file under the name `git-remote-cflk` (a link). For big files also [git-lfs](https://git-lfs.com). Then, in the environment or with `git config --global` (settings of a repository are never read for this, whoever can change a repository could send the keys elsewhere):
+`cflk` in the `PATH`, and beside it the same file under the name `git-remote-cflk` (a link). For big files also [git-lfs](https://git-lfs.com). Git from 2.54 on, or the guard below is not asked. Then, in the environment or with `git config --global` (settings of a repository are never read for this, whoever can change a repository could send the keys elsewhere):
 
 | Environment | git setting | What |
 |---|---|---|
-| `BAO_ADDR` | `cflk.server` | address of the key server |
-| `BAO_TOKEN` | `cflk.tokenCommand` | the token, or a command that prints one; else `~/.vault-token` |
+| `BAO_ADDR` | `cflk.server` | address of the key server; `https://`, except on this computer itself |
+| `BAO_TOKEN` | `cflk.tokenCommand` | the token, or a command that prints one (asked again when it runs out on the way); else `~/.vault-token` |
 | `BAO_CACERT` | `cflk.ca` | certificate of the key server when the system does not know it |
 | `BAO_NAMESPACE` | `cflk.namespace` | the namespace in the key server, if the keys lie in one |
 | `CFLK_MOUNT` | `cflk.mount` | the name of the `transit` engine, if it is another |
+| | `cflk.remote` | in the settings of the repository: which remote is the forge, when there are several and none is called `origin` |
 | | `cflk.emergency` | public emergency key (`age1pq…`, from `age-keygen -pq`), one line for each; without one nothing is locked |
 
-Rights are given in the key server, with the lines `cflk rule` prints: `decrypt` to read, `encrypt` as well to change. Who locks new folders also needs `create` and `update` on `transit/keys/+` and `update` on `transit/encrypt/cflk-*`, because the new key's number is not known before; that opens nothing. Never write a star into a `decrypt` rule, it would open every folder.
+Rights are given in the key server, with the lines `cflk rule` prints: `decrypt` to read, `encrypt` as well to change. Who locks new folders also needs `create` and `update` on `transit/keys/+` and `update` on `transit/encrypt/cflk-*`, because the new key's number is not known before. That opens nothing, but it lets them change: whoever has it and may push to the repository can write into every locked folder. So give it to few, and to everybody else `encrypt` for single folders. Never write a star into a `decrypt` rule for somebody else, it would open every folder. Never raise `min_decryption_version` of a key: the older blocks would open only with the emergency key.
 
 Two things follow from how rights work here. Whoever may read a folder and may also push to the repository can change it, whatever the key server says about `encrypt`: they know the keys of the blocks they have read. And whoever may push to the repository can take away a locked folder there, or put one of their own at another place; `cflk status` names the number of each open one. What they cannot do is get at your other files that way: a folder is only opened where nothing else lies, a single locked file brings no neighbours along, and nothing is locked for an emergency key that is not set on your computer.
 
 A right that is taken away opens nothing any more from that moment. What the person has opened before stays with them; nothing can change that.
+
+## The guard
+
+The ignore list keeps a locked folder out of the repository around it. But a locked file that is copied or moved out by hand, or `git add -f`, would go past it. So git asks `cflk` before each commit and each push in a repository that has something locked in it (hooks in the settings of this one repository; others stay as they are). It refuses four things:
+
+1. something new at the place of what is locked,
+2. the same in a locked folder that was moved or copied by hand; it is known by its `.git` file, whatever was changed in it since,
+3. the same content as a file in a locked folder, any version of it, saved there or not, under whatever name and, for a text, with whatever line ends, unless the repository holds it openly already, in whatever form,
+4. a new file with the ending of a single locked file that is missing from its place: it may be that one, renamed and changed.
+
+Whoever means it says `--no-verify`. Without `cflk` in the `PATH` git refuses every commit there.
+
+It is there against accidents, not against a person who wants to, and it has limits:
+
+- A changed copy of a file from a locked folder is an ordinary new file. And the other way round: what is short may be the same by chance, as two links to a file of the same name; that is refused too.
+- Only git itself asks, from 2.54 on. A program with a git of its own (some editors have one) may not.
+- `git stash -u` and `git stash -a` do not ask either. What they take lies openly in the repository on this computer until the stash is dropped, and `-a` takes single locked files too, as it takes all ignored ones.
+- A refused push also ends the `git push` that it belongs to, because git would go on to git-lfs, and that would send the big files all the same. This works on Linux only.
 
 ## The emergency key
 
@@ -60,31 +85,84 @@ CFLK_EMERGENCY_FILE=/path/to/the/key cflk open
 Without this program, with `git` and [`age`](https://age-encryption.org) alone:
 
 ```sh
-git clone --mirror <address> r.git; cd r.git; git for-each-ref refs/cflk        # the locked folders
-git cat-file blob refs/cflk/<number>:h | age -d -i KEY                         # the head: "place", "refs", "blocks" in order
-git init --bare ../open.git                                                    # then for each block, in the order of the list:
-git cat-file blob refs/cflk/<number>:b/<name>.0 | age -d -i KEY | git -C ../open.git index-pack --stdin --fix-thin
+git clone --mirror <address> r.git; cd r.git; git for-each-ref refs/heads/cflk        # the locked folders
+git cat-file blob refs/heads/cflk/<number>:h | age -d -i KEY                         # the head: "place", "refs", "blocks" in order
+git init --bare --object-format=$(git rev-parse --show-object-format) ../open.git    # then for each block, in the order of the list:
+git cat-file blob refs/heads/cflk/<number>:b/<name>.0 | age -d -i KEY | git -C ../open.git index-pack --stdin --fix-thin
 git -C ../open.git branch main <the commit that "refs" names>
 ```
 
-A block of several parts (`.0`, `.1`, …) is put together first. A big file is a Git LFS file: its note under `l/` names the locked form. Files that are not text go that way from 1 MiB on, with all others of their ending.
+A block of several parts (`.0`, `.1`, …) is put together first. A big file is a Git LFS file: its note under `l/` names the locked form. Files that are not text go that way from 1 MiB on, with all others of their ending; text from 64 MiB on.
+
+This key opens, but does not say who locked something. Whoever may push to the repository and knows its public half can lay blocks there that open only with it. The key server's way does not have that gap. So after a loss compare what the emergency key brings with what somebody still has open.
+
+## When the forge has lost something
+
+Every clone has the blocks, as they were when it last fetched. `cflk lock <folder>` where the folder is open puts back what the forge no longer has; `cflk save` adds what came later. From any other clone, without any key: `git push origin refs/remotes/origin/cflk/<number>:refs/heads/cflk/<number>`.
 
 ## How it lies there
 
-The reference points to a commit without parent, author or real date, with `h` (the head), `b/<name>.<part>` (blocks: Git packs, in parts of 48 MiB) and `l/…` (notes for the big files, under a keyed hash). Every one of them is an [age](https://age-encryption.org/v1) file with two locks: the folder's key, bound to exactly this folder and this name, and the emergency key.
+The branch points to a commit without parent, author or real date, with `h` (the head), `b/<name>.<part>` (blocks: Git packs, in parts of 48 MiB) and `l/…` (notes for the big files, under a keyed hash). Every one of them is an [age](https://age-encryption.org/v1) file with two locks: the folder's key, bound to exactly this folder and this name, and the emergency key. The head also names all blocks and all notes of its state together, so none can be taken away, exchanged or put beside them without being noticed.
 
-A change adds a small block. Blocks grow like the digits of a number: a new one takes in its younger neighbours that are less than twice its size, so there are few blocks however often is saved. The new state names the old blocks again, and only new bytes are sent. A push succeeds only if the reference still stands where it was read; otherwise the other person's change is taken in first.
+A change adds a small block. Blocks grow like the digits of a number: a new one takes in its younger neighbours that are less than twice its size, so there are few blocks however often is saved. The new state names the old blocks again, and only new bytes are sent. A push succeeds only if the branch still stands where it was read; otherwise the other person's change is taken in first.
 
-## Good to know
+## Before you lock
 
-- **Older versions.** Locking a folder that was committed openly before does not change the past: its old versions stay readable in the repository's history until that history is rewritten. The program says so.
-- Checking out such an old version writes its open files over the ones in the locked folder, also over work that is not saved: save first. When git has taken files away with it on the way back, `cflk open` lays them out again. `cflk save` does not take that for deleting: when all files are missing, or one that once lay open in the repository around it, it asks for a clear word (`cflk git <folder> rm --cached <file>`).
-- After somebody else has locked a folder that was open before: first `git pull`, then `cflk open`.
-- The forge's web pages cannot show, search or review what is locked.
-- `cflk tidy <folder>` packs everything into one block again. It is needed for two things only: to let go of versions no branch holds any more (the forge deletes the old blocks when it cleans up), and to free this computer's disk of the second copy git-lfs keeps of every big file; only copies go that the forge, asked for each, has in the right size. That it still has what it checked on arrival is taken on trust, as with every big file in Git. While an archive is being locked, that second copy needs its room.
-- A long way may break off: `cflk lock` or `cflk save` again goes on with the big files that are still missing at the forge, `cflk open` with those missing here. A folder that is not open completely cannot be saved.
-- When both sides changed a file, `cflk save` stops until somebody has decided and said so with `cflk git <folder> add <file>`, also for films and scans, where git leaves only one of the two.
+- **Older versions.** Locking a folder that was committed openly before does not change the past: its old versions stay readable in the repository's history until that history is rewritten. The program says so. Lock a folder before the first content goes in.
+- What an ignore list of the repository names in the folder stays out of it, and so on this computer only; `cflk lock` says what that is. When the list names the folder itself, everything in it is locked.
+- An archive takes its time over a slow line. From the first moment on the folder is hidden from the repository around it and guarded, and `cflk status` shows that it is not locked completely yet. When the way breaks off, the same command goes on from there. Until the end git-lfs needs room for a second copy of every big file; opening needs none.
 - Only branches and tags are kept, and only what is on a branch is saved.
-- A folder is open in one working copy of a repository; a second `git worktree` does not get it.
+- What was noted for the next commit (`git add`) would be lost when the repository around it lets go of the folder, if the file has changed since then or is gone. `cflk lock` begins nothing then and names the file.
+- Beside a single locked file, the names under which editors keep copies of it (`report.bak`, `report~`, `.report.*` and the like) are hidden from the repository around it too, also when something else has such a name.
 
-Not there yet: moving or renaming a locked folder, giving it a new key, making it an ordinary folder again with one command (by hand: delete its `.git` file and its line in `.git/info/exclude`, then `git add` it), Windows and macOS.
+## Every day
+
+- Git holds what is on an ignore list for worthless, and it asks nobody before it writes over it. So when the repository around it brings open files to the place of a locked folder, they go over the ones with the same names in there, also over work that is not saved. That happens when a version from before the locking is checked out, and when somebody who cannot see the locked folder commits files at that place and they are pulled. What was saved is safe: `cflk save` notices it, says how to get it back, and takes nothing of it in. So save before you switch to an old version. When git has taken files away with it on the way back, `cflk open` lays them out again; `cflk save` does not take that for deleting: when all files are missing, or one that once lay open in the repository around it, it asks for a clear word (`cflk git <folder> rm --cached <file>`). It asks for the same word when all files have other names now.
+- The same rule of git inside a locked folder: a file there that is on an ignore list is on this computer only. When somebody else saves one of the same name, `cflk` joins nothing until yours is moved away; `git pull` in there would write over it.
+- `git clean -fdx` leaves a locked folder alone, but deletes a single locked file, as it does with all ignored files. `cflk open` brings back what was saved.
+- Where git-lfs is told to leave big files out until they are wanted (`git lfs install --skip-smudge`, or `GIT_LFS_SKIP_SMUDGE=1`), `cflk open` leaves them out as well: only their notes lie there, some hundred bytes each. `cflk open <file or folder>` fetches the ones you name. A newer version of one comes as a note again. Git's own commands inside a locked folder go by the variable only. A note that somebody moves in from another repository, or from one locked folder into another, is not saved, and `cflk` names it: fetch the big file first, then move that.
+- In a locked folder lies a small `.git` file, and with big files in there a `.gitattributes`, which says what is kept as one. Both are needed; whoever deletes them has them back after the next `cflk save`.
+- When both sides changed a file, `cflk save` stops until somebody has decided and said so with `cflk git <folder> add <file>`, also for films and scans. Those cannot be joined: yours stays in its place, and `cflk git <folder> checkout --theirs <file>` takes the other one. Of the `.gitattributes` in a locked folder the lines of both stay, and git goes by the last one that fits.
+- A program that has a file open while a newer one arrives goes on writing into the old one. `cflk` looks at the old ones once more at the end and keeps beside it what was written until then; what comes later is gone. So close a document before you fetch, as with git.
+- After somebody else has locked a folder that was open before: first `git pull`, then `cflk open`.
+- When something locked is moved by hand, alone or with the folder around it (`git mv`), it lies there with everything in it, but `cflk` still has the old name. `cflk status`, `cflk save`, `cflk open` and the guard then say where it lies and which `cflk move` tells everybody. A folder is known by its `.git` file, a single file only by its name.
+- `cflk move` tells the forge the new name. For the others the folder moves with their next `cflk open`. When something of theirs lies in the way there, theirs stays where it is and is kept up to date there. Nobody sees the place of a folder that he has no right to, so two may get the same one; `cflk open` says so, and `cflk move` parts them.
+- A folder is open in one working copy of a repository; a second `git worktree` does not get it, and `cflk` says where it is.
+- The forge's web pages cannot show, search or review what is locked. They list the branches `cflk/<number>`; rules for branch names have to let them pass, and nobody may tidy them away.
+- Who does not want the locked blocks in a clone at all: `git config --add remote.origin.fetch '^refs/heads/cflk/*'`. Then `cflk status` cannot say how many more there are, and this clone does not help when the forge loses something.
+- `cflk tidy <folder>` packs everything into one block again. It is needed for two things only: to let go of versions no branch holds any more (the forge deletes the old blocks when it cleans up), and to free this computer's disk of the second copy git-lfs makes of every big file that is added; only copies go that the forge, asked for each, has in the right size. That it still has what it checked on arrival is taken on trust, as with every big file in Git.
+
+## When something breaks off
+
+- The program, git or the whole computer may die at any moment: the same command again goes on from there. When a git that `cflk` had started is still at work, it waits for that one. `cflk` writes new files beside their place, waits until they are on the disk, notes which file goes where, and then swaps each in as a whole, so there is never a half of one. What was being joined when it died is taken back before anything else; what somebody has written since stays.
+- Until then git may take some files for deleted. So a folder in that state cannot be saved, `git push` in it is refused, and `cflk git <folder> …` puts it right first.
+- Git itself writes files piece by piece. When `git pull`, `git merge` or `git switch` dies in a locked folder, or the power goes at that moment, one of the files may be cut short, as in any repository; look at `cflk git <folder> diff` before you save. `cflk open` and `cflk save` have no such moment.
+- Locks that a dead git leaves behind (`index.lock`) are cleared away, unless it died in the very moment before it could say whose it is; then git names the file, and it has to be deleted by hand. The same goes for `config.lock` on a disk that cannot give a file a second name (FAT, some network disks).
+- A disk of its own mounted inside a locked folder is not joined into: files cannot be swapped in from one disk to another. `cflk` says so and changes nothing.
+- When git calls something in a folder's own repository corrupt, empty or no repository at all (a bad disk, a power cut on one that writes in any order, a command too many in there), get it anew. Your files stay as they are; only what you had deleted since the last `cflk save` is there again, and commits that were never sent become changes:
+
+```sh
+mv contracts ../contracts.mine
+rm -rf .git/cflk/<number>                                    # git's message names it
+cflk open
+rm ../contracts.mine/.git; cp -a ../contracts.mine/. contracts/
+cflk save
+```
+
+## The way back
+
+A folder becomes an ordinary one again like this. Everybody who has it open saves first and does the first three lines too, before they fetch the new state of the repository.
+
+```sh
+cflk status                                                  # names its number, cflk-<number>
+rm -f contracts/.git; rm -rf .git/cflk/<number>              # its files stay; its history goes, so keep that folder if it matters
+nano .git/info/exclude                                       # take out the lines that name it
+git push origin :refs/heads/cflk/<number>                    # the forge lets go of the blocks
+git add contracts && git commit                              # from here on it lies open in the repository
+```
+
+Folders locked inside it come first. A locking that broke off and is not wanted any more goes the same way; the forge may have nothing of it yet. To take `cflk` off a computer altogether, also take the guard out of the settings of each repository, or git refuses every commit there: `git config --remove-section hook.cflk-commit; git config --remove-section hook.cflk-push`.
+
+Not there yet: giving a folder a new key, one command for the way back, Windows and macOS.
+
+How it works inside, for whoever changes it: [INSIDE.md](INSIDE.md).

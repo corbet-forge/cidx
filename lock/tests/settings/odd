@@ -1,0 +1,95 @@
+# Git settings that people do have, all at once. None of them may make a difference to cflk. To run all tests with them, from the folder `lock`:
+#
+#	CFLK_SETTINGS=tests/settings/odd cargo test
+#
+# Left out is what stops the tests themselves, which call git too: `merge.ff = only` (their `git pull`), `status.showUntrackedFiles = no` (their
+# `git status`), `core.hooksPath` (the hook of the forge). `cflk` asks git in a way that does not depend on these either.
+[add]
+	ignoreErrors = true
+[advice]
+	detachedHead = false
+[apply]
+	whitespace = fix
+[branch]
+	autoSetupMerge = always
+	autoSetupRebase = always
+	sort = -committerdate
+[checkout]
+	workers = 0
+[color]
+	ui = always
+[column]
+	ui = always
+[commit]
+	cleanup = scissors
+	status = false
+	verbose = 2
+[core]
+	abbrev = 4
+	compression = 9
+	editor = false
+	logAllRefUpdates = always
+	pager = false
+	quotePath = false
+	splitIndex = true
+	untrackedCache = true
+	whitespace = fix
+[diff]
+	algorithm = histogram
+	external = false
+	ignoreSubmodules = all
+	mnemonicPrefix = true
+	noprefix = true
+	relative = true
+	renames = copies
+	wsErrorHighlight = all
+[fetch]
+	fsckObjects = true
+	parallel = 0
+	prune = true
+	pruneTags = true
+	writeCommitGraph = true
+[format]
+	pretty = oneline
+	signOff = true
+[gc]
+	auto = 1
+	autoDetach = true
+[help]
+	autoCorrect = immediate
+[index]
+	threads = 1
+	version = 4
+[lfs]
+	concurrenttransfers = 1
+	fetchrecentalways = true
+	skipdownloaderrors = true
+[log]
+	date = relative
+	decorate = full
+	follow = true
+	showRoot = false
+	showSignature = true
+[merge]
+	autoStash = true
+	log = true
+[pack]
+	threads = 1
+[pull]
+	rebase = true
+[push]
+	autoSetupRemote = true
+	default = current
+	followTags = true
+[receive]
+	fsckObjects = true
+[rerere]
+	autoUpdate = true
+	enabled = true
+[status]
+	relativePaths = true
+	renames = copies
+[submodule]
+	recurse = true
+[transfer]
+	fsckObjects = true

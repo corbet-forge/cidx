@@ -3,90 +3,163 @@
 //! The open folder is an ordinary Git repository: its repository lies in `<outer .git>/cflk/<number>/git`, and a `.git` file in the folder points
 //! there. So everything git can do works inside (history, merges, blame), and the outer repository sees none of it, not even the name: the
 //! folder is on the outer repository's own ignore list on this computer. A locked folder in a locked folder is simply the same thing again.
+//! What else has to be remembered about it stands in its memo (memo.rs).
 
 use crate::{
-    git::{self, Repo},
-    keys::{KeyError, KeyServer},
-    store::{check_place, is_number, random_hex, Head, Store},
+    git::{self, lock_file, Hold, Repo},
+    guard,
+    join::{modes, Version},
+    keys::KeyServer,
+    lfs,
+    memo::{Laying, Memo, Where},
+    outer::Outer,
+    place::{is_free, mark, no_link_on, on_disk, put, write_over},
+    store::{Head, Store},
     sync::{Want, FETCH_FIRST},
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
+    ffi::{OsStr, OsString},
     fs::File,
-    io::{Read, Write},
+    io::Read,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
 };
 
 /// From this size on a file that is not text goes through Git LFS, with all others of its ending. Such files do not shrink against their earlier
 /// version, so a pack gains nothing; one by one they can be sent on where an upload broke off, and fetched only when they are wanted.
-const BIG: u64 = 1 << 20;
+pub const BIG: u64 = 1 << 20;
 /// From here on everything does, text too: git holds a file it packs in memory.
-const HUGE: u64 = 64 << 20;
+pub const HUGE: u64 = 64 << 20;
 
 pub struct Unit {
     pub id: String,
+    /// `.git/cflk/<number>`
     pub at: PathBuf,
+    /// Where it lies, from the top of the repository.
+    pub place: String,
+    /// A single file instead of a folder.
+    pub file: bool,
+    /// The working copy of the repository around it that it is open in; there may be several (`git worktree`).
+    pub top: PathBuf,
     pub git: Repo,
-    pub store: Store,
-    /// These two are written once and never change, so they are read once.
-    place: String,
-    file: bool,
+    pub store: Arc<Store>,
+}
+
+/// What git says about a folder, from one single question: with ten folders each further one is felt.
+#[derive(Default)]
+pub struct Look {
+    /// None when no branch lies open but an older version (`git checkout <commit>`), or in the middle of a rebase.
+    pub branch: Option<String>,
+    /// The branch that git compares this one with. A person may name any (`git switch -c draft origin/main`).
+    pub upstream: Option<String>,
+    /// How many commits the forge does not have of the branch that lies open, and how many it has that are not in here. None: the forge does not know the
+    /// branch.
+    pub apart: Option<(u64, u64)>,
+    /// Everything that is not as in the last commit.
+    pub changed: usize,
+    /// Of these the ones that were written: new or with other content. Names are kept byte for byte: old archives have some that are no valid text, and
+    /// such a file must not be left out without a word.
+    pub written: Vec<OsString>,
+    /// Belong here and are not there.
+    pub missing: Vec<OsString>,
+    /// Nothing of it lies here any more. Git takes the files away when the repository around it is switched to a version from before the locking and
+    /// back. That does not mean that somebody deleted them. Also when other files lie here now: it may be a folder that was renamed with all that is in it,
+    /// or the first file that somebody made in the empty one, and a wrong guess would delete everything for everybody. So somebody has to say it.
+    pub gone: bool,
+    /// Both sides changed it, and nobody has decided yet.
+    pub undecided: Vec<OsString>,
+    /// What somebody has noted for the next commit with git's own means: its kind and its content as git names them; only zeros: it is to go.
+    pub staged: Vec<(OsString, String, String)>,
+    /// In place of a big file lies only the note that names it. For git that is the file, unchanged.
+    pub notes: bool,
+}
+
+impl Look {
+    /// Commits that the forge does not have, or the whole branch: also one without a commit of its own.
+    fn unsent(&self) -> bool {
+        self.apart.is_none_or(|(own, _)| own > 0)
+    }
+
+    /// Something that the forge does not have.
+    pub fn news(&self) -> bool {
+        self.gone || self.changed > 0 || self.unsent()
+    }
 }
 
 impl Unit {
-    pub fn load(at: &Path) -> Result<Unit> {
-        let id = at
-            .file_name()
-            .and_then(|n| n.to_str())
-            .context("no locked folder")?
-            .to_string();
-        ensure!(is_number(&id), "not the number of a locked folder: {id}");
-        let common = at
-            .parent()
-            .and_then(Path::parent)
-            .context("no repository around the locked folder")?;
-        let git = Repo::bare(at.join("git"));
-        let remote = git
-            .get("cflk.remote")?
-            .context("this is no locked folder")?;
-        let place = git
-            .get("cflk.place")?
-            .context("the place of the locked folder is not known")?;
-        let file = git.get("cflk.file")?.as_deref() == Some("true");
-        let store = Store::at(common, &remote)?;
-        Ok(Unit {
-            id,
-            at: at.into(),
-            git,
-            store,
-            place,
-            file,
-        })
+    pub fn memo(&self) -> Result<Memo> {
+        Memo::read(&self.at)?.with_context(|| format!("{} has no memo", self.at.display()))
     }
 
-    pub fn place(&self) -> Result<String> {
-        Ok(self.place.clone())
+    pub fn change(&self, how: impl FnOnce(&mut Memo)) -> Result<()> {
+        Memo::change(&self.at, how)
     }
 
-    pub fn is_file(&self) -> bool {
-        self.file
+    /// The last part of its place.
+    pub fn name(&self) -> &str {
+        self.place.rsplit('/').next().unwrap_or(&self.place)
     }
 
-    /// The highest state seen so far.
-    pub fn turn(&self) -> Result<u64> {
-        let t = self.git.get("cflk.turn")?;
-        t.map_or(Ok(0), |t| {
-            t.parse()
-                .with_context(|| format!("cflk.turn of {}: {t:?}", self.place))
-        })
+    /// Whether the locked folder that it hangs on is open here too. Then the way in there says where it lies, and not the whole one.
+    pub fn around_is_open(&self, at: &Where) -> Result<bool> {
+        let Some(id) = &at.inside else {
+            return Ok(false);
+        };
+        let memo = Memo::read(&self.at.with_file_name(id))?;
+        Ok(memo.is_some_and(|m| m.head.turn > 0))
+    }
+
+    /// The folder or file itself.
+    pub fn way(&self) -> PathBuf {
+        self.top.join(&self.place)
+    }
+
+    /// The folder git works in: for a single file the one it lies in.
+    pub fn tree(&self) -> PathBuf {
+        let mut way = self.way();
+        if self.file {
+            way.pop();
+        }
+        way
+    }
+
+    /// The repository together with its open files, for the calls of this program. In these git asks `cflk filter` about big files instead of git-lfs:
+    /// what git writes is only the note, and `fill` then fetches all of them at once; and a mere question does not write a second copy of a film.
+    pub fn open(&self) -> Result<Repo> {
+        let mut g = self.for_people()?;
+        g.set.push("filter.lfs.process=cflk filter");
+        Ok(g)
+    }
+
+    /// For a question about what it holds, also when its folder is gone. Git wants a folder all the same and gets an empty one elsewhere: a new one at the old place
+    /// would look to people as if something had come back, and stand in the way of `cflk move` after they have moved it by hand.
+    pub fn ask(&self) -> Result<Repo> {
+        if self.tree().is_dir() {
+            return self.open();
+        }
+        let nowhere = self.at.join("nowhere");
+        std::fs::create_dir_all(&nowhere)?;
+        Ok(self.git.on(nowhere))
+    }
+
+    /// The same for somebody's own git commands, and for `git add`: git-lfs keeps a copy of what is added, because the file may be changed again before it is
+    /// sent.
+    pub fn for_people(&self) -> Result<Repo> {
+        let tree = self.tree();
+        // git refuses every answer about a repository whose folder is not there; and who deleted the folder has not deleted what is in here
+        std::fs::create_dir_all(&tree).with_context(|| tree.display().to_string())?;
+        Ok(self.git.on(tree))
     }
 
     /// One program at a time works on the blocks of a folder.
-    pub fn alone(&self) -> Result<(File, File)> {
-        let f = File::create(self.at.join("lock"))?;
+    pub fn alone(&self) -> Result<(Hold, File)> {
+        let f = lock_file(&self.at.join("lock"))?;
         f.lock()?;
+        let hold = self.git.hold(f)?;
         // what an earlier run left behind when it was killed; nobody else is here now
         for e in std::fs::read_dir(&self.at)?
             .flatten()
@@ -94,497 +167,617 @@ impl Unit {
         {
             std::fs::remove_dir_all(e.path())?;
         }
-        Ok((f, self.store.hold()?))
-    }
-
-    /// The repository together with its open files.
-    pub fn open(&self, top: &Path) -> Result<Repo> {
-        let place = top.join(self.place()?);
-        let tree = if self.is_file() {
-            place.parent().context("no folder")?.to_path_buf()
-        } else {
-            place
-        };
-        // one repository can have several working copies (`git worktree`); a locked folder is open in one of them only
-        let own = self.git.dir.join(
-            self.git
-                .get("core.worktree")?
-                .context("no folder is named")?,
-        );
-        if let Ok(own) = own.canonicalize() {
-            ensure!(
-                tree.canonicalize().is_ok_and(|t| t == own),
-                "{} is open in another working copy: {}",
-                self.place()?,
-                own.display()
-            );
+        git::clear_dead_locks(&self.git.dir, false)?;
+        // The same for big files that git-lfs asked us for. That way does not hold this lock, so only what nobody has written to for a day.
+        for e in std::fs::read_dir(self.git.dir.join("lfs/tmp"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("cflk-"))
+        {
+            let age = e.metadata()?.modified()?.elapsed().unwrap_or_default();
+            if age > std::time::Duration::from_secs(24 * 3600) {
+                std::fs::remove_file(e.path())?;
+            }
         }
-        Ok(Repo::with_tree(&self.git.dir, tree))
+        Ok((hold, self.store.hold()?))
     }
 
     /// Held while a folder is locked for the first time, which can take hours for an archive.
-    fn making(&self) -> Result<File> {
+    pub fn making(&self) -> Result<File> {
         let f = File::create(self.at.join("making"))?;
-        ensure!(
-            f.try_lock().is_ok(),
-            "{} is being locked at this moment",
-            self.place()?
-        );
-        Ok(f)
-    }
-
-    /// None when no branch lies open but an older version (`git checkout <commit>`), or in the middle of a rebase.
-    fn branch(&self) -> Option<String> {
-        // not `--short`: with a tag of the same name that gives `heads/main`
-        let all = self.git.out(&["symbolic-ref", "-q", "HEAD"]).ok()?;
-        all.strip_prefix("refs/heads/").map(String::from)
-    }
-
-    /// How far the forge is with the branch that lies open: what it does not have yet, as arguments for `git rev-list`.
-    pub fn ahead(&self) -> Vec<String> {
-        let up = format!("refs/remotes/origin/{}", self.branch().unwrap_or_default());
-        if self.git.there(&up).unwrap_or(false) {
-            vec!["HEAD".into(), "--not".into(), up]
-        } else {
-            vec!["HEAD".into()]
+        // `being_made` has it for an instant, and that is nobody who locks
+        for _ in 0..20 {
+            if f.try_lock().is_ok() {
+                return Ok(f);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        bail!("{} is being locked at this moment", self.place)
     }
 
-    /// It is at the forge, but the repository around it does not leave it alone yet: the end of `lock` was interrupted.
-    fn half_locked(&self) -> Result<bool> {
-        Ok(self.git.get("cflk.locking")?.is_some())
+    /// Whether somebody holds that. Only a look; several may take it at once.
+    pub fn being_made(&self) -> Result<bool> {
+        let f = File::create(self.at.join("making"))?;
+        Ok(f.try_lock_shared().is_err())
     }
 
-    /// Its files are still being laid out, or that was interrupted: a missing file does not mean that somebody deleted it.
-    pub fn unfinished(&self) -> Result<bool> {
-        Ok(self.git.get("cflk.unfinished")?.is_some())
+    /// One `cflk` at a time changes the files of a folder or git's list of them; a second one waits. `wait`: or gives up.
+    pub fn work(&self, wait: bool) -> Result<Hold> {
+        let f = lock_file(&self.at.join("work"))?;
+        if wait {
+            f.lock()?;
+        } else {
+            ensure!(
+                f.try_lock().is_ok(),
+                "another cflk is at work in {} at this moment",
+                self.place
+            );
+        }
+        let hold = self.git.hold(f)?;
+        // Another cflk may have moved it while this one waited, or while it was busy with other folders. What lies at the old place by now is something else.
+        let fitted = self.memo()?.fitted;
+        ensure!(
+            fitted.is_empty() || fitted == self.place,
+            "{} was moved in this moment; the same command again",
+            self.place
+        );
+        // what an earlier run left behind when it was killed; nobody else is here now, and no git that one has started either
+        git::clear_dead_locks(&self.git.dir, false)?;
+        self.recover()?;
+        Ok(hold)
     }
 
-    /// Creates the repository of a new or newly opened folder.
-    fn create(
-        outer: &Outer,
-        id: &str,
-        place: &str,
-        file: bool,
-        remote: &str,
-        emergency: &[String],
-    ) -> Result<Unit> {
+    /// Before git works in here for somebody: whether every file lies where it belongs. Until then git takes some for deleted, and a commit made of that would
+    /// delete them for everybody.
+    pub fn complete(&self) -> Result<()> {
+        let place = &self.place;
+        ensure!(
+            self.memo()?.laying == Laying::Over,
+            "{place} was not opened completely; `cflk open` goes on with it"
+        );
+        ensure!(
+            !self.broke_off()?,
+            "{place} is being brought up to date at this moment, or that broke off; `cflk open` goes on with it"
+        );
+        Ok(())
+    }
+
+    /// Creates the repository of a new or newly opened folder. The memo comes last: without one it was never made to its end.
+    pub fn create(outer: &Outer, memo: Memo) -> Result<()> {
+        let id = &memo.head.unit;
         let at = outer.common.join("cflk").join(id);
         std::fs::create_dir_all(&at)?;
         let dir = at.join("git");
-        let made = git::plain()
-            .args([
-                "init",
-                "-q",
-                "--bare",
-                "--template=",
-                "--initial-branch=main",
+        git::init(&outer.common, &dir)?;
+        let mut text = std::fs::read(dir.join("config"))?;
+        // Who commits is the same as in the repository around it. The rest of its settings stays there: they are made for that one.
+        let who = Repo::bare(&outer.common)
+            .cmd([
+                "config",
+                "--local",
+                "-z",
+                "--get-regexp",
+                r"^(user\.|gpg\.|commit\.gpgsign$)",
             ])
-            .arg(&dir)
-            .stdout(Stdio::null())
-            .status()?;
-        ensure!(made.success(), "git init failed");
-        let g = Repo::bare(&dir);
-        let spot = outer.top.join(place);
-        let tree = if file {
-            spot.parent().context("no folder")?
-        } else {
-            &spot
-        };
-        let tree = git::relative(&dir, tree).to_string_lossy().into_owned();
-        let url = format!("cflk::{id}");
-        let mut set: Vec<(&str, &str)> = vec![
-            ("cflk.remote", remote),
-            ("cflk.place", place),
-            ("cflk.file", if file { "true" } else { "false" }),
-            ("remote.origin.url", &url),
-            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
-            ("branch.main.remote", "origin"),
-            ("branch.main.merge", "refs/heads/main"),
-            // big files: cflk itself moves them, git-lfs only asks for them
-            ("lfs.url", "https://locked.invalid"),
-            ("lfs.pushurl", "https://locked.invalid"), // or a `.lfsconfig` in the folder could name one
-            ("lfs.locksverify", "false"),
-            ("lfs.standalonetransferagent", "cflk"),
-            ("lfs.customtransfer.cflk.path", "cflk"),
-            ("lfs.customtransfer.cflk.args", "lfs-agent"),
-            ("filter.lfs.clean", "git-lfs clean -- %f"),
-            ("filter.lfs.smudge", "git-lfs smudge -- %f"),
-            ("filter.lfs.process", "git-lfs filter-process"),
-            ("filter.lfs.required", "true"),
-        ];
-        if file {
-            set.push(("status.showUntrackedFiles", "no")); // the neighbours of a single locked file are not its business
+            .stdin(Stdio::null())
+            .output()?;
+        for one in split(&who.stdout) {
+            // "section.name\nvalue", or "section.sub.name\nvalue"
+            let Some((key, value)) = one.split_once('\n') else {
+                continue;
+            };
+            let Some((section, name)) = key.rsplit_once('.') else {
+                continue;
+            };
+            let section = match section.split_once('.') {
+                Some((s, sub)) => format!("{s} {}", git::quoted(sub)),
+                None => section.into(),
+            };
+            text.extend(format!("[{section}]\n\t{name} = {}\n", git::quoted(value)).bytes());
         }
-        for (k, v) in set {
-            g.out(&["config", k, v])?;
+        // Big files: cflk itself moves them, git-lfs only asks for them. The addresses are there because a `.lfsconfig` in the folder could name others.
+        // `storage`: git-lfs may be told to keep its copies in one place for all repositories of a computer, or of several people. The open content of a
+        // locked folder has to stay in here. The version: git-lfs would add that by itself, with `git config`, see `git::add_settings`.
+        text.extend(
+            format!(
+                "[core]\n\tbare = false\n\tlogallrefupdates = true\n\tlockfilePid = true\n[remote \"origin\"]\n\turl = cflk::{id}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n[lfs]\n\turl = https://locked.invalid\n\tpushurl = https://locked.invalid\n\tlocksverify = false\n\trepositoryformatversion = 0\n\tstorage = lfs\n\tstandalonetransferagent = cflk\n[lfs \"customtransfer.cflk\"]\n\tpath = cflk\n\targs = lfs-agent\n[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\tprocess = git-lfs filter-process\n\trequired = true\n"
+            )
+            .bytes(),
+        );
+        // Git would put its marks into the notes of two versions of a film, and then no film would lie there, only a broken note. See `lfs::merge`.
+        let merge = "[merge \"lfs\"]\n\tname = big files\n\tdriver = cflk merge-notes %O %A %B\n";
+        text.extend(merge.bytes());
+        git::write_whole(&dir.join("config"), &text)?;
+        // what lies beside a file while it is laid out, or after that was killed: open content, and no file of the folder
+        git::set_excluded(
+            &dir.join("info/exclude"),
+            &["/.cflk-new-*".to_string(), "/.git*.cflk-*".to_string()],
+            true,
+        )?;
+        if !memo.file {
+            // `cflk` itself writes rules for big files in there. When two people save the first film and the first photo at the same time, both rules hold, and
+            // nobody has to decide anything.
+            let rule = b"/.gitattributes merge=union\n";
+            git::write_whole(&dir.join("info/attributes"), rule)?;
         }
-        let from = Repo::bare(&outer.common);
-        for k in ["user.name", "user.email"] {
-            if let Ok(v) = from.out(&["config", "--local", "--get", k]) {
-                g.out(&["config", k, &v])?;
-            }
-        }
-        for e in emergency {
-            g.out(&["config", "--add", "cflk.emergency", e])?;
-        }
-        // last: from here on git wants the folder to be there
-        g.out(&["config", "core.bare", "false"])?;
-        std::fs::create_dir_all(if file {
-            spot.parent().context("no folder")?
-        } else {
-            &spot
-        })?;
-        g.out(&["config", "core.worktree", &tree])?;
-        Unit::load(&at)
+        on_disk(&at)?;
+        memo.write(&at)
     }
 
     /// The pointer in the folder: from here on git works in there.
-    fn point(&self, outer: &Outer) -> Result<()> {
-        if !self.is_file() {
-            let spot = outer.top.join(self.place()?);
-            let way = git::relative(&spot, &self.git.dir);
-            std::fs::write(spot.join(".git"), format!("gitdir: {}\n", way.display()))?;
-        }
-        Ok(())
-    }
-
-    /// The line in the ignore list of whatever lies around it.
-    fn hide(&self, outer: &Outer) -> Result<()> {
-        let place = self.place()?;
-        self.cover(outer)?;
-        let (around, inside) = outer.around(&place)?;
-        git::set_excluded(&around, &inside, true)?;
-        // this one command refuses "literal" paths and takes them so anyway; only a leading `:` would mean something
-        let hidden = around
-            .cmd([
-                "check-ignore",
-                "-q",
-                "--no-index",
-                "--",
-                &format!("./{inside}"),
-            ])
-            .env_remove("GIT_LITERAL_PATHSPECS")
-            .stdin(Stdio::null())
-            .status()?;
-        if !hidden.success() {
-            eprintln!("cflk: WARNING: a .gitignore of the repository brings {place} back in; take that line out, or its open content can be committed by accident");
-        }
-        Ok(())
-    }
-
-    /// Locked folders that lie in this one are not its business.
-    fn cover(&self, outer: &Outer) -> Result<()> {
-        for inside in self.inner(outer)? {
-            git::set_excluded(&self.git, &inside, true)?;
-        }
-        Ok(())
-    }
-
-    /// The locked folders and files in this one that are open here, as ways in it.
-    fn inner(&self, outer: &Outer) -> Result<Vec<String>> {
-        let over = format!("{}/", self.place()?);
-        let mut all = Vec::new();
-        for u in outer.units()?.iter().filter(|_| !self.is_file()) {
-            all.extend(u.place()?.strip_prefix(&over).map(String::from));
-        }
-        Ok(all)
-    }
-
-    fn outer(&self, top: &Path) -> Result<Outer> {
-        let common = self.at.parent().and_then(Path::parent);
-        Ok(Outer {
-            common: common
-                .context("no repository around the locked folder")?
-                .into(),
-            top: top.into(),
-        })
-    }
-
-    /// Files the open branch has, and not one of them lies here: git takes them away when the repository around it is switched to a version from
-    /// before the locking and back. That does not mean that somebody deleted them.
-    pub fn gone(&self, top: &Path) -> Result<bool> {
-        let g = self.open(top)?;
-        let tree = g.tree.as_deref().context("no folder")?;
-        std::fs::create_dir_all(tree)?;
-        let all = g.bytes(&["ls-files", "-z"], None)?;
-        let mut some = false;
-        for n in all.split(|b| *b == 0).filter(|n| !n.is_empty()) {
-            if git::lies(&tree.join(os(n)))? {
-                return Ok(false);
+    pub fn point(&self) -> Result<()> {
+        if !self.file {
+            let spot = self.way();
+            let text = format!(
+                "gitdir: {}\n",
+                git::relative(&spot, &self.git.dir).display()
+            );
+            let at = spot.join(".git");
+            if std::fs::read(&at).ok().as_deref() != Some(text.as_bytes()) {
+                git::write_whole(&at, text.as_bytes())?;
             }
-            some = true;
         }
-        Ok(some)
+        Ok(())
     }
 
-    /// Files that are missing here and that the repository around it once held open: git may have taken them away in the same way as above, when
+    /// The state of the folder, see `Look`.
+    pub fn look(&self) -> Result<Look> {
+        let mut look = Look::default();
+        if !self.tree().is_dir() {
+            look.gone = true;
+            return Ok(look);
+        }
+        let g = self.open()?;
+        let mut ask = vec![
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ];
+        if self.file {
+            // only the file itself, not its neighbours; and also when an ignore list of this person names it
+            ask.extend(["--ignored=matching", "--", self.name()]);
+        }
+        for l in names(&g.bytes(&ask, None)?) {
+            let l = l.as_bytes();
+            let (kind, rest) = (l.first(), l.get(2..).unwrap_or_default());
+            // the name is the last field; before it stand 7 more in a changed one, and 9 in one that both sides changed
+            let name = |fields: usize| {
+                let mut all = rest.splitn(fields + 1, |b| *b == b' ');
+                all.nth(fields).map(|n| os(n).to_os_string())
+            };
+            match kind {
+                Some(b'#') => {
+                    let rest = String::from_utf8_lossy(rest);
+                    if let Some(b) = rest.strip_prefix("branch.head ") {
+                        look.branch = (b != "(detached)").then(|| b.to_string());
+                    } else if let Some(u) = rest.strip_prefix("branch.upstream ") {
+                        look.upstream = Some(u.to_string());
+                    } else if let Some(ab) = rest.strip_prefix("branch.ab ") {
+                        let (a, b) = ab.split_once(' ').context("git status")?;
+                        let n = |t: &str| t[1..].parse::<u64>().context("git status");
+                        look.apart = Some((n(a)?, n(b)?));
+                    }
+                    continue;
+                }
+                Some(b'1') => {
+                    let name = name(7).context("git status")?;
+                    if rest.first() != Some(&b'.') {
+                        // "<what> <sub> <kind before> <kind noted> <kind here> <object before> <object noted> <name>"
+                        let field = |n| {
+                            let one = rest.split(|b| *b == b' ').nth(n);
+                            one.map(|f| String::from_utf8_lossy(f).to_string())
+                        };
+                        let (Some(kind), Some(object)) = (field(3), field(6)) else {
+                            bail!("git status says something unknown");
+                        };
+                        look.staged.push((name.clone(), kind, object));
+                    }
+                    match rest.get(1) {
+                        Some(b'D') => look.missing.push(name),
+                        _ if rest.starts_with(b"D") => {} // taken out of git's list
+                        _ => look.written.push(name),
+                    }
+                }
+                Some(b'u') => look.undecided.push(name(9).context("git status")?),
+                Some(b'?' | b'!') => look.written.push(os(rest).to_os_string()),
+                _ => bail!("git status says something unknown: {}", shown(os(l))),
+            }
+            look.changed += 1;
+        }
+        // A single file gets the rule for big files the moment somebody else's first big version arrives (`know_big`). The small one that lies here and is saved would
+        // be a note by that rule, so when git looks into it once more, it says from then on that it has changed. Believed, that would be the end: there is nothing
+        // to save, and theirs could never be joined, because something unsaved seems to lie in its way.
+        if self.file
+            && look.staged.is_empty()
+            && !look.written.is_empty()
+            && self.as_committed(&g)?
+        {
+            look.written.clear();
+            look.changed = 0;
+        }
+        if look.missing.len() + look.undecided.len() > 0 {
+            let mut there = false;
+            for n in names(&g.bytes(&["ls-files", "-z"], None)?) {
+                if self.lies_here(&n)?.is_some() {
+                    there = true;
+                    break;
+                }
+            }
+            look.gone = !there;
+        }
+        // What counts is the branch of the same name at the forge. Compared with another one, a new branch would look as if it were there already.
+        let same = look.branch.as_ref().map(|b| format!("origin/{b}"));
+        if look.upstream != same {
+            look.apart = None;
+        }
+        if let (None, Some(b)) = (look.apart, &look.branch) {
+            let up = format!("refs/remotes/origin/{b}");
+            if g.there("HEAD")? && g.there(&up)? {
+                let n = g.out(&[
+                    "rev-list",
+                    "--count",
+                    "--left-right",
+                    &format!("{up}...HEAD"),
+                ])?;
+                let (behind, ahead) = n.split_once('\t').context("git rev-list")?;
+                look.apart = Some((ahead.parse()?, behind.parse()?));
+            }
+        }
+        look.notes = lfs::notes_lie(self, &g)?;
+        Ok(look)
+    }
+
+    /// Files that are missing here and that a repository around it once held open: git may have taken them away as described at `Look::gone`, when
     /// only a part of the folder was there before the locking. Or somebody deleted them. That cannot be told apart, so it is asked.
-    fn taken(&self, outer: &Outer) -> Result<Vec<String>> {
-        let g = self.open(&outer.top)?;
-        let missing = split(&g.bytes(&["ls-files", "--deleted", "-z"], None)?);
-        if missing.is_empty() || self.is_file() {
+    pub fn taken(&self, outer: &Outer, look: &Look) -> Result<Vec<OsString>> {
+        if look.missing.is_empty() || self.file {
             return Ok(Vec::new());
         }
-        let (around, inside) = outer.around(&self.place()?)?;
-        let once = around.bytes(
-            &[
-                "log",
-                "--all",
-                "--reflog",
-                "-m",
-                "--format=",
-                "--name-only",
-                "--no-renames",
-                "--diff-filter=A",
-                "-z",
-                "--",
-                &inside,
-            ],
-            None,
-        )?;
-        let once: BTreeSet<String> = split(&once)
-            .iter()
-            .filter_map(|n| {
-                n.trim_start()
-                    .strip_prefix(&format!("{inside}/"))
-                    .map(String::from)
-            })
-            .collect();
-        let missing: BTreeSet<String> = missing.into_iter().collect();
-        Ok(missing.into_iter().filter(|n| once.contains(n)).collect())
-    }
-
-    /// Joins what the other side has. False: git could not, or would not without a decision.
-    fn take(&self, g: &Repo, outer: &Outer, up: &str) -> Result<bool> {
-        for i in self.inner(outer)? {
-            // git holds ignored files for worthless and would write over the open files of the inner one
-            ensure!(!g.there(&format!("{up}:{i}"))?, "{}: somebody has put {i} into it again, which is locked by itself; that was not taken over, it has to be taken out there first", self.place()?);
-        }
-        if !g.yes(&["merge-base", "--is-ancestor", "HEAD", up])? {
-            return Ok(g.ok(&["merge", "-q", "--no-edit", up]));
-        }
-        if g.ok(&["merge", "-q", "--ff-only", up]) {
-            return Ok(true);
-        }
-        // a single file that has become big: by the new rule git takes the small one that lies here for changed
-        if self.is_file() && self.as_committed(g)? && g.yes(&["diff", "--cached", "--quiet"])? {
-            return self.exchange(g, up);
-        }
-        Ok(false)
-    }
-
-    /// Puts the single file of version `up` in the place of the one that lies here, if that is what the open branch has. Somebody may save it in
-    /// this very moment: so the old one is moved aside and looked at there, and the new one only goes where nothing lies. Killed in between, the
-    /// file is missing, which `save` never takes for deleted, and `open` lays it out again.
-    fn exchange(&self, g: &Repo, up: &str) -> Result<bool> {
-        let tree = g.tree.clone().context("no folder")?;
-        let name = self.place.rsplit('/').next().unwrap_or(&self.place);
-        let new = tree.join(format!(".cflk-new-{}", self.id));
-        let _ = std::fs::remove_dir_all(&new);
-        let mut other = g.clone(); // git's own list of files changes only when the file has
-        other
-            .env
-            .push(("GIT_INDEX_FILE".into(), g.dir.join("cflk-index")));
-        other.out(&["read-tree", up])?;
-        other.out(&[
-            "checkout-index",
-            "-q",
-            &format!("--prefix=.cflk-new-{}/", self.id),
-            "--",
-            name,
-        ])?;
-        let (to, aside) = (tree.join(name), new.join(format!("{name}.old")));
-        let old = g.out(&["rev-parse", "--verify", &format!("HEAD:{name}")])?;
-        std::fs::rename(&to, &aside).with_context(|| to.display().to_string())?;
-        let was = Repo::bare(&g.dir).out(&[
-            "hash-object",
-            "--no-filters",
-            "--",
-            &aside.to_string_lossy(),
-        ]);
-        let same = was.is_ok_and(|w| w == old);
-        if !same {
-            // saved in this moment, or it cannot be read: back with it
-            if !place_free(&aside, &to)? {
-                let kept = tree.join(format!("{name}.{}", random_hex(4)));
-                std::fs::rename(&aside, &kept)?;
-                bail!("{} was saved twice while it was brought up to date; the earlier one lies beside it: {}", to.display(), kept.display());
+        let missing: BTreeSet<&OsString> = look.missing.iter().collect();
+        // under every name it had: an older version around it knows the older one
+        let mut once = BTreeSet::new();
+        for place in std::iter::once(&self.place).chain(&self.memo()?.former) {
+            for around in outer.all_around(place, &self.id)? {
+                let over = format!("{}/", around.inside);
+                let g = &around.git;
+                // not `git log`, which a person's settings change: it may leave out the first commit, or put words about signatures between the names
+                // `--full-history`: otherwise it leaves out a whole side branch when joining it has changed nothing here
+                let old = [
+                    "rev-list",
+                    "--all",
+                    "--reflog",
+                    "--full-history",
+                    "--",
+                    &around.inside,
+                ];
+                let old = g.bytes(&old, None)?;
+                let ask = [
+                    "diff-tree",
+                    "--stdin",
+                    "--root",
+                    "-r",
+                    "-m",
+                    "--no-commit-id",
+                    "--name-only",
+                    "--no-renames",
+                    "--diff-filter=A",
+                    "-z",
+                    "--",
+                    &around.inside,
+                ];
+                for n in names(&g.bytes(&ask, Some(&old))?) {
+                    let n = n.as_bytes().strip_prefix(over.as_bytes());
+                    once.extend(n.map(|n| os(n).to_os_string()));
+                }
             }
         }
-        let done = same && place_free(&new.join(name), &to)?;
-        if done {
-            // git's list and the branch in one step: with only one of the two the next save would bring the old version back
-            g.out(&["reset", "-q", "--mixed", up])?;
-        }
-        std::fs::remove_dir_all(&new)?;
-        let _ = std::fs::remove_file(g.dir.join("cflk-index"));
-        Ok(done)
+        let taken = missing.into_iter().filter(|n| once.contains(*n));
+        Ok(taken.cloned().collect())
     }
 
     /// Whether a single locked file is, byte for byte, what the open branch has.
     fn as_committed(&self, g: &Repo) -> Result<bool> {
-        let place = self.place()?;
-        let name = place.rsplit('/').next().unwrap_or(&place);
-        let has = g.out(&["rev-parse", "-q", "--verify", &format!("HEAD:{name}")]);
-        let lies = g.out(&["hash-object", "--no-filters", "--", name]);
-        Ok(matches!((has, lies), (Ok(a), Ok(b)) if a == b))
+        // "<kind> blob <object> <size>\t<name>", with more spaces before a short size
+        let has = g
+            .out(&["ls-tree", "-l", "HEAD", "--", self.name()])
+            .unwrap_or_default();
+        let has = has.split('\t').next().unwrap_or_default();
+        let has: Vec<&str> = has.split_whitespace().collect();
+        let &[kind, _, object, size] = &has[..] else {
+            return Ok(false); // nothing was committed yet
+        };
+        let len = std::fs::symlink_metadata(self.way()).map(|m| m.len());
+        if !len.is_ok_and(|l| l.to_string() == size) {
+            return Ok(false); // without reading a film for that
+        }
+        let has = Version {
+            kind: kind.into(),
+            object: object.into(),
+        };
+        let called = g.out(&["hash-object", "--no-filters", "--", self.name()])?;
+        let called = [called.clone(), called];
+        Ok(has.lies(mark(&self.way())?, &called, modes(g)?))
     }
 
-    /// Files that both sides changed and that nobody has put right yet. Only `git add` tells: git may leave both versions in the file, with marks
-    /// of any length, or just one of them (a film, or deleted on one side).
-    fn joined(&self, g: &Repo) -> Result<()> {
-        let open = split(&g.bytes(&["diff", "--name-only", "--diff-filter=U", "-z"], None)?);
-        if let Some(n) = open.first() {
-            let place = self.place()?;
-            let n = n.replace(|c: char| c.is_control(), "?");
-            bail!("{place}: both sides changed {n}. Put it right, then `cflk git {place} add {n}`, and save again");
+    /// An error when somebody has to decide between two versions.
+    fn decided(&self, look: &Look) -> Result<()> {
+        if let Some((n, more)) = first_of(&look.undecided) {
+            // only in a merge: when git puts one commit after the other (`git rebase`), the two sides are called the other way round
+            let merge = self.git.there("MERGE_HEAD")?;
+            let big = merge.then(|| lfs::undecided(&self.git)).transpose()?;
+            let big = first_of(&big.unwrap_or_default()).map(|(n, _)| {
+                format!(". Of the big file {n} yours lies there; `cflk git {} checkout --theirs {n}` takes the other one", self.place)
+            });
+            let big = big.unwrap_or_default();
+            bail!("{0}: both sides changed {n}{more}. Put it right, then `cflk git {0} add {n}`, and save again{big}", self.place);
         }
         Ok(())
     }
 
     /// Everything that changed becomes a commit. `also`: files that belong in it even if an ignore list names them.
-    pub fn commit(&self, top: &Path, message: &str, also: &[Vec<u8>]) -> Result<bool> {
-        let g = self.open(top)?;
-        let place = self.place()?;
-        self.joined(&g)?;
-        if self.is_file() {
-            let name = place.rsplit('/').next().unwrap_or(&place);
+    pub fn commit(
+        &self,
+        outer: &Outer,
+        look: &Look,
+        message: &str,
+        also: &[OsString],
+    ) -> Result<bool> {
+        let (g, place) = (self.open()?, &self.place);
+        // Only `git add` tells that somebody has decided: git may leave both versions in the file, with marks of any length, or just one of them (a film,
+        // or deleted on one side).
+        self.decided(look)?;
+        git::no_lfs_extension()?;
+        // it would arrive as an empty folder with a number, and its content would be missing for everybody else without a word
+        let own = |n: &str| {
+            anyhow!("{place}/{n} is a repository of its own; its content would not be locked. Lock it by itself, or put it elsewhere")
+        };
+        let mut written = look.written.iter().map(|n| n.as_bytes());
+        // git gives it a `/` at the end, and no other name has that
+        if let Some(n) = written.find_map(|n| n.strip_suffix(b"/")) {
+            return Err(own(&shown(os(n))));
+        }
+        if self.file {
+            let name = self.name();
             // not there: then either it was taken out with git's own means, and what git has noted counts, or `gone` has stopped it before
-            if git::lies(&top.join(&place))? {
+            if git::lies(&self.way())? {
                 if !self.as_committed(&g)? {
-                    self.by_size(&g, &[name.to_string()], true)?;
-                    g.out(&["add", "-f", "--", name])?;
+                    self.by_size(&g, &[name.into()])?;
+                    let add = self.for_people()?;
+                    add.out(&["add", "-f", "--", name])?;
+                    if !in_another_form(&g, &look.staged)?.is_empty() {
+                        add.out(&["add", "--renormalize", "--", name])?;
+                    }
                 }
             } else {
                 ensure!(g.there("HEAD")?, "{place} does not lie here");
             }
         } else {
-            let new = g.bytes(
-                &[
-                    "ls-files",
-                    "-z",
-                    "--others",
-                    "--modified",
-                    "--exclude-standard",
-                ],
-                None,
-            )?;
-            let changed = self.by_size(&g, &split(&new), false)?;
-            g.out(&["add", "-A"])?;
-            if changed {
-                g.out(&["add", "--renormalize", "."])?; // earlier files of the same ending follow the new rule at once
-            }
-            let lacking = |g: &Repo| -> Result<Vec<&Vec<u8>>> {
-                let have = g.bytes(&["ls-files", "-z"], None)?;
-                let have: BTreeSet<&[u8]> = have.split(|b| *b == 0).collect();
-                Ok(also
-                    .iter()
-                    .filter(|n| !have.contains(n.as_slice()))
-                    .collect())
-            };
-            let more = lacking(&g)?;
-            if !more.is_empty() {
-                let names: Vec<String> = more
-                    .iter()
-                    .map(|n| String::from_utf8_lossy(n).into())
-                    .collect();
-                self.by_size(&g, &names, false)?;
-                let list: Vec<u8> = more
-                    .iter()
-                    .flat_map(|n| [n.as_slice(), b"\0"].concat())
-                    .collect();
-                g.bytes(
-                    &["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                    Some(&list),
-                )?;
-                g.out(&["add", "-A"])?;
-                ensure!(
-                    lacking(&g)?.is_empty(),
-                    "not every file of {place} could be taken in"
-                );
-            }
-            if let Some(l) = g
-                .out(&["ls-files", "-s"])?
-                .lines()
-                .find(|l| l.starts_with("160000 "))
-            {
-                bail!(
-                    "{place}/{} is a repository of its own; its content would not be locked. Lock it by itself, or put it elsewhere",
-                    l.split_once('\t').map_or("", |(_, n)| n)
-                );
-            }
-            for i in self.inner(&self.outer(top)?)? {
-                // it would travel with this folder's key, to people who may not open that one
-                ensure!(g.out(&["ls-files", "--", &i])?.is_empty(), "{place} still holds {i}, which is locked by itself: `cflk git {place} rm -r -q --cached {i}`, and save again");
+            self.stage(&g, look, also)?;
+        }
+        // "<mode before> <mode> <object before> <object> <what>", and the name
+        let staged = split(&g.bytes(
+            &[
+                "diff",
+                "--cached",
+                "--raw",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                "--ignore-submodules=none",
+            ],
+            None,
+        )?);
+        let less = staged.iter().step_by(2).filter(|w| w.ends_with(" D"));
+        for pair in staged.chunks(2) {
+            // somebody has noted one himself, or the repository around it had it
+            if pair[0].split(' ').nth(1) == Some("160000") {
+                return Err(own(pair.get(1).map_or("", |n| n)));
             }
         }
-        // both sides joined, and the result is what was here before: that has to be written down too, or the next try joins them again
-        let joining = g.there("MERGE_HEAD")?;
-        if g.there("HEAD")? && !joining && g.yes(&["diff", "--cached", "--quiet"])? {
+        for i in outer.within(self)? {
+            // it would travel with this folder's key, to people who may not open that one
+            let i = &i.place[place.len() + 1..];
+            ensure!(g.out(&["ls-files", "--", i])?.is_empty(), "{place} still holds {i}, which is locked by itself: `cflk git {place} rm -r -q --cached {i}`, and save again");
+        }
+        // Both sides joined, and the result is what was here before: that has to be written down too, or the next try joins them again.
+        if staged.is_empty() && !g.there("MERGE_HEAD")? && g.there("HEAD")? {
             return Ok(false);
         }
-        let less = g.bytes(
-            &["diff", "--cached", "--name-only", "--diff-filter=D", "-z"],
-            None,
-        );
-        match less.map_or(0, |l| split(&l).len()) {
+        match less.count() {
             0 => {}
-            n => eprintln!("cflk: {place}: {n} file(s) less than before"),
+            n => eprintln!("cflk: {place}: {n} file(s) deleted or renamed"),
         }
-        g.out(&["commit", "-q", "--allow-empty", "-m", message])?;
+        // Git by itself waits for nothing, and after a power cut the branch could name a commit of which something is missing. So first everything that the commit
+        // stands on, then itself, and last the branch.
+        g.out(&["write-tree"])?;
+        on_disk(&g.dir)?;
+        let wait = "core.fsync=loose-object,reference";
+        g.out(&["-c", wait, "commit", "-q", "--allow-empty", "-m", message])?;
+        on_disk(&g.dir)?;
         Ok(true)
     }
 
-    /// Writes the rule for big files into the folder's `.gitattributes`; a single locked file has it beside the repository. True: a new rule.
-    fn by_size(&self, g: &Repo, names: &[String], single: bool) -> Result<bool> {
-        let top = g.tree.as_deref().context("no folder")?;
-        let big: Vec<&String> = names
+    /// Notes all changes of a folder in git's list.
+    fn stage(&self, g: &Repo, look: &Look, also: &[OsString]) -> Result<()> {
+        // By name, and not `git add -A`: that reads every file once more that is as young as git's list, which takes its time with a film. And not `git add` with
+        // these names: that compares every file with every name, which takes three minutes for 100,000 mails and hours for a million.
+        let (add, tree) = (self.for_people()?, self.tree());
+        let take = |names: &[&OsStr]| -> Result<Vec<Listed>> {
+            if !names.is_empty() {
+                // An archive takes minutes, and an editor deletes files of its own meanwhile. What is gone when git gets to it (`--remove`) is not there, as if this had
+                // begun a moment later; without that git would give up on all the others too.
+                let how = ["--add", "--remove", "--replace", "-z", "--stdin"];
+                add.feed(&[&["update-index"], &how[..]].concat(), &list(names))?;
+            }
+            // For a name that it does not allow git has only a remark, and goes on. Nobody would hear that this file is saved nowhere.
+            let now = listed_now(g)?;
+            let have: BTreeSet<&OsStr> = now.iter().map(|(n, ..)| n.as_os_str()).collect();
+            for n in names.iter().filter(|n| !have.contains(*n)) {
+                ensure!(
+                    !git::lies(&tree.join(n))?,
+                    "{}/{}: git takes no file of that name; it needs another one",
+                    self.place,
+                    shown(n)
+                );
+            }
+            Ok(now)
+        };
+        let rule_file = OsStr::new(".gitattributes");
+        let mut rules = self.by_size(g, &look.written)?;
+        // Some editors take a file away and write it again, so by now it may be back. Git looks at each of them once more here and writes its list only once. In two
+        // steps, a death between them would leave a list without a file that lies here, and when an ignore list names that too, nobody would ever see it.
+        // Not `git add` with their names: where the file was there may be a folder now, and all of that would go along, also what an ignore list names.
+        let (mut near, mut behind) = (Vec::new(), Vec::new());
+        for n in &look.missing {
+            // git refuses to look behind a link
+            let which = self.blocked(n)?.map_or(&mut near, |_| &mut behind);
+            which.push(n.as_os_str());
+        }
+        for (how, some) in [
+            (&["--add", "--remove"][..], near),
+            (&["--force-remove"], behind),
+        ] {
+            if !some.is_empty() {
+                let how = [&["update-index"], how, &["-z", "--stdin"]].concat();
+                add.feed(&how, &list(&some))?;
+            }
+        }
+        // Somebody has changed the rules himself, or has deleted the file with them because he does not know what it is. Then every file may have another form than they
+        // want, and whoever opens the folder on another computer would find films changed that nobody has touched. So what is big gets its rule back, before anything is
+        // taken in by the wrong ones. And only here: as long as git's list still has the file with the rules, git goes by that one when none lies there.
+        let is_rules = |n: &OsString| Path::new(n).file_name() == Some(rule_file);
+        let mut changed = look.written.iter().chain(&look.missing);
+        let changed = changed.any(is_rules) || look.staged.iter().any(|(n, ..)| is_rules(n));
+        if changed {
+            let listed = listed_now(g)?;
+            let others = in_another_form(g, &listed)?;
+            let others = others.into_iter().map(|n| n.to_os_string());
+            let all: Vec<OsString> = look.written.iter().cloned().chain(others).collect();
+            let back = self.by_size(g, &all)?;
+            if !back.is_empty() {
+                eprintln!("cflk: {}: .gitattributes says what is kept as a big file, and big ones without a rule are here; the rules are back", self.place);
+            }
+            rules.extend(back);
+        }
+        let mut all: Vec<&OsStr> = Vec::new();
+        for n in &look.missing {
+            // back only now; what comes even later is a new file, and the next save takes it in
+            if self.lies_here(n)?.is_some() {
+                all.push(n);
+            }
+        }
+        for n in &look.written {
+            // and one that an editor needs only for a moment may be gone again
+            if git::lies(&tree.join(n))? {
+                all.push(n);
+            }
+        }
+        if !rules.is_empty() {
+            all.push(rule_file);
+        }
+        let now = take(&all)?;
+        let noted = in_another_form(g, if changed { &now } else { &look.staged })?;
+        if !rules.is_empty() || !noted.is_empty() {
+            // Earlier files of the same ending follow a new rule at once, or git would show them as changed from now on. Only these, not the whole folder.
+            let done: BTreeSet<&OsStr> = all.into_iter().collect();
+            let follows = |n: &OsStr| !done.contains(n) && rules.iter().any(|r| r.meets(n));
+            let (mut again, mut blank) = (Vec::new(), Vec::new());
+            for (n, kind, id) in now.iter().filter(|(_, kind, _)| kind.starts_with("100")) {
+                if (noted.contains(n.as_os_str()) || follows(n)) && git::lies(&tree.join(n))? {
+                    again.push(n.as_os_str());
+                    blank.extend(format!("{kind} {id} 0\t").bytes());
+                    blank.extend(n.as_bytes());
+                    blank.push(0);
+                }
+            }
+            // For git nothing has changed in them. So first it forgets what it knows of the files, then it reads them again, by the rules that hold now.
+            add.feed(&["update-index", "-z", "--index-info"], &blank)?;
+            take(&again)?;
+        }
+        if also.is_empty() {
+            return Ok(());
+        }
+        let have = names(&g.bytes(&["ls-files", "-z"], None)?);
+        let have: BTreeSet<&OsString> = have.iter().collect();
+        let more: Vec<OsString> = also.iter().filter(|n| !have.contains(n)).cloned().collect();
+        if !more.is_empty() {
+            let rules = self.by_size(g, &more)?;
+            let mut all: Vec<&OsStr> = more.iter().map(|n| n.as_os_str()).collect();
+            if !rules.is_empty() {
+                all.push(rule_file);
+            }
+            take(&all)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the rule for big files into the folder's `.gitattributes`; a single locked file has it beside the repository. Returns the new rules. An error when
+    /// one of these files is only the note of a big one that is nowhere.
+    fn by_size(&self, g: &Repo, all: &[OsString]) -> Result<Vec<Rule>> {
+        let top = self.tree();
+        let notes = lfs::notes_among(&top, all);
+        if let Some((n, more)) = first_of(&lfs::without_content(self, &notes)?) {
+            let n = if self.file {
+                self.place.clone()
+            } else {
+                format!("{}/{n}", self.place)
+            };
+            bail!("{n}{more} is only the note of a big file, and the file itself has never been in {}. Fetch it where the note comes from (`cflk open <file>` in a locked folder, `git lfs pull` in an ordinary repository) and put it here, or take the note away; then once more", self.place);
+        }
+        let big: Vec<&OsStr> = all
             .iter()
+            .map(|n| n.as_os_str())
             .filter(|n| {
                 let p = top.join(n);
-                std::fs::symlink_metadata(&p).is_ok_and(|m| {
-                    m.is_file() && (m.len() >= HUGE || (m.len() >= BIG && !is_text(&p)))
-                })
+                // Also the note of one, on a computer that leaves big files out. Where no rule holds for its new name, the others would get the film and git would
+                // tell them that it was changed. It is a text, so the rule is for this name alone.
+                notes.contains_key(*n)
+                    || std::fs::symlink_metadata(&p).is_ok_and(|m| {
+                        m.is_file() && (m.len() >= HUGE || (m.len() >= BIG && !is_text(&p)))
+                    })
             })
             .collect();
         if big.is_empty() {
-            return Ok(false);
+            return Ok(Vec::new());
         }
-        let ask: Vec<u8> = big
-            .iter()
-            .flat_map(|n| [n.as_bytes(), b"\0"].concat())
-            .collect();
-        let known = g.bytes(&["check-attr", "-z", "--stdin", "filter"], Some(&ask))?;
-        let known = split(&known); // name, "filter", value, name, …
-        let mut lines = BTreeSet::new();
+        let file = if self.file {
+            g.dir.join("info/attributes")
+        } else {
+            top.join(".gitattributes")
+        };
+        let was = mark(&file)?;
+        let mut all = git::read_or_empty(&file)?;
+        let known = g.bytes(
+            &["check-attr", "-z", "--stdin", "filter"],
+            Some(&list(&big)),
+        )?;
+        let known = names(&known); // name, "filter", value, name, …
+        let mut rules = BTreeSet::new();
         for (n, _) in big
             .iter()
             .zip(known.chunks(3))
             .filter(|(_, k)| k[2] != "lfs")
         {
-            let ending = n
-                .rsplit('/')
-                .next()
-                .and_then(|f| f.rsplit_once('.'))
-                .map(|(_, e)| e)
-                .filter(|e| {
-                    !e.is_empty()
-                        && e.bytes().all(|b| b.is_ascii_alphanumeric())
-                        && !is_text(&top.join(n))
-                });
-            let name = match ending {
-                _ if single => "*".into(),
-                Some(e) => format!("*.{e}"),
-                None => {
-                    let name = git::exclude_line(n).replace("\\ ", " ");
-                    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
-                }
-            };
-            lines.insert(format!("{name} filter=lfs diff=lfs merge=lfs -text\n"));
+            let mut parts = n.as_bytes().rsplitn(2, |b| *b == b'.');
+            let ending = parts.next().filter(|e| {
+                parts.next().is_some()
+                    && !e.is_empty()
+                    && e.iter().all(|b| b.is_ascii_alphanumeric())
+                    && !is_text(&top.join(n))
+            });
+            rules.insert(match ending {
+                _ if self.file => Rule::All,
+                Some(e) => Rule::Ending(String::from_utf8_lossy(e).into()),
+                None => Rule::Name(n.to_os_string()),
+            });
         }
-        if lines.is_empty() {
-            return Ok(false);
+        if rules.is_empty() {
+            return Ok(Vec::new());
         }
         if !git::plain()
             .args(["lfs", "version"])
@@ -597,75 +790,78 @@ impl Unit {
                 "cflk: git-lfs is not installed: {} big file(s) are stored like small ones",
                 big.len()
             );
-            return Ok(false);
+            return Ok(Vec::new());
         }
-        let file = if single {
-            g.dir.join("info/attributes")
-        } else {
-            top.join(".gitattributes")
-        };
         ensure!(
-            !std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink()),
+            was.is_none_or(|m| m.kind() != "120000"),
             "{} is a link; what is written there would go elsewhere",
             file.display()
         );
-        let mut all = git::read_or_empty(&file)?;
         if !all.is_empty() && !all.ends_with(b"\n") {
             all.push(b'\n');
         }
-        all.extend(lines.into_iter().flat_map(String::into_bytes));
-        std::fs::create_dir_all(file.parent().context("no folder")?)?;
-        std::fs::write(&file, all)?;
-        Ok(true)
-    }
-
-    /// Whether there are changes, or commits of the open branch, that the forge does not have.
-    pub fn has_news(&self, top: &Path) -> Result<bool> {
-        if self.gone(top)? {
-            return Ok(true);
-        }
-        let g = self.open(top)?;
-        let mut args = vec!["rev-list".to_string(), "-n1".into()];
-        args.extend(self.ahead());
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let up = format!("refs/remotes/origin/{}", self.branch().unwrap_or_default());
-        Ok(self.unfinished()?
-            || !g.there(&up)? // a new branch, even one without a commit of its own
-            || !g.out(&["status", "--porcelain"])?.is_empty()
-            || !g.out(&args)?.is_empty())
+        all.extend(rules.iter().flat_map(|r| r.line().into_bytes()));
+        ensure!(
+            write_over(&file, was, &all)?,
+            "{}: {} was written in this very moment; the same command again",
+            self.place,
+            file.display()
+        );
+        Ok(rules.into_iter().collect())
     }
 
     /// Commit and push; when somebody else was faster, theirs is joined first.
-    pub fn save(&self, keys: &dyn KeyServer, top: &Path, message: &str) -> Result<bool> {
-        let place = self.place()?;
+    pub fn save(&self, keys: &dyn KeyServer, outer: &Outer, message: &str) -> Result<bool> {
+        let place = &self.place;
+        let _work = self.work(true)?;
+        let memo = self.memo()?;
         ensure!(
-            !self.unfinished()?,
+            memo.laying == Laying::Over,
             "{place} was not opened completely; `cflk open` goes on with it"
         );
-        let b = self.branch().with_context(|| format!("{place}: no branch lies open but an older version; `git switch main` in there, or a new branch, then save"))?;
-        let outer = self.outer(top)?;
-        let (around, inside) = outer.around(&place)?;
-        if !around.out(&["ls-files", "--", &inside])?.is_empty() {
+        let look = self.look()?;
+        for around in outer.all_around(place, &self.id)? {
+            if !around.holds()? {
+                continue;
+            }
             ensure!(
-                !self.half_locked()?,
+                !memo.locking,
                 "{place} is not locked completely; `cflk lock {place}` once more finishes it"
             );
-            bail!("the repository around it holds {place} open again, and git may have written that over what lay here. Look at it with `cflk git {place} diff`, then `git rm -r --cached {place}`, and save again");
+            let (it, git) = around.called();
+            bail!("{it} holds {place} open again, and git may have written that over what lay here. Look at it with `cflk git {place} diff`; `cflk git {place} restore <file>` brings back what was saved. Then `{git} rm -r --cached {}`, and save again", around.inside);
         }
-        ensure!(!self.gone(top)?, "nothing of {place} lies here any more; `cflk open` brings it back. If all of it is to go: `cflk git {place} rm -r -q --cached .`, and save again");
-        if let Some(n) = self.taken(&outer)?.first() {
-            let n = n.replace(|c: char| c.is_control(), "?");
-            bail!("{place}: {n} is missing here, and the repository around it once held it open; switching that one to an old version and back takes such files away. `cflk open` brings back what is missing. What is to go: `cflk git {place} rm -q --cached {n}`, and save again");
+        if look.gone {
+            if let Some((what, _)) = outer.moved_by_hand(self)? {
+                bail!("{place}: {what}");
+            }
         }
-        let new = self.commit(top, message, &[])?;
+        ensure!(!look.gone, "nothing of {place} lies here any more, at least not under the old names; `cflk open` brings it back. If all of it has other names now, or is to go: `cflk git {place} rm -r -q --cached .`, and save again");
+        let b = look.branch.clone().with_context(|| format!("{place}: no branch lies open but an older version; `git switch main` in there, or a new branch, then save"))?;
+        if let Some(n) = self.taken(outer, &look)?.first() {
+            let n = shown(n);
+            bail!("{place}: {n} is missing here, and a repository around it once held it open; switching that one to an old version and back takes such files away. `cflk open` brings back what is missing. What is to go: `cflk git {place} rm -q --cached {n}`, and save again");
+        }
+        // Somebody may have deleted the `.git` file in there because he does not know it. Without it git works in the repository around it, and the guard, which git asks
+        // before this commit, would take what is saved here for something that lies open out there.
+        self.point()?;
+        // commits made by hand and a branch that is new are news for the forge too
+        let new = self.commit(outer, &look, message, &[])? || look.unsent() || memo.renamed;
+        guard::save(outer, self)?;
         let want = Want {
             from: Some(format!("refs/heads/{b}")),
             to: format!("refs/heads/{b}"),
             force: false,
         };
+        let up = format!("refs/remotes/origin/{b}");
         for _ in 0..20 {
             let said = self.push(keys, std::slice::from_ref(&want), false, None)?;
             if said.iter().all(|(_, no)| no.is_none()) {
+                if look.upstream.is_none() {
+                    // as `git push -u` would: from now on `git pull` in there knows where to look
+                    self.git
+                        .out(&["branch", "-q", &format!("--set-upstream-to={up}"), &b])?;
+                }
                 return Ok(new);
             }
             if let Some(no) = said
@@ -676,107 +872,121 @@ impl Unit {
                 bail!("{place}, {b}: {no}");
             }
             // somebody pushed before: theirs is here already, join it and try again
-            let g = self.open(top)?;
-            if !self.take(&g, &outer, &format!("refs/remotes/origin/{b}"))? {
-                bail!("somebody else changed the same lines in {place}: put the file right, then `cflk git {place} add <file>`, and save again");
+            if !self.take(keys, outer, &up)? {
+                self.decided(&self.look()?)?;
+                bail!("{place}: something was written in it just now, in a file that somebody else has saved too; the same command again");
             }
         }
-        bail!(
-            "others save in {} all the time; try again later",
-            self.place()?
-        )
+        bail!("others save in {place} all the time; try again later")
     }
 
-    /// Takes over what the forge has; own unsaved work is never touched.
-    fn renew(&self, keys: &dyn KeyServer, top: &Path) -> Result<String> {
-        self.bring(keys, false)?;
-        let g = self.open(top)?;
-        let Some(b) = self.branch() else {
-            return Ok("shows an older version and was left as it is".into());
-        };
-        let up = format!("refs/remotes/origin/{b}");
-        if !g.there(&up)? || g.yes(&["merge-base", "--is-ancestor", &up, "HEAD"])? {
-            return Ok("is up to date".into());
+    /// Takes over what the forge has; own unsaved work is never touched. `look`: from just now.
+    pub fn renew(
+        &self,
+        keys: &dyn KeyServer,
+        outer: &Outer,
+        mut look: Look,
+    ) -> Result<&'static str> {
+        if self.broke_off()? || git::lies(&self.aside())? {
+            // killed in the middle of that, so what was seen just now is nobody's work
+            drop(self.work(true)?);
+            look = self.look()?;
         }
-        if g.yes(&["merge-base", "--is-ancestor", "HEAD", &up])? {
-            let mut files =
-                crate::lfs::big_files(self, std::slice::from_ref(&up), &["HEAD".into()])?;
-            let mut bytes = 0;
-            files.retain(|_, size| {
-                bytes += *size;
-                bytes < 1 << 30 // the others one by one, or they would lie on the disk twice
-            });
-            let got = crate::lfs::bring(self, keys, &files)?;
-            let done = self.take(&g, &self.outer(top)?, &up);
-            for p in got {
-                std::fs::remove_file(p)?;
-            }
-            if done? {
-                return Ok("brought up to date".into());
-            }
+        let both = "has changes on both sides: `cflk save` joins them";
+        match (&look.branch, look.apart) {
+            (None, _) => return Ok("shows an older version and was left as it is"),
+            (_, None | Some((_, 0))) => return Ok("is up to date"),
+            (_, Some((0, _))) => {}
+            _ => return Ok(both),
         }
-        Ok("has changes on both sides: `cflk save` joins them".into())
+        let _work = self.work(true)?;
+        // a `cflk save` may have been at work here until now
+        let look = self.look()?;
+        Ok(match (&look.branch, look.apart) {
+            (Some(b), Some((0, _)))
+                if self.take(keys, outer, &format!("refs/remotes/origin/{b}"))? =>
+            {
+                "brought up to date"
+            }
+            _ => both,
+        })
     }
 
     /// Lays the files of a newly opened folder out. In this order: hidden from the repository around it, the files, and last the pointer that
     /// makes git work in there. Killed in between, the next `cflk open` goes on; until then nothing can be saved, missing files would count as
     /// deleted. `head`: only the first time. What was begun is finished as it was begun, and brought up to date afterwards: files of two
     /// states side by side would look like somebody's changes.
-    fn lay_out(&self, keys: &dyn KeyServer, outer: &Outer, head: Option<&Head>) -> Result<()> {
-        no_link_on(&outer.top, Path::new(&self.place()?))?;
-        let g = self.open(&outer.top)?;
-        std::fs::create_dir_all(g.tree.as_deref().context("no folder")?)?;
+    pub fn lay_out(&self, keys: &dyn KeyServer, outer: &Outer, head: Option<&Head>) -> Result<()> {
+        no_link_on(&self.top, Path::new(&self.place))?;
+        std::fs::create_dir_all(self.tree())?; // first, or `work` leaves alone what broke off in it
+        let _work = self.work(true)?;
+        let g = self.open()?;
         if let Some(head) = head {
             let branch = format!("refs/heads/{}", head.branch);
             g.out(&["symbolic-ref", "HEAD", &branch])?;
             if let Some(tip) = head.refs.get(&branch) {
                 g.out(&["update-ref", &branch, tip])?;
             }
-            for (k, v) in [("remote", "origin"), ("merge", branch.as_str())] {
-                g.out(&["config", &format!("branch.{}.{k}", head.branch), v])?;
+            if head.branch != "main" {
+                let section = format!("[branch {}]\n", git::quoted(&head.branch));
+                let merge = git::quoted(&branch);
+                git::add_settings(&self.git.dir, |text| {
+                    if text.contains(&section) {
+                        String::new()
+                    } else {
+                        format!("{section}\tremote = origin\n\tmerge = {merge}\n")
+                    }
+                })?;
             }
             if let Some(n) = self.foreign(&g, outer)? {
                 bail!("something else lies there already ({n}); it was left alone. Move it away, then `cflk open` again");
             }
-            self.hide(outer)?;
-            g.out(&["config", "cflk.unfinished", "files"])?;
-        } else {
-            self.hide(outer)?;
         }
+        if let Some(j) = self.journal()? {
+            // Killed while it was joined, and then somebody took all of it away. Git's list may speak of that join already, and by that list the files are written now.
+            self.forget(&g, &j)?;
+        }
+        on_disk(&self.git.dir)?;
+        let one = outer.alone()?;
+        outer.fit(self)?;
+        drop(one);
+        self.change(|m| (m.laying, m.notes) = (Laying::Files, true))?;
         if g.there("HEAD")? {
-            self.check_out(keys, outer)?;
+            self.check_out(&g)?;
         }
-        self.point(outer)?;
-        self.git
-            .out(&["config", "--unset-all", "cflk.unfinished"])?;
-        Ok(())
+        self.point()?;
+        on_disk(&self.tree())?;
+        self.change(|m| m.laying = Laying::Over)?;
+        // The big ones last, and their notes before: whatever is missing then is named, and the next `cflk open` tries again.
+        self.fill(keys, None).map(drop)
     }
 
     /// Something at the place of a folder that is about to be opened, and not the same in it. It must not stay there: the next `cflk save` would
     /// take it in, for everybody who has the right to that folder. And its place was chosen by somebody else, perhaps for that very reason.
     fn foreign(&self, g: &Repo, outer: &Outer) -> Result<Option<String>> {
-        let show = |n: &String| n.replace(|c: char| c.is_control(), "?");
         g.out(if g.there("HEAD")? {
             &["read-tree", "HEAD"]
         } else {
             &["read-tree", "--empty"]
         })?;
-        if self.is_file() {
-            let place = self.place()?;
-            let name = place.rsplit('/').next().unwrap_or(&place);
-            let there = git::lies(&outer.top.join(&place))?;
+        if self.file {
             let same =
                 g.yes(&["diff", "--quiet", "--no-ext-diff"])? && !g.out(&["ls-files"])?.is_empty();
-            return Ok((there && !same).then(|| name.to_string()));
+            return Ok((git::lies(&self.way())? && !same).then(|| self.name().to_string()));
         }
-        let inner = self.inner(outer)?;
+        let inner = outer.within(self)?;
+        for i in &inner {
+            // they would get into that one, and with its next `cflk save` to others
+            let n = &i.place[self.place.len() + 1..];
+            ensure!(g.out(&["ls-files", "--", n])?.is_empty(), "{0} still holds {n}, which is locked by itself; whoever locked that has to `cflk save` {0} too, then `cflk open` again", self.place);
+        }
         let more = split(&g.bytes(&["ls-files", "--others", "-z"], None)?);
         let more = more.iter().find(|n| {
-            let n = n.trim_end_matches('/');
-            !inner.iter().any(|i| n == i || beneath(n, i))
+            let n = format!("{}/{}", self.place, n.trim_end_matches('/'));
+            !inner.iter().any(|i| n == i.place || beneath(&n, &i.place))
         });
         if let Some(n) = more {
-            return Ok(Some(show(n)));
+            return Ok(Some(shown(n)));
         }
         let other = g.bytes(
             &[
@@ -788,645 +998,277 @@ impl Unit {
             ],
             None,
         )?;
-        Ok(split(&other).first().map(show))
+        Ok(split(&other).first().map(shown))
     }
 
-    fn check_out(&self, keys: &dyn KeyServer, outer: &Outer) -> Result<()> {
-        let g = self.open(&outer.top)?;
-        let tree = g.tree.clone().context("no folder")?;
-        let place = self.place()?;
+    fn check_out(&self, g: &Repo) -> Result<()> {
+        let tree = self.tree();
         // git's list is there already: `foreign` has read it, or it is the one of a folder whose files are gone, with what was noted for the next
         // commit and is in no commit yet. In the middle of joining it names a file up to three times.
-        let undecided = split(&g.bytes(&["diff", "--name-only", "--diff-filter=U", "-z"], None)?);
+        let undecided = names(&g.bytes(&["diff", "--name-only", "--diff-filter=U", "-z"], None)?);
 
         // Written beside their place and then moved there whole: a file that is there is complete, also after a power cut. What already lay there
         // stays as it is.
         let all = g.bytes(&["ls-files", "-z"], None)?;
         let all: BTreeSet<&[u8]> = all.split(|b| *b == 0).filter(|n| !n.is_empty()).collect();
-        let new = tree.join(format!(".cflk-new-{}", self.id));
-        let _ = std::fs::remove_dir_all(&new);
+        let aside = self.beside()?;
+        let new = aside.join("new");
         for n in &undecided {
-            if !git::lies(&tree.join(n))? {
+            if is_free(&tree.join(n))? {
                 // git writes over what lies there, so it writes beside it
                 std::fs::create_dir_all(&new)?;
-                let aside = Repo::with_tree(&g.dir, &new);
-                if aside.ok(&["checkout", "-q", "-m", "--", n]) && git::lies(&new.join(n))? {
-                    put(&new, &tree, n.as_ref())?;
+                let mut aside = g.clone();
+                aside.tree = Some(new.clone());
+                // both together; or the only one there is, when the other side has deleted it
+                for which in ["-m", "--ours", "--theirs"] {
+                    let mut c = aside.cmd(["checkout", "-q", which, "--"]);
+                    let c = c.arg(n).stderr(Stdio::null());
+                    if c.status()?.success() && git::lies(&new.join(n))? {
+                        on_disk(&tree)?;
+                        put(&new.join(n), &tree, n)?;
+                        break;
+                    }
                 }
             }
         }
-        let absent = |all: &BTreeSet<&[u8]>| -> Result<Vec<Vec<u8>>> {
+        let absent = || -> Result<Vec<&[u8]>> {
             let mut out = Vec::new();
-            for n in all {
-                if !git::lies(&tree.join(os(n)))? {
-                    out.push(n.to_vec());
+            for n in &all {
+                if is_free(&tree.join(os(n)))? {
+                    out.push(*n);
                 }
             }
             Ok(out)
         };
-        let first = absent(&all)?;
-        let mut want: Vec<&[u8]> = first.iter().map(Vec::as_slice).collect();
-        let ids = g.bytes(&["ls-files", "-s", "-z"], None)?; // "<mode> <object> <stage>\t<name>"
-        let ids: BTreeMap<&[u8], String> = ids
-            .split(|b| *b == 0)
-            .filter_map(|l| {
-                let tab = l.iter().position(|b| *b == b'\t')?;
-                let id = String::from_utf8_lossy(&l[..tab])
-                    .split(' ')
-                    .nth(1)?
-                    .to_string();
-                Some((&l[tab + 1..], id))
-            })
-            .collect();
-        let big = crate::lfs::among(&g, &ids.values().map(String::as_str).collect::<Vec<_>>())?;
-        let big_of = |n: &[u8]| ids.get(n).and_then(|id| big.get(id));
-        let mut lost = 0;
-        while !want.is_empty() {
-            // in portions, so that big files do not lie on the disk twice for longer than a moment
-            let (mut files, mut n, mut bytes) = (BTreeMap::new(), 0, 0);
-            while n < want.len() && n < 500 && bytes < 1 << 30 {
-                if let Some((oid, size)) = big_of(want[n]) {
-                    files.insert(oid.clone(), *size);
-                    bytes += size;
-                }
-                n += 1;
-            }
-            let rest = want.split_off(n);
-            let got = crate::lfs::bring(self, keys, &files)?;
-            let (now, note): (Vec<&[u8]>, Vec<&[u8]>) = want
-                .into_iter()
-                .partition(|n| big_of(n).is_none_or(|(oid, _)| crate::lfs::is_here(self, oid)));
-            lost += note.len();
-            for (some, skip) in [(now, "0"), (note, "1")] {
-                if some.is_empty() {
-                    continue;
-                }
-                self.install(&g, &tree, &new, &some, skip)?;
-            }
-            for p in got {
-                std::fs::remove_file(p)?; // it came from the forge, and lies open now
-            }
-            want = rest;
+        let want = absent()?;
+        if !want.is_empty() {
+            self.install(g, &tree, &new, &want)?;
         }
-        let _ = std::fs::remove_dir_all(&new);
-        if lost > 0 {
-            eprintln!("cflk: {lost} big file(s) of {place} could not be fetched; notes lie in their place. `git lfs pull` in there tries again");
-        }
+        let _ = std::fs::remove_dir_all(&aside);
         let _ = g.ok(&["update-index", "-q", "--refresh"]);
-        let missing = absent(&all)?.len();
+        let missing = absent()?.len();
         ensure!(
             missing == 0,
-            "{missing} files of {place} could not be written"
+            "{missing} files of {} could not be written",
+            self.place
         );
         let differ = g.out(&["diff", "--name-only", "--no-ext-diff"])?;
         if !differ.is_empty() {
-            eprintln!("cflk: {} file(s) that already lay in {place} differ from the locked ones and were left as they are", differ.lines().count());
+            eprintln!("cflk: {} file(s) that already lay in {} differ from the locked ones and were left as they are", differ.lines().count(), self.place);
         }
         Ok(())
     }
-}
 
-impl Unit {
     /// Lets git write these files beside their place, and moves them there. When git was killed or failed, any of them may be cut short: then
     /// none is taken, and each half is tried by itself, down to the one file that cannot be written.
-    fn install(
-        &self,
-        g: &Repo,
-        tree: &Path,
-        new: &Path,
-        names: &[&[u8]],
-        skip: &str,
-    ) -> Result<()> {
+    fn install(&self, g: &Repo, tree: &Path, new: &Path, names: &[&[u8]]) -> Result<()> {
         let _ = std::fs::remove_dir_all(new);
         let list: Vec<u8> = names
             .iter()
             .flat_map(|n| [n, &b"\0"[..]].concat())
             .collect();
-        let mut c = g
-            .cmd(["checkout-index", "-q", "-z", "--stdin"])
-            .arg(format!("--prefix=.cflk-new-{}/", self.id))
-            .env("GIT_LFS_SKIP_SMUDGE", skip)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()?;
-        let fed = c.stdin.take().context("no input")?.write_all(&list);
-        if !c.wait()?.success() || fed.is_err() {
+        let to = format!("--prefix=.cflk-new-{}/new/", self.id);
+        if let Err(e) = g.feed(&["checkout-index", "-q", "-z", "--stdin", &to], &list) {
             if names.len() > 1 {
                 let (a, b) = names.split_at(names.len() / 2);
-                self.install(g, tree, new, a, skip)?;
-                self.install(g, tree, new, b, skip)?;
+                self.install(g, tree, new, a)?;
+                self.install(g, tree, new, b)?;
+            } else {
+                eprintln!("cflk: {}: {e:#}", self.place);
             }
             return Ok(()); // what is missing is counted at the end
         }
+        on_disk(tree)?;
         for n in names {
-            put(new, tree, os(n))?;
+            put(&new.join(os(n)), tree, os(n))?;
         }
         std::fs::remove_dir_all(new)?;
         Ok(())
     }
-}
 
-/// The ordinary repository around all locked folders.
-pub struct Outer {
-    pub common: PathBuf,
-    pub top: PathBuf,
-}
-
-impl Outer {
-    pub fn here(from: &Path) -> Result<Outer> {
-        let dir = from
-            .ancestors()
-            .find(|p| p.is_dir())
-            .context("no such folder")?;
-        let ask = |what: &str| -> Result<PathBuf> {
-            let o = git::plain()
-                .current_dir(dir)
-                .args(["rev-parse", "--path-format=absolute", what])
-                .output()?;
-            ensure!(
-                o.status.success(),
-                "not in a Git repository: {}",
-                dir.display()
-            );
-            Ok(PathBuf::from(
-                String::from_utf8(o.stdout)?.trim_end_matches('\n'),
-            ))
-        };
-        let (common, top) = (ask("--git-common-dir")?, ask("--show-toplevel")?);
-        // from inside a locked folder: up to the repository that holds them all
-        if common.file_name().is_some_and(|n| n == "git") {
-            if let Some(all) = common
-                .parent()
-                .and_then(Path::parent)
-                .filter(|p| p.file_name().is_some_and(|n| n == "cflk"))
-            {
-                let place = Unit::load(common.parent().context("no folder")?)?.place()?;
-                let up = place.split('/').count();
-                let top = top
-                    .ancestors()
-                    .nth(up)
-                    .context("the folder is not at its place")?
-                    .to_path_buf();
-                return Ok(Outer {
-                    common: all.parent().context("no repository")?.to_path_buf(),
-                    top,
-                });
-            }
+    /// Puts the big files in the place of their notes. For git such a note counts as the file, unchanged; so the memo says that some may still lie here, and
+    /// each `cflk open` tries again until none does. `asked`: only at this place in the folder ("" is all of it), because somebody has asked for exactly that;
+    /// without it a computer that leaves big files out gets none that would have to be fetched. How many are still missing there.
+    pub fn fill(&self, keys: &dyn KeyServer, asked: Option<&str>) -> Result<usize> {
+        let (g, tree) = (self.open()?, self.tree());
+        let note = |f: &lfs::Tracked| lfs::is_only_a_note(&tree, f);
+        let (mut all, before) = (lfs::tracked(&g)?, self.memo()?.notes);
+        if before && !all.is_empty() {
+            // An earlier run may have been killed after it had placed a file and before git knew, and then git takes that one for changed.
+            let young = names(&g.bytes(&["diff-files", "--name-only", "-z"], None)?);
+            let there = all.iter().filter(|f| young.contains(&f.name) && !note(f));
+            lfs::known(&g, &there.collect::<Vec<_>>())?;
         }
-        Ok(Outer { common, top })
-    }
-
-    /// One after the other: whatever changes the list of the repository around the locked folders.
-    fn alone(&self) -> Result<File> {
-        std::fs::create_dir_all(self.common.join("cflk"))?;
-        let f = File::create(self.common.join("cflk/lock"))?;
-        f.lock()?;
-        Ok(f)
-    }
-
-    /// The locked folders that are open here.
-    pub fn units(&self) -> Result<Vec<Unit>> {
-        let mut out = Vec::new();
-        for u in self.all()? {
-            if u.turn()? > 0 {
-                out.push(u);
-            }
+        all.retain(note);
+        let left_out = asked.is_none() && !all.is_empty() && lfs::on_demand(self)?;
+        if let Some(place) = asked.filter(|p| !p.is_empty()) {
+            all.retain(|f| {
+                let n = f.name.to_string_lossy();
+                n == place || beneath(&n, place)
+            });
         }
-        Ok(out)
-    }
-
-    /// With those whose first push never came to its end.
-    fn all(&self) -> Result<Vec<Unit>> {
-        let mut out = Vec::new();
-        if let Ok(all) = std::fs::read_dir(self.common.join("cflk")) {
-            for e in all {
-                let p = e?.path();
-                if !p
-                    .file_name()
-                    .is_some_and(|n| n.to_str().is_some_and(is_number))
-                {
-                    continue;
-                }
-                // this setting is written last: before that it is being made
-                if !p.join("git/config").exists() {
-                    continue;
-                }
-                let Some(tree) = git::of_file(&p.join("git/config"), "core.worktree")? else {
-                    continue;
-                };
-                // git refuses every answer about a repository whose folder is not there; and who deleted the folder has not deleted what is in here
-                let tree = p.join("git").join(tree);
-                std::fs::create_dir_all(&tree).with_context(|| tree.display().to_string())?;
-                out.push(Unit::load(&p)?);
-            }
+        let some = |f: &lfs::Tracked| !left_out || lfs::is_copied(self, f);
+        let (now, later): (Vec<_>, Vec<_>) = all.into_iter().partition(some);
+        if !now.is_empty() {
+            self.change(|m| m.notes = true)?;
         }
-        out.sort_by_cached_key(|u| u.place().unwrap_or_default());
-        Ok(out)
-    }
-
-    /// The way of a path from the top of the repository.
-    pub fn place_of(&self, path: &Path) -> Result<String> {
-        let abs = std::path::absolute(path)?;
-        let (dir, name) = (
-            abs.parent().context("the root cannot be locked")?,
-            abs.file_name().context("no name")?,
-        );
-        let real = std::fs::canonicalize(dir)
-            .with_context(|| dir.display().to_string())?
-            .join(name);
-        let place = real
-            .strip_prefix(std::fs::canonicalize(&self.top)?)
-            .context("the path lies outside the repository")?;
-        let place = place.to_str().context("the name is not UTF-8")?.to_string();
-        check_place(&place)
-            .context("the top of a repository cannot be locked, only something in it")?;
-        Ok(place)
-    }
-
-    /// The locked thing that `place` belongs to, itself included.
-    pub fn holder(&self, place: &str) -> Result<Option<Unit>> {
-        Ok(self
-            .units()?
-            .into_iter()
-            .filter(|u| {
-                u.place()
-                    .is_ok_and(|p| p == place || (!u.is_file() && beneath(place, &p)))
-            })
-            .max_by_key(|u| u.place().map(|p| p.len()).unwrap_or(0)))
-    }
-
-    /// The repository that lies directly around `place`, and the way inside it.
-    fn around(&self, place: &str) -> Result<(Repo, String)> {
-        let up = place.rsplit_once('/').map(|(u, _)| u);
-        if let Some(u) = up.map(|u| self.holder(u)).transpose()?.flatten() {
-            let p = u.place()?;
-            return Ok((u.open(&self.top)?, place[p.len() + 1..].to_string()));
+        let these: BTreeSet<OsString> = now.iter().map(|f| f.name.clone()).collect();
+        // in portions, so that they do not lie on the disk twice for longer than a moment
+        for some in lfs::portions(now, 500, |f| f.size) {
+            lfs::bring(self, keys, &some)?;
         }
-        // the ignore list belongs to all working copies of the repository, the working copy is this one
-        let dir = git::plain()
-            .current_dir(&self.top)
-            .args(["rev-parse", "--absolute-git-dir"])
-            .output()?;
-        Ok((
-            Repo::with_tree(String::from_utf8(dir.stdout)?.trim_end(), &self.top),
-            place.to_string(),
-        ))
-    }
-
-    pub fn lock(
-        &self,
-        keys: &dyn KeyServer,
-        path: &Path,
-        remote: &str,
-        emergency: &[String],
-        message: &str,
-    ) -> Result<String> {
-        let place = self.place_of(path)?;
-        let kind =
-            std::fs::symlink_metadata(path).with_context(|| format!("{}", path.display()))?;
-        ensure!(
-            kind.is_dir() || kind.is_file(),
-            "{place} is neither a folder nor a file"
-        );
-        let one = self.alone()?;
-        // looked for once, and judged only when nobody else is locking it
-        let begun = self
-            .all()?
-            .into_iter()
-            .find(|u| u.place().is_ok_and(|p| p == place));
-        let making = begun.as_ref().map(Unit::making).transpose()?;
-        let at_forge = begun
-            .as_ref()
-            .map(Unit::turn)
-            .transpose()?
-            .is_some_and(|t| t > 0);
-        if let Some(u) = begun.as_ref().filter(|_| at_forge) {
-            ensure!(u.half_locked()?, "{place} is locked already");
-            drop(one);
-            self.end_lock(u, true)?;
-            return Ok(u.id.clone());
-        }
-        ensure!(
-            !path.join(".git").exists(),
-            "{place} is a repository of its own"
-        );
-        for e in emergency {
-            crate::seal::emergency(e)?;
-        }
-        ensure!(
-            !emergency.is_empty(),
-            "no emergency key is named: `git config --global --add cflk.emergency age1pq…`"
-        );
-        let (around, inside) = self.around(&place)?;
-        let ignored = around.bytes(
-            &[
-                "ls-files",
-                "-z",
-                "-o",
-                "-i",
-                "--exclude-standard",
-                "--directory",
-                "--",
-                &inside,
-            ],
-            None,
-        )?;
-        let tracked = tracked(&around, &inside, path)?;
-        let unit = match begun {
-            Some(u) => u,
-            None => Unit::create(
-                self,
-                &random_hex(8),
-                &place,
-                kind.is_file(),
-                remote,
-                emergency,
-            )?,
-        };
-        let _making = match making {
-            Some(m) => m,
-            None => unit.making()?,
-        };
-        unit.git.out(&["config", "cflk.locking", "true"])?;
-        drop(one);
-        let result = (|| {
-            if kind.is_dir() {
-                unit.cover(self)?;
-                // what the repository around ignored stays ignored here, on this computer
-                for n in String::from_utf8_lossy(&ignored)
-                    .split('\0')
-                    .filter_map(|n| n.strip_prefix(&format!("{inside}/")))
-                    .filter(|n| !n.is_empty())
-                {
-                    git::set_excluded(&unit.git, n, true)?;
-                }
-            }
-            unit.commit(&self.top, message, &tracked)?;
-            keys.create(&unit.id)?;
-            unit.push(
-                keys,
-                &[Want {
-                    from: Some("refs/heads/main".into()),
-                    to: "refs/heads/main".into(),
-                    force: false,
-                }],
-                false,
-                None,
-            )
-        })();
-        if let Err(e) = result {
-            if unit.turn().map_or(true, |t| t > 0) {
-                return Err(e.context(format!("{place} is at the forge, but not locked here yet; `cflk lock` again finishes it")));
-            }
-            if unit.at.join("notes").exists() {
-                return Err(e.context(format!("{place} is not locked yet; what has been uploaded stays, `cflk lock` again goes on from there")));
-            }
-            let _ = std::fs::remove_dir_all(&unit.at); // only what was made here; the folder itself was not touched
-            return Err(e);
-        }
-        self.end_lock(&unit, false)?;
-        Ok(unit.id)
-    }
-
-    /// The last part of locking: from here on the repository around it leaves the folder alone. `again`: an earlier run was killed before this.
-    fn end_lock(&self, unit: &Unit, again: bool) -> Result<()> {
-        let place = unit.place()?;
-        let (around, inside) = self.around(&place)?;
-        if again {
-            // what was committed around it meanwhile would otherwise be nowhere after this
-            let tracked = tracked(&around, &inside, &self.top.join(&place))?;
-            if unit.commit(&self.top, "Save", &tracked)? {
-                eprintln!("cflk: {place} has changed since; `cflk save` sends that");
-            }
-        }
-        unit.hide(self)?;
-        unit.point(self)?;
-        let _one = self.alone()?;
-        if !around.out(&["ls-files", "--", &inside])?.is_empty() {
-            around.out(&["rm", "-r", "-q", "--cached", "--", &inside])
-                .with_context(|| format!("{place} is locked, but the repository around it still holds it open; `cflk lock` once more"))?;
-            eprintln!("cflk: the repository around it no longer holds {place}; that still has to be committed there");
-        }
-        unit.git.out(&["config", "--unset-all", "cflk.locking"])?;
-        let old = around.out(&["log", "--oneline", "-1", "--", &inside]);
-        if !old.unwrap_or_default().is_empty() {
-            eprintln!("cflk: {place} is locked from now on. Its older versions still stand open in the repository's history, at the forge too, until that history is rewritten.");
-        }
-        Ok(())
-    }
-
-    /// Opens every locked folder this person has the right to, and brings the open ones up to date.
-    pub fn open(&self, keys: &dyn KeyServer, remote: &str) -> Result<(usize, usize)> {
-        let store = Store::at(&self.common, remote)?;
-        let one = File::create(self.common.join("cflk/open.lock"))?;
-        ensure!(
-            one.try_lock().is_ok(),
-            "another `cflk open` is at work here"
-        );
-        let all = store.fetch_all(&self.common)?;
-        let here = self.units()?;
-        let (mut found, mut closed, mut failed, mut opened) = (Vec::new(), 0, Vec::new(), 0);
-        for id in all.iter().filter(|a| !here.iter().any(|u| u.id == **a)) {
-            let commit = store.local(id).context("just gone from the forge")?;
-            match store.head(keys, id, &commit) {
-                Ok(h) => found.push(h),
-                Err(e) => match e.downcast_ref::<KeyError>() {
-                    Some(KeyError::NoRight(_)) => closed += 1,
-                    Some(KeyError::Unreachable(_)) => return Err(e),
-                    _ => failed.push(format!("{id}: {e:#}")),
-                },
-            }
-        }
-        for u in here {
-            let done = (|| {
-                if !u.unfinished()?
-                    && !u.half_locked()?
-                    && (u.gone(&self.top)? || !u.taken(self)?.is_empty())
-                {
-                    u.git.out(&["config", "cflk.unfinished", "files"])?;
-                }
-                if u.half_locked()? {
-                    let _making = u.making()?;
-                    self.end_lock(&u, true)?;
-                }
-                if u.unfinished()? {
-                    let head = u
-                        .bring(keys, false)?
-                        .context("the forge no longer has it")?;
-                    let begun = u.git.get("cflk.unfinished")?.as_deref() == Some("files");
-                    u.lay_out(keys, self, (!begun).then_some(&head))?;
-                    opened += 1;
-                }
-                u.renew(keys, &self.top)
-            })();
-            match done {
-                Ok(s) => eprintln!("{}: {s}", u.place()?),
-                Err(e) => match e.downcast_ref::<KeyError>() {
-                    Some(KeyError::Unreachable(_)) => return Err(e),
-                    _ => failed.push(format!("{}: {e:#}", u.place()?)),
-                },
-            }
-        }
-        // the outer ones first: a folder in a folder needs it around itself
-        found.sort_by(|a, b| a.place.cmp(&b.place));
-        // which one is meant cannot be known, and whatever is put into the wrong one is open to the wrong people
-        let twice: Vec<String> = found
-            .windows(2)
-            .filter(|w| w[0].place == w[1].place)
-            .map(|w| w[0].place.clone())
-            .collect();
-        for t in &twice {
-            failed.push(format!(
-                "{t}: two locked folders claim this place; neither was opened"
-            ));
-        }
-        found.retain(|h| !twice.contains(&h.place));
-        for h in found {
-            match self.open_new(keys, remote, &h) {
-                Ok(()) => {
-                    opened += 1;
-                    eprintln!("{}: open", h.place);
-                }
-                Err(e) => failed.push(format!("{}: {e:#}", h.place)),
-            }
-        }
-        ensure!(failed.is_empty(), "{}", failed.join("\n"));
-        Ok((opened, closed))
-    }
-
-    fn open_new(&self, keys: &dyn KeyServer, remote: &str, h: &Head) -> Result<()> {
-        // a link on the way would let the repository decide where on the disk the open files go
-        no_link_on(&self.top, Path::new(&h.place))?;
-        let way = self.top.join(&h.place);
-        ensure!(
-            !way.join(".git").exists() || h.file,
-            "a repository lies there already"
-        );
-        ensure!(
-            !self
-                .units()?
+        let missing = match these.len() {
+            0 => 0,
+            _ => lfs::tracked(&g)?
                 .iter()
-                .any(|u| u.place().is_ok_and(|p| p == h.place)),
-            "another locked folder has the same place"
-        );
-        // left behind by a run that was killed before anything lay open here, or after its push had arrived: either way all of it is at the forge
-        let old = self.common.join("cflk").join(&h.unit);
-        let (around, inside) = self.around(&h.place)?;
-        if !around.out(&["ls-files", "--", &inside])?.is_empty() {
-            // git would take those files away with the next pull, and they would be missing from the locked folder
-            ensure!(
-                !Unit::load(&old).is_ok_and(|u| u.half_locked().unwrap_or(true)),
-                "it is not locked completely; `cflk lock {}` once more finishes it",
-                h.place
-            );
-            bail!("the repository around it still holds it open here: first get the newest state of that one (`git pull`), then `cflk open` again. If it still does then, whoever locked it has not saved that around it yet");
-        }
-        if old.exists() {
-            // Only what a killed `cflk open` began goes, and that has no branch yet. Everything else may be work that is nowhere else.
-            let _making = Unit::load(&old).ok().map(|u| u.making()).transpose()?;
-            match Repo::bare(old.join("git")).out(&["for-each-ref", "refs/heads"]) {
-                Ok(b) if b.is_empty() => std::fs::remove_dir_all(old)?,
-                Ok(_) => bail!("{} is there and may hold work that is nowhere else; if it is this computer that locked it: `cflk lock {}` once more finishes it", old.display(), h.place),
-                Err(_) => {
-                    // no repository that git knows: killed while it was being made, or damaged. Kept, but not in the way
-                    let kept = old.with_extension(format!("kept-{}", random_hex(4)));
-                    std::fs::rename(&old, &kept)?;
-                    eprintln!("cflk: something incomplete lay at {}; it was put aside: {}", old.display(), kept.display());
-                }
-            }
-        }
-        let unit = Unit::create(self, &h.unit, &h.place, h.file, remote, &h.emergency)?;
-        unit.git.out(&["config", "cflk.unfinished", "true"])?;
-        let head = match unit.bring(keys, false) {
-            Ok(Some(h)) => h,
-            no => {
-                let _ = std::fs::remove_dir_all(&unit.at);
-                let _ = std::fs::remove_dir(&way); // only when it is empty
-                return no.and_then(|_| bail!("the forge no longer has it"));
-            }
+                .filter(|f| these.contains(&f.name) && note(f))
+                .count(),
         };
-        let done = unit.lay_out(keys, self, Some(&head));
-        if done.is_err() && matches!(unit.git.get("cflk.unfinished"), Ok(Some(v)) if v == "true") {
-            // nothing of it was laid out yet
-            let _ = std::fs::remove_dir_all(&unit.at);
-            let _ = std::fs::remove_dir(&way);
+        self.change(|m| m.notes = missing > 0)?;
+        if missing > 0 {
+            eprintln!("cflk: {missing} big file(s) of {} could not be fetched; notes lie in their place. `cflk open` tries again", self.place);
         }
-        done
+        if !later.is_empty() {
+            let size = later.iter().fold(0u64, |n, f| n.saturating_add(f.size));
+            eprintln!("cflk: {}: {} big file(s), {} MB, were left out, as git-lfs is set on this computer; `cflk open <file or folder>` fetches them", self.place, later.len(), size.div_ceil(1_000_000));
+        }
+        Ok(missing)
     }
 }
 
-/// What the repository around it holds of a folder, as names in the folder. It goes along, also when an ignore list names it.
-fn tracked(around: &Repo, inside: &str, path: &Path) -> Result<Vec<Vec<u8>>> {
-    let all = around.bytes(&["ls-files", "-z", "--", inside], None)?;
-    let over = format!("{inside}/");
+/// A file in git's list: name, kind and object.
+type Listed = (OsString, String, String);
+
+fn listed_now(g: &Repo) -> Result<Vec<Listed>> {
     let mut out = Vec::new();
-    for n in all
-        .split(|b| *b == 0)
-        .filter_map(|n| n.strip_prefix(over.as_bytes()))
-    {
-        if git::lies(&path.join(os(n)))? {
-            out.push(n.to_vec());
-        }
+    for l in &names(&g.bytes(&["ls-files", "--stage", "-z"], None)?) {
+        // "<kind> <object> 0\t<name>"
+        let at = l.as_bytes().iter().position(|b| *b == b'\t');
+        let (what, name) = l.as_bytes().split_at(at.context("git ls-files")?);
+        let mut what = std::str::from_utf8(what)?.split(' ');
+        let (Some(kind), Some(id)) = (what.next(), what.next()) else {
+            bail!("git ls-files says something unknown");
+        };
+        out.push((os(&name[1..]).to_os_string(), kind.into(), id.into()));
     }
     Ok(out)
 }
 
-/// A link on the way would let whoever may write there decide where on the disk the open files go.
-fn no_link_on(top: &Path, way: &Path) -> Result<()> {
-    let mut p = top.to_path_buf();
-    for part in way.components() {
-        p.push(part);
-        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
-            bail!(
-                "a link lies on the way to it ({}); it is not opened there",
-                p.display()
-            );
+/// Which of the files that somebody has noted with git's own means have another form there than the rules for big files want by now: a film as it is, from before there
+/// was a rule, or only a note under a name without one. `git add` leaves that so, because the file has not changed since; and everybody else would find it changed.
+fn in_another_form<'a>(g: &Repo, noted: &'a [Listed]) -> Result<BTreeSet<&'a OsStr>> {
+    let mut files: Vec<_> = noted.iter().collect();
+    files.retain(|(_, kind, _)| kind.starts_with("100"));
+    if files.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let called: Vec<&OsStr> = files.iter().map(|(n, ..)| n.as_os_str()).collect();
+    let ask = ["check-attr", "-z", "--stdin", "filter"];
+    let known = names(&g.bytes(&ask, Some(&list(&called)))?); // name, "filter", value, name, …
+    let ids: Vec<&str> = files.iter().map(|(.., id)| id.as_str()).collect();
+    let notes = lfs::among(g, &ids)?;
+    let all = files.iter().zip(known.chunks(3));
+    let wrong = all.filter(|((.., id), k)| (k[2] == "lfs") != notes.contains_key(id));
+    Ok(wrong.map(|((n, ..), _)| n.as_os_str()).collect())
+}
+
+/// Which files go through Git LFS.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rule {
+    /// A single locked file.
+    All,
+    Ending(String),
+    /// One without an ending, or a text of 64 MiB: only that one.
+    Name(OsString),
+}
+
+impl Rule {
+    fn meets(&self, name: &OsStr) -> bool {
+        match self {
+            Rule::All => true,
+            Rule::Ending(e) => {
+                let n = name.as_bytes().strip_suffix(e.as_bytes());
+                n.is_some_and(|n| n.ends_with(b"."))
+            }
+            Rule::Name(n) => n == name,
         }
     }
-    Ok(())
-}
 
-/// Brings a file that was written whole under `new` to its place in the folder. What lies there already stays.
-fn put(new: &Path, tree: &Path, name: &std::ffi::OsStr) -> Result<()> {
-    let to = tree.join(name);
-    no_link_on(tree, Path::new(name))?;
-    std::fs::create_dir_all(to.parent().context("no folder")?)?;
-    place_free(&new.join(name), &to).map(|_| ())
-}
-
-/// Brings `from` to `to`; false, and nothing is changed, when something lies there already.
-fn place_free(from: &Path, to: &Path) -> Result<bool> {
-    let taken = |e: &std::io::Error| e.kind() == std::io::ErrorKind::AlreadyExists;
-    // a second name and then away with the first, not `rename`: that would replace a file somebody has put there meanwhile
-    match std::fs::hard_link(from, to) {
-        Ok(()) => Ok(true),
-        Err(e) if taken(&e) => Ok(false),
-        // a disk that knows no second names (exFAT, some network drives)
-        Err(_) => match rename_beside(from, to) {
-            Ok(()) => Ok(true),
-            Err(e) if taken(&e) => Ok(false),
-            Err(e) => Err(e).with_context(|| to.display().to_string()),
-        },
+    pub fn line(&self) -> String {
+        let name = match self {
+            Rule::All => "*".into(),
+            Rule::Ending(e) => format!("*.{e}"),
+            Rule::Name(n) => {
+                let mut one = vec![b'/'];
+                for b in n.as_bytes() {
+                    // a sign in the name is only that sign, and the name no pattern
+                    if b"*?[]\\!#".contains(b) {
+                        one.push(b'\\');
+                    }
+                    one.push(*b);
+                }
+                git::quoted_name(&one)
+            }
+        };
+        format!("{name} filter=lfs diff=lfs merge=lfs -text\n")
     }
-}
-
-/// Moves a file to a place where nothing lies; if something does, it is an error and that stays.
-fn rename_beside(from: &Path, to: &Path) -> std::io::Result<()> {
-    use rustix::fs::{renameat_with, RenameFlags, CWD};
-    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
 }
 
 /// A name as git gives it: any bytes.
-fn os(name: &[u8]) -> &std::ffi::OsStr {
+pub fn os(name: &[u8]) -> &std::ffi::OsStr {
     std::os::unix::ffi::OsStrExt::from_bytes(name)
+}
+
+/// A name for the terminal, which obeys some signs.
+pub fn shown(name: impl AsRef<OsStr>) -> String {
+    name.as_ref()
+        .to_string_lossy()
+        .replace(|c: char| c.is_control(), "?")
+}
+
+/// The first of these names, and how many more there are.
+fn first_of(all: &[OsString]) -> Option<(String, String)> {
+    let more = match all.len().checked_sub(1)? {
+        0 => String::new(),
+        n => format!(" (and {n} more)"),
+    };
+    Some((shown(&all[0]), more))
+}
+
+/// An error of one folder among several, with its name in front, but not twice.
+pub fn about(place: &str, e: &anyhow::Error) -> String {
+    let (name, said) = (format!("{place}: "), format!("{e:#}"));
+    match said.starts_with(&name) {
+        true => said,
+        false => name + &said,
+    }
 }
 
 pub fn beneath(place: &str, over: &str) -> bool {
     place.strip_prefix(over).is_some_and(|r| r.starts_with('/'))
 }
 
-/// Git's lists with a zero byte after each name.
-fn split(list: &[u8]) -> Vec<String> {
+/// Git's lists with a zero byte after each name. Byte for byte: for every name that leads back to a file.
+pub fn names(list: &[u8]) -> Vec<OsString> {
+    let all = list.strip_suffix(b"\0").unwrap_or(list);
+    if all.is_empty() {
+        return Vec::new();
+    }
+    all.split(|b| *b == 0)
+        .map(|n| os(n).to_os_string())
+        .collect()
+}
+
+/// The other way round.
+pub fn list(names: &[&OsStr]) -> Vec<u8> {
+    names
+        .iter()
+        .flat_map(|n| [n.as_bytes(), b"\0"].concat())
+        .collect()
+}
+
+/// The same as text: for places, which are always text, and for people.
+pub fn split(list: &[u8]) -> Vec<String> {
     let all = String::from_utf8_lossy(list);
     all.split_terminator('\0').map(String::from).collect()
 }
@@ -1435,4 +1277,21 @@ fn split(list: &[u8]) -> Vec<String> {
 fn is_text(p: &Path) -> bool {
     let mut start = Vec::new();
     File::open(p).is_ok_and(|f| f.take(8000).read_to_end(&mut start).is_ok()) && !start.contains(&0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rule_meets_what_its_line_means() {
+        let pdf = |n: &str| Rule::Ending("pdf".into()).meets(OsStr::new(n));
+        assert!(pdf("a/b.pdf") && pdf(".pdf"));
+        assert!(!pdf("a/bpdf") && !pdf("a/b.PDF"));
+        let line = |n: &[u8]| Rule::Name(os(n).to_os_string()).line();
+        let end = "filter=lfs diff=lfs merge=lfs -text\n";
+        assert_eq!(line(b"a b/x\"y"), format!("\"/a b/x\\\"y\" {end}"));
+        assert_eq!(line(b"F\xfcr"), format!("\"/F\\374r\" {end}"));
+        assert_eq!(line(b"a*"), format!("\"/a\\\\*\" {end}"));
+    }
 }

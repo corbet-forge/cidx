@@ -2,6 +2,7 @@
 //! Locking is worth nothing if one of them gets at my other files by a detour, or can put something onto my disk outside the folder.
 
 mod world;
+use serde_json::json;
 use world::{Person, World};
 
 /// A commit made by hand from tree lines, as no honest program would make it, on the open branch of a folder.
@@ -25,6 +26,35 @@ fn tree(p: &Person, folder: &str, lines: &str) -> String {
     let dir = p.repo.join(folder).display().to_string();
     let script = format!("cd '{dir}' && git mktree < '{}/tree'", p.home.display());
     p.run("sh", &["-c", &script]).trim().to_string()
+}
+
+/// Whoever hands me a repository as a folder (in an archive, on a stick) hands me its settings too. They must not say who gets my token, nor who else can open what
+/// I lock.
+#[test]
+fn what_a_repository_sets_does_not_count() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    let sign = anna.home.join("was-here").display().to_string();
+    let foreign = [
+        ("cflk.server", "http://127.0.0.1:9".to_string()),
+        ("cflk.tokenCommand", format!("touch '{sign}'")),
+        ("cflk.emergency", "age1pqforeign".into()),
+    ];
+    let mut more = String::new();
+    for (key, value) in &foreign {
+        anna.run("git", &["config", "--add", key, value]);
+        let name = key.split('.').next_back().unwrap();
+        more.push_str(&format!("[cflk]\n\t{name} = \"{value}\"\n"));
+    }
+    std::fs::write(anna.repo.join(".git/more"), more).unwrap();
+    anna.run("git", &["config", "include.path", "more"]);
+    anna.write("law/a.txt", "one\n");
+    anna.run("cflk", &["lock", "law"]);
+    let ben = w.person("ben");
+    ben.run("cflk", &["open"]);
+    assert_eq!(ben.read("law/a.txt"), "one\n");
+    assert!(!std::path::Path::new(&sign).exists());
 }
 
 #[test]
@@ -83,7 +113,12 @@ fn an_outer_folder_cannot_take_over_what_is_locked_by_itself_in_it() {
         "law",
         &format!("100644 blob {a}\ta.txt\n040000 tree {court}\tcourt\n"),
     );
-    carl.run("git", &["-C", "law", "push", "-q", "origin", "main"]);
+    // the guard would refuse that, but it is carl's computer
+    let push = ["-C", "law", "push", "-q", "origin", "main", "--no-verify"];
+    assert!(carl
+        .fails("git", &push[..6])
+        .contains("court/secret.txt lies in law/court, which is locked"));
+    carl.run("git", &push);
 
     assert!(ben
         .fails("cflk", &["open"])
@@ -108,6 +143,35 @@ fn an_outer_folder_cannot_take_over_what_is_locked_by_itself_in_it() {
     assert!(!all.contains("for few"), "{all}");
 }
 
+/// The inner one is open here already, and the outer one still holds the old files of it: opened like that, the next `cflk save` here would send the inner ones to
+/// everybody who has the outer one.
+#[test]
+fn an_outer_folder_that_still_holds_the_inner_one_waits() {
+    let w = World::new();
+    let (anna, ben) = (w.person("anna"), w.person("ben"));
+    anna.begin();
+    anna.write("law/a.txt", "for several\n");
+    anna.write("law/court/secret.txt", "for few\n");
+    anna.run("cflk", &["lock", "law"]);
+    anna.run("cflk", &["lock", "law/court"]); // `law` is not saved after that
+    let outer = ("ben".to_string(), format!("cflk-{}", anna.id("law")));
+    w.keys.lock().unwrap().refused.insert(outer.clone());
+    ben.run("cflk", &["open"]);
+    assert!(!ben.has("law/a.txt"));
+    ben.write("law/court/secret.txt", "ben's\n");
+    w.keys.lock().unwrap().refused.remove(&outer);
+    let said = ben.fails("cflk", &["open"]);
+    assert!(said.contains("law still holds court, which"), "{said}");
+    assert!(!ben.has("law/a.txt") && !ben.has("law/.git"));
+    anna.run("cflk", &["save"]);
+    ben.run("cflk", &["open"]);
+    assert_eq!(ben.read("law/a.txt"), "for several\n");
+    assert_eq!(ben.read("law/court/secret.txt"), "ben's\n");
+    ben.run("cflk", &["save"]);
+    anna.run("cflk", &["open"]);
+    assert_eq!(anna.read("law/court/secret.txt"), "ben's\n");
+}
+
 #[test]
 fn a_single_file_brings_nothing_else_along() {
     let w = World::new();
@@ -128,16 +192,7 @@ fn a_single_file_brings_nothing_else_along() {
         .join(".git/cflk")
         .join(mallory.id("a/list.txt"))
         .join("git");
-    mallory.run(
-        "git",
-        &[
-            "--git-dir",
-            git.to_str().unwrap(),
-            "config",
-            "cflk.file",
-            "false",
-        ],
-    );
+    mallory.remembers("a/list.txt", "file", json!(false));
     mallory.run(
         "git",
         &[

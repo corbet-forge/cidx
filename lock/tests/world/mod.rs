@@ -23,6 +23,8 @@ pub struct Keys {
     pub refused: HashSet<(String, String)>,
     pub off: bool,
     pub asked: usize,
+    /// How long (in milliseconds) a token holds that says when it was made: `anna@<since 1970>`.
+    pub holds: Option<u128>,
 }
 
 pub struct World {
@@ -45,6 +47,12 @@ fn answer(keys: &Mutex<Keys>, person: &str, path: &str, body: &Value) -> (u16, V
     k.asked += 1;
     if k.off {
         return (503, json!({"errors": ["Vault is sealed"]}));
+    }
+    let (person, made) = person.split_once('@').unwrap_or((person, ""));
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+    let old = |holds| made.parse().is_ok_and(|made: u128| made + holds < now);
+    if k.holds.is_some_and(old) {
+        return (403, json!({"errors": ["permission denied"]}));
     }
     let mut w = path.trim_start_matches("/v1/transit/").split('/');
     let (what, name) = (w.next().unwrap().to_string(), w.next().unwrap().to_string());
@@ -127,8 +135,21 @@ fn serve(l: TcpListener, keys: Arc<Mutex<Keys>>) {
     }
 }
 
+/// Git answers in this language, where it is installed. The last two say where a git from nix finds the languages.
+pub fn speaks(c: &mut Command, language: &std::ffi::OsStr) {
+    c.env("LANGUAGE", language).env("LANG", "en_US.UTF-8");
+    for n in ["LOCALE_ARCHIVE", "LOCALE_ARCHIVE_2_27"] {
+        c.envs(std::env::var_os(n).map(|at| (n, at)));
+    }
+}
+
 impl World {
     pub fn new() -> World {
+        World::named_by(&[])
+    }
+
+    /// `names`: how git shall name contents in this repository, `--object-format=sha256`.
+    pub fn named_by(names: &[&str]) -> World {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
@@ -154,11 +175,14 @@ impl World {
             addr,
         };
         // the forge, set up as Forgejo sets up its repositories
-        w.git(&["init", "-q", "--bare", "--initial-branch=main", "forge.git"]);
+        let init = ["init", "-q", "--bare", "--initial-branch=main"];
+        w.git(&[&init, names, &["forge.git"]].concat());
         for (k, v) in [
             ("uploadpack.allowFilter", "true"),
             ("uploadpack.allowAnySHA1InWant", "true"),
             ("transfer.unpackLimit", "1"),
+            ("maintenance.auto", "false"), // or it goes on in the background, while a test copies all of it
+            ("lfs.storage", "lfs"),        // whatever is set on this computer
         ] {
             w.git(&["-C", "forge.git", "config", k, v]);
         }
@@ -169,8 +193,20 @@ impl World {
         let mut c = Command::new(program);
         c.env_clear()
             .env("HOME", home)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0");
+        // `CFLK_SETTINGS=<file> cargo test`: all of it with other git settings (settings/odd), or with those of a certain computer
+        match std::env::var_os("CFLK_SETTINGS") {
+            Some(file) => c.env("GIT_CONFIG_SYSTEM", std::path::absolute(file).unwrap()),
+            None => c.env("GIT_CONFIG_NOSYSTEM", "1"),
+        };
+        // `CFLK_LANGUAGE=de cargo test`: all of it with a git that speaks another language
+        if let Some(l) = std::env::var_os("CFLK_LANGUAGE") {
+            speaks(&mut c, &l);
+        }
+        // `GIT_DEFAULT_HASH=sha256 cargo test`: all of it in repositories with the new kind of names
+        if let Some(kind) = std::env::var_os("GIT_DEFAULT_HASH") {
+            c.env("GIT_DEFAULT_HASH", kind);
+        }
         c.env(
             "PATH",
             format!(
@@ -199,14 +235,16 @@ impl World {
     }
 
     pub fn git(&self, args: &[&str]) -> String {
-        good(
-            self.command("git", self.dir.path())
-                .current_dir(self.dir.path())
-                .args(args)
-                .output()
-                .unwrap(),
-            args,
-        )
+        good(self.ask(args), args)
+    }
+
+    fn ask(&self, args: &[&str]) -> Output {
+        let mut c = self.command("git", self.dir.path());
+        // a bare repository is named, not found: git can be told to refuse the others (`safe.bareRepository = explicit`)
+        if let ["-C", bare, ..] = args {
+            c.env("GIT_DIR", self.dir.path().join(bare));
+        }
+        c.current_dir(self.dir.path()).args(args).output().unwrap()
     }
 
     /// Somebody with a home folder and a clone of the repository.
@@ -221,23 +259,24 @@ impl World {
             more: vec![],
         };
         let who = name.trim_end_matches(|c: char| c.is_ascii_digit()); // anna and anna2: one person, two computers
-        for (k, v) in [
-            ("user.name", name),
-            ("user.email", "x@example.invalid"),
-            ("cflk.server", &self.addr),
-            ("cflk.tokenCommand", &format!("echo {who}")),
-            ("cflk.emergency", &self.emergency),
-            ("init.defaultBranch", "main"),
-            ("lfs.locksverify", "false"),
+        let mut all = String::new();
+        for (section, name, value) in [
+            ("user", "name", name),
+            ("user", "email", "x@example.invalid"),
+            ("cflk", "server", &self.addr),
+            ("cflk", "tokenCommand", &format!("echo {who}")),
+            ("cflk", "emergency", &self.emergency),
+            ("init", "defaultBranch", "main"),
+            ("lfs", "locksverify", "false"),
+            // as `git lfs install` does it, once on every computer: so it counts in all repositories
+            ("filter \"lfs\"", "clean", "git-lfs clean -- %f"),
+            ("filter \"lfs\"", "smudge", "git-lfs smudge -- %f"),
+            ("filter \"lfs\"", "process", "git-lfs filter-process"),
+            ("filter \"lfs\"", "required", "true"),
         ] {
-            good(
-                self.command("git", &p.home)
-                    .args(["config", "--global", k, v])
-                    .output()
-                    .unwrap(),
-                &[k],
-            );
+            all.push_str(&format!("[{section}]\n\t{name} = \"{value}\"\n"));
         }
+        std::fs::write(p.home.join(".gitconfig"), all).unwrap();
         let url = format!("file://{}", self.forge().display());
         good(
             self.command("git", &p.home)
@@ -252,12 +291,7 @@ impl World {
 
     /// The bytes of one object at the forge.
     pub fn all_of(&self, what: &str) -> Vec<u8> {
-        let o = self
-            .command("git", self.dir.path())
-            .current_dir(self.dir.path())
-            .args(["-C", "forge.git", "cat-file", "blob", what])
-            .output()
-            .unwrap();
+        let o = self.ask(&["-C", "forge.git", "cat-file", "blob", what]);
         assert!(o.status.success(), "{what}");
         o.stdout
     }
@@ -274,14 +308,8 @@ impl World {
         let mut out = Vec::new();
         for id in ids.lines() {
             let kind = self.git(&["-C", "forge.git", "cat-file", "-t", id]);
-            out.extend(
-                self.command("git", self.dir.path())
-                    .current_dir(self.dir.path())
-                    .args(["-C", "forge.git", "cat-file", kind.trim(), id])
-                    .output()
-                    .unwrap()
-                    .stdout,
-            );
+            let one = self.ask(&["-C", "forge.git", "cat-file", kind.trim(), id]);
+            out.extend(one.stdout);
         }
         out.extend(self.git(&["-C", "forge.git", "for-each-ref"]).bytes());
         for f in files(&self.forge().join("lfs")) {
@@ -369,6 +397,16 @@ impl Person<'_> {
             .to_string()
     }
 
+    /// Changes what this computer remembers about a locked folder: as a kill at the wrong moment would have left it.
+    pub fn remembers(&self, place: &str, key: &str, value: Value) {
+        let at = self.repo.join(".git/cflk").join(self.id(place));
+        let at = at.join("memo.json");
+        let mut memo: Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+        assert!(!memo[key].is_null(), "{key} is not in {memo}");
+        memo[key] = value;
+        std::fs::write(at, memo.to_string()).unwrap();
+    }
+
     /// An ordinary repository with one file, pushed.
     pub fn begin(&self) {
         self.write("README.md", "open to everybody\n");
@@ -385,4 +423,113 @@ pub fn lfs_is_here() -> bool {
         eprintln!("git-lfs is not installed: not tested");
     }
     here
+}
+
+/// A number that was not there before.
+pub fn next() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Everything once more, as it is at this moment: the forge, and these people with their computers.
+pub fn twins<'a>(w: &'a World, people: [&Person; 2]) -> [Person<'a>; 2] {
+    let dir = w.dir.path().join(format!("twin-{}", next()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut c = Command::new("cp");
+    c.arg("-a").arg(w.forge()).args(people.map(|p| &p.home));
+    good(c.arg(&dir).output().unwrap(), &["cp"]);
+    people.map(|p| {
+        let home = dir.join(p.home.file_name().unwrap());
+        let repo = home.join("work");
+        let set = repo.join(".git/config");
+        let text = std::fs::read_to_string(&set).unwrap();
+        let [old, new] = [w.forge(), dir.join("forge.git")].map(|f| f.display().to_string());
+        assert_eq!(text.matches(&old).count(), 1);
+        std::fs::write(set, text.replace(&old, &new)).unwrap();
+        Person {
+            world: w,
+            name: p.name.clone(),
+            home,
+            repo,
+            more: p.more.clone(),
+        }
+    })
+}
+
+/// It dies at the n-th moment in which files change their place (`place::between`). False: it came to its end before.
+pub fn dies_at(p: &Person, n: usize, args: &[&str]) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    let mut c = p.command("cflk", args);
+    let o = c.env("CFLK_DIES_AT", n.to_string()).output().unwrap();
+    o.status.signal() == Some(9)
+}
+
+/// What happens by chance happens again with the same number.
+pub struct Dice(u64);
+
+impl Dice {
+    pub fn new(number: usize) -> Dice {
+        // numbers that lie close together shall not begin alike, and zero would stay zero
+        Dice((number as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+    pub fn next(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 20) as usize % n
+    }
+    pub fn of<'a, T>(&mut self, all: &'a [T]) -> &'a T {
+        &all[self.next(all.len())]
+    }
+}
+
+/// A name that git writes in quotes, and with other signs, wherever it is not told to leave that.
+pub const ODD: &str = "\u{e4} \"b\"\t.txt";
+
+pub fn program(name: &str) -> Option<PathBuf> {
+    let all = std::env::var_os("PATH").unwrap();
+    std::env::split_paths(&all)
+        .map(|d| d.join(name))
+        .find(|p| p.exists())
+}
+
+/// A `git` that does something wrong once, at the first call that contains `at`; or at a later one, when `wrong` says `LATER` first (and goes on from there
+/// with the next such call).
+pub fn bad_git(p: &Person, at: &str, wrong: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = p.home.join("bad");
+    std::fs::create_dir_all(&dir).unwrap();
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("git"))
+        .find(|g| g.exists())
+        .unwrap();
+    let (real, done) = (real.display(), dir.join("done"));
+    let text = format!("#!/bin/sh\ncase \"$*\" in *'{at}'*) if [ ! -e '{0}' ]; then : > '{0}'; {wrong}; fi;; esac\nexec {real} \"$@\"\n", done.display());
+    let later = format!("{{ rm '{0}'; exec {real} \"$@\"; }}", done.display());
+    let text = text.replace("LATER", &later);
+    std::fs::write(dir.join("git"), text.replace("REAL", &real.to_string())).unwrap();
+    std::fs::set_permissions(dir.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir.display().to_string()
+}
+
+pub fn with_bad_git(p: &Person, dir: &str, args: &[&str]) -> (bool, String) {
+    let mut c = p.command("cflk", args);
+    let path = c
+        .get_envs()
+        .find(|(k, _)| *k == "PATH")
+        .and_then(|(_, v)| v)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let o = c.env("PATH", format!("{dir}:{path}")).output().unwrap();
+    assert!(
+        Path::new(dir).join("done").exists(),
+        "the bad moment never came"
+    );
+    (
+        o.status.success(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
 }

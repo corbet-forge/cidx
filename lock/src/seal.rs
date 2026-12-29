@@ -61,7 +61,10 @@ impl age::Recipient for ForFolder<'_> {
 
 pub fn emergency(line: &str) -> Result<age::pq::Recipient> {
     age::pq::Recipient::from_str(line).map_err(|e| {
-        anyhow!("not an emergency key (`age-keygen -pq` makes one, age1pq…): {line}: {e}")
+        // never the whole line: it may be the secret half, put there by mistake
+        let start: String = line.chars().take(8).collect();
+        let start = crate::unit::shown(start);
+        anyhow!("{start}… is not the public half of an emergency key (`age-keygen -pq` makes one, and the public half begins with age1pq): {e}")
     })
 }
 
@@ -137,7 +140,7 @@ pub fn open<R: Read>(keys: &dyn KeyServer, unit: &str, name: &str, input: R) -> 
     };
     let d = age::Decryptor::new(input).with_context(|| format!("{name} is not a locked block"))?;
     let r = match keys.emergency() {
-        Some(ids) => d.decrypt(ids.iter().map(|i| i.as_ref())),
+        Some(ids) => d.decrypt(ids.iter().map(|i| i as &dyn age::Identity)),
         None => d.decrypt(std::iter::once(&id as &dyn age::Identity)),
     };
     r.map_err(|e| {
@@ -148,16 +151,15 @@ pub fn open<R: Read>(keys: &dyn KeyServer, unit: &str, name: &str, input: R) -> 
 }
 
 /// The emergency keys of a file: lines `AGE-SECRET-KEY-PQ-1…`, `#` starts a comment.
-pub fn emergency_identities(text: &str) -> Result<Vec<Box<dyn age::Identity>>> {
-    let mut out: Vec<Box<dyn age::Identity>> = Vec::new();
+pub fn emergency_identities(text: &str) -> Result<Vec<age::pq::Identity>> {
+    let mut out = Vec::new();
     for l in text
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
     {
-        out.push(Box::new(age::pq::Identity::from_str(l).map_err(|e| {
-            anyhow!("a line of the emergency key file is no key: {e}")
-        })?));
+        let key = age::pq::Identity::from_str(l);
+        out.push(key.map_err(|e| anyhow!("a line of the emergency key file is no key: {e}"))?);
     }
     if out.is_empty() {
         bail!("the emergency key file holds no key");

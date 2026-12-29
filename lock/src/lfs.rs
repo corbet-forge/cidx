@@ -2,11 +2,12 @@
 //! the forge's own store, limits and copies apply. The note under `l/` leads from one to the other.
 
 use crate::{
-    git::Repo,
+    exchange::Journal,
+    git::{self, plain, Repo, SECRET},
     keys::KeyServer,
-    seal,
+    seal, side_by_side,
     store::{Head, Scratch},
-    unit::Unit,
+    unit::{names, os, shown, Unit},
 };
 use anyhow::{bail, ensure, Context, Result};
 use hmac::{Hmac, KeyInit, Mac};
@@ -14,10 +15,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
     fs::File,
-    io::{BufRead, BufReader, BufWriter, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command, Stdio},
 };
 
 pub fn hex(b: &[u8]) -> String {
@@ -36,61 +39,87 @@ pub fn note_name(head: &Head, oid: &str) -> Result<String> {
 pub fn big_files(unit: &Unit, tips: &[String], known: &[String]) -> Result<BTreeMap<String, u64>> {
     let mut revs: String = tips.iter().map(|t| format!("{t}\n")).collect();
     revs.extend(known.iter().map(|t| format!("^{t}\n")));
-    let ids = unit
+    let all = unit
         .git
         .out_in(&["rev-list", "--objects", "--stdin"], revs.as_bytes())?;
-    let ids: Vec<&str> = ids.lines().filter_map(|l| l.split(' ').next()).collect();
-    Ok(among(&unit.git, &ids)?.into_values().collect())
+    // "<object> <name>"; a commit has no name
+    let all: BTreeMap<&str, &str> = all
+        .lines()
+        .map(|l| l.split_once(' ').unwrap_or((l, "")))
+        .collect();
+    let mut out = BTreeMap::new();
+    small_ones(
+        &unit.git,
+        &all.keys().copied().collect::<Vec<_>>(),
+        |id, text| {
+            // committed with git's own means while git-lfs was told to change big files, see `git::no_lfs_extension`: its note says so in lines of its own
+            if text.starts_with(b"version https://git-lfs.github.com/spec/v1\next-") {
+                let place = &unit.place;
+                let back = known_state(unit).map(|c| {
+                    format!(
+                        "; `cflk git {place} reset {c}`, and `cflk save` takes it as it lies there"
+                    )
+                });
+                bail!("{place}: {} went through an extension of git-lfs (`git lfs ext`) on its way into git's list, and `cflk` cannot carry that{}", shown(all[id]), back.unwrap_or_default());
+            }
+            out.extend(read_note(&text));
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+/// The state that the forge knows and this branch stands on, for whoever has to take back what was committed with git's own means. Not the branch there: with that,
+/// what others have sent meanwhile would be taken back too.
+fn known_state(unit: &Unit) -> Result<String> {
+    let c = unit.git.out(&["merge-base", "HEAD", "@{upstream}"])?;
+    Ok(c[..12].to_string())
 }
 
 /// Which of these Git objects are LFS notes: the object, and hash and size of the big file.
 pub fn among(git: &Repo, ids: &[&str]) -> Result<BTreeMap<String, (String, u64)>> {
-    let ids: String = ids.iter().map(|i| format!("{i}\n")).collect();
-    let small: String = git
-        .out_in(
-            &[
-                "cat-file",
-                "--batch-check=%(objecttype) %(objectsize) %(objectname)",
-            ],
-            ids.as_bytes(),
-        )?
-        .lines()
-        .filter_map(|l| {
-            let mut w = l.split(' ');
-            (w.next()? == "blob" && w.next()?.parse::<u64>().ok()? < 1024)
-                .then(|| format!("{}\n", w.next().unwrap_or("")))
-        })
-        .collect();
-    let text = git.bytes(&["cat-file", "--batch"], Some(small.as_bytes()))?;
-    let (mut out, mut rest) = (BTreeMap::new(), &text[..]);
-    while let Some(end) = rest.iter().position(|b| *b == b'\n') {
-        let first = String::from_utf8_lossy(&rest[..end]).into_owned(); // "<object> blob <size>"
-        let mut w = first.split(' ');
-        let id = w.next().context("git cat-file")?;
-        let size: usize = w
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .context("git cat-file")?;
-        if let Some(big) = read_note(rest.get(end + 1..end + 1 + size).context("git cat-file")?) {
-            out.insert(id.to_string(), big);
-        }
-        rest = rest.get(end + 2 + size..).unwrap_or(&[]);
-    }
+    let mut out = BTreeMap::new();
+    small_ones(git, ids, |id, text| {
+        out.extend(read_note(&text).map(|big| (id.to_string(), big)));
+        Ok(())
+    })?;
     Ok(out)
 }
 
+/// Reads those of these Git objects that are small enough for an LFS note.
+fn small_ones(
+    git: &Repo,
+    ids: &[&str],
+    mut f: impl FnMut(&str, Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let sizes = git.objects(&ids.iter().copied().collect())?;
+    let small = |id: &&str| {
+        sizes
+            .get(*id)
+            .is_some_and(|(k, n)| k == "blob" && *n < 1024)
+    };
+    let small: Vec<&str> = ids.iter().copied().filter(small).collect();
+    git.each(&small, |id, from| {
+        let mut text = Vec::new();
+        from.read_to_end(&mut text)?;
+        f(id, text)
+    })
+}
+
+/// What git-lfs writes in the place of a big file.
+fn note_text(oid: &str, size: u64) -> String {
+    format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n")
+}
+
+/// Hash and size of the big file that a note names. Only what git-lfs writes counts, to the letter: everything else is a text that somebody has written, and it is
+/// kept as one.
 pub fn read_note(text: &[u8]) -> Option<(String, u64)> {
-    let t = std::str::from_utf8(text).ok()?;
-    if !t.starts_with("version https://git-lfs.github.com/spec/v1\n") {
-        return None;
-    }
-    let oid = t.lines().find_map(|l| l.strip_prefix("oid sha256:"))?;
-    let size = t
-        .lines()
-        .find_map(|l| l.strip_prefix("size "))?
-        .parse()
-        .ok()?;
-    (oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit())).then(|| (oid.to_string(), size))
+    let said = std::str::from_utf8(text).ok()?;
+    let rest = said.strip_prefix("version https://git-lfs.github.com/spec/v1\noid sha256:")?;
+    let (oid, size) = rest.split_once("\nsize ")?;
+    let size = size.trim_end().parse().ok()?;
+    let is_hash = oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit());
+    (is_hash && note_text(oid, size) == said).then(|| (oid.to_string(), size))
 }
 
 fn object_path(root: PathBuf, oid: &str) -> PathBuf {
@@ -100,44 +129,222 @@ fn object_path(root: PathBuf, oid: &str) -> PathBuf {
         .join(oid)
 }
 
-struct Hashing<W> {
-    to: W,
+/// Counts and hashes what passes through, in either direction.
+struct Hashing<T> {
+    inner: T,
     sum: Sha256,
     n: u64,
 }
-impl<W: Write> Write for Hashing<W> {
+impl<T> Hashing<T> {
+    fn new(inner: T) -> Hashing<T> {
+        Hashing {
+            inner,
+            sum: Sha256::new(),
+            n: 0,
+        }
+    }
+    fn passed(&mut self, b: &[u8]) {
+        self.sum.update(b);
+        self.n += b.len() as u64;
+    }
+    fn oid(self) -> String {
+        hex(&self.sum.finalize())
+    }
+}
+impl<T: Write> Write for Hashing<T> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        let n = self.to.write(b)?;
-        self.sum.update(&b[..n]);
-        self.n += n as u64;
+        let n = self.inner.write(b)?;
+        self.passed(&b[..n]);
         Ok(n)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        self.to.flush()
+        self.inner.flush()
+    }
+}
+impl<T: Read> Read for Hashing<T> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(b)?;
+        self.passed(&b[..n]);
+        Ok(n)
     }
 }
 
+/// A big file, locked and ready to be sent.
+struct Locked {
+    oid: String,
+    at: PathBuf,
+    name: String,
+    note: String,
+}
+
+/// Locks one big file into the store. What is locked is hashed on the way: a copy that a bad disk or a full one has damaged would otherwise take the
+/// place of the good file at the forge, and the next `cflk tidy` would clear the rest away.
+fn lock_one(
+    unit: &Unit,
+    keys: &dyn KeyServer,
+    head: &Head,
+    (oid, size, name): &(String, u64, String),
+) -> Result<Locked> {
+    let scratch = Scratch::new(&unit.at)?;
+    let tmp = scratch.0.join("locked");
+    let mut damaged = false;
+    let mut from_here = |from: &Path| -> Result<Option<Locked>> {
+        let Ok(file) = File::open(from) else {
+            return Ok(None);
+        };
+        let mut from = Hashing::new(BufReader::with_capacity(1 << 20, file));
+        let mut to = Hashing::new(BufWriter::with_capacity(1 << 20, File::create(&tmp)?));
+        seal::seal(keys, &unit.id, name, &head.emergency, &mut from, &mut to)?;
+        to.flush()?;
+        if (from.n, from.oid()) != (*size, oid.clone()) {
+            damaged = true;
+            return Ok(None);
+        }
+        let (n, locked) = (to.n, to.oid());
+        let at = object_path(unit.store.repo.dir.clone(), &locked);
+        std::fs::create_dir_all(at.parent().context("no folder")?)?;
+        std::fs::rename(&tmp, &at)?;
+        Ok(Some(Locked {
+            note: note_text(&locked, n),
+            oid: locked,
+            at,
+            name: name.clone(),
+        }))
+    };
+    // git-lfs's own copy; and when that was cleared away or is damaged, the file as it lies in the folder
+    if let Some(done) = from_here(&object_path(unit.git.dir.clone(), oid))? {
+        return Ok(done);
+    }
+    let tree = unit.tree();
+    for f in tracked(&unit.open()?)? {
+        if f.oid == *oid && !is_only_a_note(&tree, &f) {
+            if let Some(done) = from_here(&tree.join(f.name))? {
+                return Ok(done);
+            }
+        }
+    }
+    let why = if damaged {
+        "is damaged on this computer"
+    } else {
+        "is not on this computer"
+    };
+    let (place, name) = (&unit.place, called(unit, oid)?);
+    // committed with git's own means; `cflk save` does not let that happen, see `without_content`
+    let back = known_state(unit).map(|c| {
+        format!(", or `cflk git {place} reset --soft {c}`, take away what lies in its place")
+    });
+    bail!(
+        "{place}: {name}, a big file of {size} bytes, {why}, and the forge does not have it. Put it there{}, and `cflk save`",
+        back.unwrap_or_default()
+    )
+}
+
+/// Under which name the folder has a big file, now or in an older version.
+fn called(unit: &Unit, oid: &str) -> Result<String> {
+    let all = unit.git.out(&["rev-list", "--objects", "HEAD", "--all"])?;
+    let all: Vec<(&str, &str)> = all.lines().filter_map(|l| l.split_once(' ')).collect();
+    let big = among(
+        &unit.git,
+        &all.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+    )?;
+    let one = all
+        .iter()
+        .find(|(id, _)| big.get(*id).is_some_and(|(o, _)| o == oid));
+    Ok(one.map_or_else(|| oid.to_string(), |(_, name)| shown(name)))
+}
+
+/// These objects are texts, and are to be kept as big files from now on: the content goes to where git-lfs keeps its copies, and for each there is a note. An
+/// empty file stays what it is, as with git-lfs.
+pub fn into_notes<'a>(
+    unit: &Unit,
+    g: &Repo,
+    texts: &[&'a str],
+) -> Result<BTreeMap<&'a str, String>> {
+    let aside = unit.git.dir.join("lfs/tmp");
+    std::fs::create_dir_all(&aside)?;
+    let mut notes = Vec::new();
+    g.each(texts, |id, from| {
+        let at = aside.join(format!("cflk-{}", crate::store::random_hex(8)));
+        let mut to = Hashing::new(BufWriter::new(File::create(&at)?));
+        std::io::copy(from, &mut to)?;
+        to.flush()?;
+        let (n, oid) = (to.n, to.oid());
+        if n == 0 {
+            return git::away(&at);
+        }
+        let place = object_path(unit.git.dir.clone(), &oid);
+        std::fs::create_dir_all(place.parent().context("no folder")?)?;
+        std::fs::rename(&at, &place)?;
+        notes.push((id, note_text(&oid, n)));
+        Ok(())
+    })?;
+    let write = |(id, note): (&'a str, String)| {
+        let new = g.out_in(&["hash-object", "-w", "--stdin"], note.as_bytes())?;
+        Ok((id, new))
+    };
+    notes.into_iter().map(write).collect()
+}
+
+/// The files of these that are only the note of a big one, and which one.
+pub fn notes_among<'a>(tree: &Path, all: &'a [OsString]) -> BTreeMap<&'a OsStr, String> {
+    let note = |n: &'a OsString| {
+        let (oid, _) = read_note(&small(&tree.join(n))?)?;
+        Some((n.as_os_str(), oid))
+    };
+    all.iter().filter_map(note).collect()
+}
+
+/// Those of these notes whose big file neither this computer nor the forge has. On a computer that leaves big files out notes lie everywhere, and one is soon moved
+/// in here from another repository. Once a commit names it, nobody could open that file, and the forge would get nothing more from here.
+pub fn without_content(unit: &Unit, notes: &BTreeMap<&OsStr, String>) -> Result<Vec<OsString>> {
+    let mut all = notes.clone();
+    all.retain(|_, oid| !object_path(unit.git.dir.clone(), oid).exists());
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    // moved about within the folder: the forge has it
+    unit.store.make()?; // somebody may have cleared it away
+    let there = match unit.last()? {
+        Some((commit, head)) => Some((notes_in(unit, &commit)?, head)),
+        // what the forge has was known here once, and is fetched again before anything is sent
+        None if unit.memo()?.head.turn > 0 => return Ok(Vec::new()),
+        None => None,
+    };
+    let mut out = Vec::new();
+    for (n, oid) in all {
+        let known = match &there {
+            Some((notes, head)) => notes.contains_key(&note_name(head, &oid)?),
+            None => false,
+        };
+        if !known {
+            out.push(n.to_os_string());
+        }
+    }
+    Ok(out)
+}
+
 /// Locks the big files that the forge does not have yet and hands them to it. Returns the notes for the next commit. `sure`: also asks whether
-/// it really has those it should have, and sends them again if not.
+/// it really has those it should have, and sends them again if not. `commits`: the states whose notes count, mostly the one of the last time.
 pub fn send(
     unit: &Unit,
     keys: &dyn KeyServer,
     head: &Head,
-    commit: Option<&str>,
+    commits: &[&str],
     files: &BTreeMap<String, u64>,
     sure: bool,
 ) -> Result<BTreeMap<String, String>> {
-    let mut there = match commit {
-        Some(c) => notes_in(unit, c)?,
-        None => BTreeMap::new(),
-    };
+    if files.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut there = BTreeMap::new();
+    for c in commits {
+        there.extend(notes_in(unit, c)?);
+    }
     if sure {
         let mut asked = Vec::new();
         for oid in files.keys() {
             if let Some((name, id)) = there.get_key_value(&note_name(head, oid)?) {
-                if is_here(unit, oid) {
-                    asked.push((name.clone(), id.clone()));
-                }
+                asked.push((name.clone(), id.clone()));
             }
         }
         for name in lacking(unit, &asked)? {
@@ -170,65 +377,211 @@ pub fn send(
             notes.remove(&name);
         }
     }
-    let mut waiting: Vec<(String, PathBuf, String)> = Vec::new();
-    let mut bytes = 0;
-    for (k, (oid, size)) in files.iter().enumerate() {
+    let mut wanted = Vec::new();
+    for (oid, size) in files {
         let name = note_name(head, oid)?;
         if !there.contains_key(&name) && !notes.contains_key(&name) {
-            let open = object_path(unit.git.dir.clone(), oid);
-            let from = File::open(&open).with_context(|| {
-                format!(
-                    "a big file ({oid}, {size} bytes) is not on this computer and not at the forge"
-                )
-            })?;
-            let scratch = Scratch::new(&unit.at)?;
-            let tmp = scratch.0.join("locked");
-            let mut to = Hashing {
-                to: BufWriter::new(File::create(&tmp)?),
-                sum: Sha256::new(),
-                n: 0,
-            };
-            seal::seal(
-                keys,
-                &unit.id,
-                &name,
-                &head.emergency,
-                &mut BufReader::with_capacity(1 << 20, from),
-                &mut to,
-            )?;
-            to.flush()?;
-            let locked = hex(&to.sum.finalize());
-            let place = object_path(unit.store.repo.dir.clone(), &locked);
-            std::fs::create_dir_all(place.parent().context("no folder")?)?;
-            std::fs::rename(&tmp, &place)?;
-            notes.insert(
-                name.clone(),
-                format!(
-                    "version https://git-lfs.github.com/spec/v1\noid sha256:{locked}\nsize {}\n",
-                    to.n
-                ),
-            );
-            waiting.push((locked, place, name));
-            bytes += to.n;
+            wanted.push((oid.clone(), *size, name));
         }
-        // in groups, so that a long list does not lie on the disk a second time as a whole
-        if !waiting.is_empty() && (bytes > 1 << 30 || waiting.len() >= 100 || k + 1 == files.len())
-        {
-            let mut args = vec!["lfs", "push", "--object-id", unit.store.remote.as_str()];
-            args.extend(waiting.iter().map(|(o, _, _)| o.as_str()));
-            let sent = unit.store.repo.run(&args);
-            std::fs::create_dir_all(&kept)?;
-            for (_, place, name) in waiting.drain(..) {
-                std::fs::remove_file(place)?;
-                if sent.is_ok() {
-                    std::fs::write(kept.join(name.replace('/', "-")), &notes[&name])?;
-                }
+    }
+    // in groups, so that a long list does not lie on the disk a second time as a whole
+    for group in portions(wanted, 100, |(_, size, _)| *size) {
+        let (mut ready, mut bad) = (Vec::new(), None);
+        for l in side_by_side(&group, |f| lock_one(unit, keys, head, f)) {
+            match l {
+                Ok(l) => ready.push(l),
+                Err(e) => bad = Some(e),
             }
-            sent.context("the forge did not take a big file")?;
-            bytes = 0;
+        }
+        let sent = match bad {
+            Some(e) => Err(e),
+            None => {
+                let mut args = vec!["lfs", "push", "--object-id", unit.store.remote()?];
+                args.extend(ready.iter().map(|l| l.oid.as_str()));
+                let sent = unit.store.repo.run(&args);
+                sent.context("the forge did not take a big file")
+            }
+        };
+        for l in &ready {
+            let _ = std::fs::remove_file(&l.at);
+        }
+        sent?;
+        std::fs::create_dir_all(&kept)?;
+        for l in ready {
+            std::fs::write(kept.join(l.name.replace('/', "-")), &l.note)?;
+            notes.insert(l.name, l.note);
         }
     }
     Ok(notes)
+}
+
+/// Cuts a list into groups of at most `most` pieces and about a gigabyte. The sizes stand in notes that somebody else has written, so any number may come.
+pub fn portions<T>(all: Vec<T>, most: usize, size: impl Fn(&T) -> u64) -> Vec<Vec<T>> {
+    let (mut out, mut now, mut bytes) = (Vec::new(), Vec::new(), 0u64);
+    for t in all {
+        let n = size(&t);
+        if !now.is_empty() && (now.len() >= most || bytes.saturating_add(n) > 1 << 30) {
+            out.push(std::mem::take(&mut now));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(n);
+        now.push(t);
+    }
+    if !now.is_empty() {
+        out.push(now);
+    }
+    out
+}
+
+/// A big file as the folder's own list names it.
+pub struct Tracked {
+    pub name: OsString,
+    pub oid: String,
+    pub size: u64,
+    /// How git's list has it: its kind (`100755`: may be run as a program) and the object with the note.
+    mode: String,
+    id: String,
+}
+
+/// The big files among the tracked ones. Of one that both sides changed, and nobody has decided about yet, the version whose note lies there: git's list may not even
+/// have that one, when the file was a small one on this side and has become a note only in the joining.
+pub fn tracked(g: &Repo) -> Result<Vec<Tracked>> {
+    let all = names(&g.bytes(&["ls-files", "-s", "-z"], None)?);
+    // "<mode> <object> <stage>\t<name>"
+    let all = all.iter().filter_map(|l| {
+        let l = l.as_bytes();
+        let (what, name) = l.split_at(l.iter().position(|b| *b == b'\t')?);
+        let mut w = std::str::from_utf8(what).ok()?.split(' ');
+        Some((w.next()?, w.next()?, w.next()?, os(&name[1..])))
+    });
+    let (all, undecided): (Vec<_>, Vec<_>) = all.partition(|(_, _, stage, _)| *stage == "0");
+    let big = among(g, &all.iter().map(|(_, id, ..)| *id).collect::<Vec<_>>())?;
+    let one = |mode: &str, id: &str, name: &OsStr, (oid, size): (String, u64)| Tracked {
+        name: name.to_os_string(),
+        oid,
+        size,
+        mode: mode.to_string(),
+        id: id.to_string(),
+    };
+    let mut out: Vec<Tracked> = all
+        .iter()
+        .filter_map(|(mode, id, _, name)| Some(one(mode, id, name, big.get(*id)?.clone())))
+        .collect();
+    let tree = g.tree.as_deref().context("no folder")?;
+    let modes: BTreeMap<&OsStr, &str> = undecided.iter().map(|(m, .., n)| (*n, *m)).collect();
+    for (name, mode) in modes {
+        let note = small(&tree.join(name)).and_then(|text| read_note(&text));
+        out.extend(note.map(|big| one(mode, "", name, big)));
+    }
+    Ok(out)
+}
+
+/// Whether a note lies somewhere in place of its big file. Git says nothing about that: for it the note is the file, unchanged.
+pub fn notes_lie(unit: &Unit, g: &Repo) -> Result<bool> {
+    // without a rule there are none, and most folders cost no question then
+    let rules = if unit.file {
+        unit.git.dir.join("info/attributes")
+    } else {
+        unit.tree().join(".gitattributes")
+    };
+    if !rules.exists() {
+        return Ok(false);
+    }
+    let mut c = g.cmd(["ls-files", "-z", "--", ":(attr:filter=lfs)"]);
+    let o = c.env_remove("GIT_LITERAL_PATHSPECS").output()?;
+    ensure!(
+        o.status.success(),
+        "git ls-files: {}",
+        String::from_utf8_lossy(&o.stderr).trim()
+    );
+    let tree = unit.tree();
+    Ok(names(&o.stdout)
+        .iter()
+        .any(|n| small(&tree.join(n)).is_some_and(|t| read_note(&t).is_some())))
+}
+
+/// Whether git-lfs is told on this computer to leave the notes until somebody asks for a big file: a notebook on a mobile line must not fetch an archive with
+/// each `cflk open`. It has two ways to say so, and there is no third one of ours: what holds for the big files of the repository around it holds for locked ones.
+pub fn on_demand(unit: &Unit) -> Result<bool> {
+    let said = std::env::var("GIT_LFS_SKIP_SMUDGE").unwrap_or_default();
+    if !said.is_empty() {
+        let yes = ["1", "true", "t", "yes", "y", "on"];
+        return Ok(yes.contains(&said.to_lowercase().as_str()));
+    }
+    // `git lfs install --skip-smudge`. Not asked in the locked folder: that has a filter of its own, so that big files are kept apart on every computer.
+    let mut c = plain();
+    let o = c
+        .args(["config", "--get", "filter.lfs.process"])
+        .current_dir(&unit.top)
+        .stdin(Stdio::null())
+        .output()?;
+    let set = String::from_utf8_lossy(&o.stdout);
+    Ok(set.split_whitespace().any(|w| w == "--skip"))
+}
+
+/// Whether git-lfs has its copy of a big file here, so that it need not be fetched.
+pub fn is_copied(unit: &Unit, f: &Tracked) -> bool {
+    object_path(unit.git.dir.clone(), &f.oid).exists()
+}
+
+/// The hash of the content of a Git object.
+pub fn content(g: &Repo, object: &str) -> Result<String> {
+    let mut c = g
+        .cmd(["cat-file", "blob", object])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let sum = hash(c.stdout.take().context("no output")?)?;
+    ensure!(c.wait()?.success(), "git cat-file failed");
+    Ok(sum)
+}
+
+/// As git-lfs names a content.
+pub fn hash(mut from: impl Read) -> Result<String> {
+    let mut sum = Hashing::new(std::io::sink());
+    std::io::copy(&mut from, &mut sum)?;
+    Ok(sum.oid())
+}
+
+/// What lies at this place, when it is so small that it can be a note.
+fn small(file: &Path) -> Option<Vec<u8>> {
+    let small = std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file() && m.len() < 1024);
+    small.then(|| std::fs::read(file).ok()).flatten()
+}
+
+/// Whether in the place of a big file lies not that one but the small note that names it.
+pub fn is_only_a_note(tree: &Path, f: &Tracked) -> bool {
+    let note = small(&tree.join(&f.name)).and_then(|text| read_note(&text));
+    note.is_some_and(|(oid, size)| oid == f.oid && size == f.size)
+}
+
+/// Git asks this when both sides have another note than the one before (`merge.lfs.driver`). Two versions of a film cannot be joined. So this side's stays, as with
+/// every other file that is no text, and somebody has to decide: false. But one side may only have made a note of what was a small file before, and then git has
+/// turned the old one into the same note by now, and there is only one new version.
+pub fn merge(began: &Path, ours: &Path, theirs: &Path) -> Result<bool> {
+    let [old, own, new] = [began, ours, theirs].map(std::fs::read);
+    let (old, own, new) = (old?, own?, new?);
+    if own == old && new != old {
+        std::fs::write(ours, &new)?; // where git looks for what comes of it
+    }
+    Ok(own == old || new == old || own == new)
+}
+
+/// The big files of which both sides have a version, and nobody has decided yet.
+pub fn undecided(g: &Repo) -> Result<Vec<OsString>> {
+    let all = names(&g.bytes(&["ls-files", "--unmerged", "-z"], None)?);
+    // "<kind> <object> <2: this side, 3: the other one>\t<name>"
+    let all: Vec<(&str, &OsStr)> = all
+        .iter()
+        .filter_map(|l| {
+            let at = l.as_bytes().iter().position(|b| *b == b'\t')?;
+            let (what, name) = l.as_bytes().split_at(at);
+            let what = std::str::from_utf8(what).ok()?.strip_suffix(" 3")?;
+            Some((what.split_once(' ')?.1, os(&name[1..])))
+        })
+        .collect();
+    let notes = among(g, &all.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
+    let big = all.iter().filter(|(id, _)| notes.contains_key(*id));
+    Ok(big.map(|(_, name)| name.to_os_string()).collect())
 }
 
 /// The notes of a state: name and Git object.
@@ -270,7 +623,7 @@ fn lacking(unit: &Unit, notes: &[(String, String)]) -> Result<BTreeSet<String>> 
     if notes.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let (r, remote) = (&unit.store.repo, unit.store.remote.as_str());
+    let (r, remote) = (&unit.store.repo, unit.store.remote()?);
     let url = r.out(&["ls-remote", "--get-url", remote])?;
     let folder = Path::new(url.strip_prefix("file://").unwrap_or(&url));
     if folder.is_absolute() && folder.is_dir() {
@@ -307,7 +660,6 @@ fn lacking(unit: &Unit, notes: &[(String, String)]) -> Result<BTreeSet<String>> 
                 commit,
             ])
             .env("LC_ALL", "C")
-            .stdin(Stdio::null())
             .output()?;
         if o.status.success() {
             return Ok(BTreeSet::new());
@@ -334,11 +686,7 @@ fn lacking(unit: &Unit, notes: &[(String, String)]) -> Result<BTreeSet<String>> 
 }
 
 fn is_whole(file: &Path, oid: &str, size: u64) -> bool {
-    let mut sum = Hashing {
-        to: std::io::sink(),
-        sum: Sha256::new(),
-        n: 0,
-    };
+    let mut sum = Hashing::new(std::io::sink());
     let read = File::open(file).and_then(|mut f| {
         if f.metadata()?.len() == size {
             std::io::copy(&mut f, &mut sum)
@@ -346,7 +694,7 @@ fn is_whole(file: &Path, oid: &str, size: u64) -> bool {
             Ok(0)
         }
     });
-    read.is_ok() && sum.n == size && hex(&sum.sum.finalize()) == oid
+    read.is_ok() && sum.n == size && sum.oid() == oid
 }
 
 /// git-lfs keeps a copy of every big file beside the open one, so an archive takes its size twice on this disk. Those copies go that the forge
@@ -394,102 +742,268 @@ pub fn done(unit: &Unit) -> Result<()> {
     }
 }
 
-/// Opens one locked big file into the open repository's own place for such files in progress, and checks that it is the right one.
-fn unlock(
-    unit: &Unit,
-    keys: &dyn KeyServer,
-    name: &str,
-    oid: &str,
-    from: impl std::io::Read,
-) -> Result<PathBuf> {
-    let dir = unit.git.dir.join("lfs/tmp");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("cflk-{}", crate::store::random_hex(8)));
+/// Writes the content of a big file to `to`, and checks on the way that it is the right one. What is not is taken away again.
+fn write_checked(mut from: impl Read, oid: &str, to: &Path) -> Result<()> {
     let done = (|| {
-        let mut from = seal::open(
-            keys,
-            &unit.id,
-            name,
-            BufReader::with_capacity(1 << 20, from),
-        )?;
-        let mut to = Hashing {
-            to: BufWriter::new(File::create(&path)?),
-            sum: Sha256::new(),
-            n: 0,
-        };
-        std::io::copy(&mut from, &mut to)?;
-        to.flush()?;
+        let mut out = Hashing::new(BufWriter::with_capacity(1 << 20, File::create(to)?));
+        std::io::copy(&mut from, &mut out)?;
+        out.flush()?;
         ensure!(
-            hex(&to.sum.finalize()) == oid,
+            out.oid() == oid,
             "the opened big file is not the one that was asked for"
         );
         Ok(())
     })();
     if done.is_err() {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(to);
     }
-    done.map(|()| path)
+    done
 }
 
-/// Brings many big files at once, opened, to where git-lfs looks for them: one by one, as git asks for them while it writes the files, each
-/// would cost its own journeys to the forge. What cannot be had is left out and seen by its absence. Returns what was put there.
-pub fn bring(
+/// Opens one locked big file.
+fn unlock(
     unit: &Unit,
     keys: &dyn KeyServer,
-    files: &BTreeMap<String, u64>,
-) -> Result<Vec<PathBuf>> {
-    let mut wanted = Vec::new();
-    let commit = unit
-        .store
-        .local(&unit.id)
-        .context("nothing is there for this folder")?;
-    let head = unit.store.head(keys, &unit.id, &commit)?;
-    let there = notes_in(unit, &commit)?;
-    for oid in files.keys().filter(|o| !is_here(unit, o)) {
-        if let Some((name, id)) = there.get_key_value(&note_name(&head, oid)?) {
-            wanted.push((oid, (name.clone(), id.clone())));
+    name: &str,
+    oid: &str,
+    from: impl Read,
+    to: &Path,
+) -> Result<()> {
+    let from = BufReader::with_capacity(1 << 20, from);
+    write_checked(seal::open(keys, &unit.id, name, from)?, oid, to)
+}
+
+/// Puts big files in the place of their notes, many at once: one by one, as git asks for them while it writes files, each would cost its own journeys
+/// to the forge. And git would hold each file in memory as a whole, which ends with a film of 20 GB. What cannot be had is left out, and its note stays.
+pub fn bring(unit: &Unit, keys: &dyn KeyServer, files: &[Tracked]) -> Result<()> {
+    let mut places: BTreeMap<&str, Vec<&Tracked>> = BTreeMap::new();
+    for f in files {
+        places.entry(&f.oid).or_default().push(f);
+    }
+    let memo = unit.memo()?;
+    // before the first push has arrived the forge has none, but git-lfs has its copies here
+    let there = match memo.commit.as_str() {
+        "" => BTreeMap::new(),
+        c => notes_in(unit, c)?,
+    };
+    let (new, tree) = (unit.beside()?.join("new"), unit.tree());
+    std::fs::create_dir_all(&new)?;
+    let all: Vec<(&str, Vec<&Tracked>)> = places.into_iter().collect();
+    // git-lfs may have a copy here from before. It is hashed too: one that is damaged would lie there as the right file, and nobody would notice.
+    let copied = side_by_side(&all, |(oid, _)| {
+        let copy = File::open(object_path(unit.git.dir.clone(), oid));
+        copy.is_ok_and(|c| write_checked(c, oid, &new.join(oid)).is_ok())
+    });
+    let (mut list, mut notes) = (Vec::new(), Vec::new());
+    for ((oid, places), copied) in all.into_iter().zip(copied) {
+        let name = note_name(&memo.head, oid)?;
+        let note = there.get(&name);
+        if let (false, Some(id)) = (copied, note) {
+            notes.push((name.clone(), id.clone()));
+        }
+        list.push((oid, name, note, copied, places));
+    }
+    let (r, remote) = (&unit.store.repo, unit.store.remote()?);
+    if !notes.is_empty() {
+        if let Err(e) = with_notes(unit, &notes, |c| {
+            // only these, also where git-lfs is set to bring whatever is new anywhere
+            let only = ["-c", "lfs.fetchrecentalways=false"];
+            let fetch = ["lfs", "fetch", "-I", "", "-X", "", remote, c];
+            r.run(&[&only[..], &fetch].concat())
+        }) {
+            eprintln!("cflk: not every big file could be fetched: {e:#}");
         }
     }
-    if wanted.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (r, remote) = (&unit.store.repo, unit.store.remote.as_str());
-    let notes: Vec<_> = wanted.iter().map(|(_, n)| n.clone()).collect();
-    if let Err(e) = with_notes(unit, &notes, |c| {
-        r.run(&["lfs", "fetch", "-I", "", "-X", "", remote, c])
-    }) {
-        eprintln!("cflk: not every big file could be fetched: {e:#}");
-    }
-    let mut got = Vec::new();
-    for (oid, (name, id)) in wanted {
-        let note = r.bytes(&["cat-file", "blob", &id], None)?;
-        let (locked, _) = read_note(&note).context("the note of a big file cannot be read")?;
-        let locked = object_path(r.dir.clone(), &locked);
-        let Ok(from) = File::open(&locked) else {
-            continue;
-        };
-        let open = unlock(unit, keys, &name, oid, from);
-        std::fs::remove_file(&locked)?;
-        match open {
-            Ok(p) => {
-                let place = object_path(unit.git.dir.clone(), oid);
-                std::fs::create_dir_all(place.parent().context("no folder")?)?;
-                std::fs::rename(p, &place)?;
-                got.push(place);
+    let done = side_by_side(&list, |(oid, name, note, copied, places)| {
+        let (made, mut whole) = (new.join(oid), Vec::new());
+        if !copied {
+            let Some(id) = note else {
+                return Ok(whole);
+            };
+            let note = r.bytes(&["cat-file", "blob", id], None)?;
+            let (locked, _) = read_note(&note).context("the note of a big file cannot be read")?;
+            let locked = object_path(r.dir.clone(), &locked);
+            let Ok(from) = File::open(&locked) else {
+                return Ok(whole);
+            };
+            let done = unlock(unit, keys, name, oid, from, &made);
+            std::fs::remove_file(&locked)?;
+            done?;
+        }
+        for (k, f) in places.iter().enumerate() {
+            let one = new.join(format!("{oid}.{k}"));
+            if k + 1 < places.len() {
+                std::fs::copy(&made, &one)?;
+            } else {
+                std::fs::rename(&made, &one)?;
             }
-            Err(e) if e.downcast_ref::<crate::keys::KeyError>().is_some() => return Err(e),
-            Err(e) => eprintln!("cflk: {e:#}"),
+            if f.mode == "100755" {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = one.metadata()?.permissions().mode();
+                // whoever may read it may run it, as git does it
+                let mode = mode | (mode & 0o444) >> 2;
+                std::fs::set_permissions(&one, std::fs::Permissions::from_mode(mode))?;
+            }
+            // A file as young as git's list could be changed in the same moment, so git reads it once more with the next question, and through git-lfs that
+            // writes a second copy. This one is older, and any change makes it younger.
+            let then = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
+            File::options().write(true).open(&one)?.set_modified(then)?;
+            whole.push((*f, one));
+        }
+        anyhow::Ok(whole)
+    });
+    // Only a file that is whole and on the disk takes the place of its note, or half a film would be taken for somebody's change.
+    let (mut j, mut failed) = (Journal::default(), Vec::new());
+    for one in done {
+        match one {
+            Err(e) => failed.push(e),
+            Ok(all) => {
+                for (f, made) in all {
+                    // first the mark: only the note gives way, and not what an editor saves there in this very moment
+                    let here = unit.lies_here(&f.name)?;
+                    if is_only_a_note(&tree, f) {
+                        let step = unit.step(j.steps.len(), &f.name, here, Some(&made))?;
+                        j.steps.push(step);
+                    }
+                }
+            }
         }
     }
-    Ok(got)
+    unit.begin(&j)?;
+    for s in &j.steps {
+        unit.exchange(s)?;
+    }
+    unit.end(&j)?;
+    for e in failed {
+        // without the key server or the right none of the others will open either
+        if e.downcast_ref::<crate::keys::KeyError>().is_some() {
+            return Err(e);
+        }
+        eprintln!("cflk: {e:#}");
+    }
+    let there = files.iter().filter(|f| !is_only_a_note(&tree, f));
+    known(&unit.open()?, &there.collect::<Vec<_>>())
 }
 
-/// Whether git-lfs has this big file here.
-pub fn is_here(unit: &Unit, oid: &str) -> bool {
-    object_path(unit.git.dir.clone(), oid).exists()
+/// Tells git that these big files lie there. It has noted the size of the note, so it takes the file for changed without looking at it. Written into its
+/// list once more, an entry has no size; then git reads the file, compares and notes the right one. Not `git add`: that would take in what somebody may
+/// have saved there just now. And only the lines that still stand there: a film is on its way for a while, and meanwhile somebody may have taken it out, or have
+/// noted another one.
+pub fn known(g: &Repo, files: &[&Tracked]) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let now = names(&g.bytes(&["ls-files", "--stage", "-z"], None)?);
+    let now: BTreeSet<&[u8]> = now.iter().map(|l| l.as_bytes()).collect();
+    let line = |f: &&Tracked| {
+        let what = format!("{} {} 0\t", f.mode, f.id);
+        [what.as_bytes(), f.name.as_bytes()].concat()
+    };
+    let mut all = files.iter().map(line).collect::<Vec<_>>();
+    all.retain(|l| now.contains(&l[..]));
+    let all = all
+        .iter()
+        .flat_map(|l| [l, &b"\0"[..]].concat())
+        .collect::<Vec<u8>>();
+    if !all.is_empty() {
+        g.feed(&["update-index", "-z", "--index-info"], &all)?;
+        let _ = g.ok(&["update-index", "-q", "--refresh"]);
+    }
+    Ok(())
 }
 
-/// Fetches one big file, opened.
+/// Stands in for git-lfs in our own calls of git. For a file it gives the note, as git-lfs does, but keeps no copy; and in place of a file it leaves the
+/// note, which `bring` then replaces. The conversation is described in gitattributes(5), "Long Running Filter Process": packets, each with its length in
+/// front as four hexadecimal digits; 0000 ends a list.
+pub fn filter(from: impl Read, to: impl Write) -> Result<()> {
+    let (mut from, mut to) = (
+        BufReader::with_capacity(1 << 17, from),
+        BufWriter::with_capacity(1 << 17, to),
+    );
+    // false: the end of a list
+    let mut packet = |buf: &mut Vec<u8>| -> std::io::Result<bool> {
+        let mut size = [0; 4];
+        from.read_exact(&mut size)?;
+        let size = std::str::from_utf8(&size).ok();
+        let size = size.and_then(|s| usize::from_str_radix(s, 16).ok());
+        let size = size.ok_or(std::io::ErrorKind::InvalidData)?;
+        buf.resize(size.saturating_sub(4), 0);
+        from.read_exact(buf)?;
+        Ok(size > 0)
+    };
+    let mut say = |list: &[&[u8]]| -> std::io::Result<()> {
+        for p in list {
+            write!(to, "{:04x}", p.len() + 4)?;
+            to.write_all(p)?;
+        }
+        to.write_all(b"0000")?;
+        to.flush()
+    };
+    let mut buf = Vec::new();
+    while packet(&mut buf)? {} // git-filter-client, version=2
+    say(&[b"git-filter-server\n", b"version=2\n"])?;
+    while packet(&mut buf)? {} // what git could ask for
+    say(&[b"capability=clean\n", b"capability=smudge\n"])?;
+    loop {
+        match packet(&mut buf) {
+            // git has hung up: that is how it ends
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            more => ensure!(more?, "git asks for nothing"),
+        }
+        let clean = match buf.as_slice() {
+            b"command=clean\n" => true,
+            b"command=smudge\n" => false,
+            _ => bail!("git asks for something unknown"),
+        };
+        while packet(&mut buf)? {} // the name and more, which does not matter
+        let (mut sum, mut text) = (Hashing::new(std::io::sink()), Vec::new());
+        while packet(&mut buf)? {
+            // of a film only the beginning is kept, which is enough to see that it is no note
+            if !clean || text.len() < 1024 {
+                text.extend(&buf);
+            }
+            if clean {
+                sum.write_all(&buf)?;
+            }
+        }
+        // a note stays what it is, and an empty file too
+        if clean && sum.n > 0 && (sum.n >= 1024 || read_note(&text).is_none()) {
+            let n = sum.n;
+            text = if n < 1024 && in_doubt(&text) {
+                by_git_lfs(&text)?
+            } else {
+                note_text(&sum.oid(), n).into()
+            };
+        }
+        say(&[b"status=success\n"])?;
+        say(&text.chunks(65516).collect::<Vec<_>>())?;
+        say(&[])?; // nothing to add to the status
+    }
+}
+
+/// Whether git-lfs might take a text for a note that it would not write like this itself: with an empty line in it, for example. It looks for these words first.
+fn in_doubt(text: &[u8]) -> bool {
+    let words: [&[u8]; 3] = [b"git-lfs", b"git-media", b"hawser"];
+    let holds = |w: &&[u8]| text.windows(w.len()).any(|t| t == *w);
+    words.iter().any(holds)
+}
+
+/// What `git add` makes of a small text. The filter has to say the same, or such a file would look changed for ever; so in doubt git-lfs itself is asked.
+fn by_git_lfs(text: &[u8]) -> Result<Vec<u8>> {
+    // git has told us its repository (`GIT_DIR`), and git-lfs has to be told the same: beside a single locked file it would find the one around it
+    let mut c = Command::new("git-lfs");
+    for v in SECRET {
+        c.env_remove(v);
+    }
+    c.arg("clean").stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut c = c.spawn().context("git-lfs cannot be started")?;
+    c.stdin.take().context("no input")?.write_all(text)?;
+    let o = c.wait_with_output()?;
+    ensure!(o.status.success(), "git-lfs clean: {}", o.status);
+    Ok(o.stdout)
+}
+
+/// Fetches one big file, opened, into the open repository's own place for such files in progress.
 fn fetch(
     unit: &Unit,
     keys: &dyn KeyServer,
@@ -509,20 +1023,19 @@ fn fetch(
         .stderr(Stdio::inherit())
         .spawn()?;
     c.stdin.take().context("no input")?.write_all(&note)?;
-    let got = unlock(
-        unit,
-        keys,
-        &name,
-        oid,
-        c.stdout.take().context("no output")?,
-    );
+    let dir = unit.git.dir.join("lfs/tmp");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("cflk-{}", crate::store::random_hex(8)));
+    let from = c.stdout.take().context("no output")?;
+    let got = unlock(unit, keys, &name, oid, from, &path);
     let ended = c.wait()?;
     let _ = std::fs::remove_file(object_path(r.dir.clone(), &locked)); // git-lfs keeps the locked form; nobody needs it here
-    if ended.success() {
-        got
+    if !ended.success() {
+        got.context("git-lfs could not fetch a locked big file")?;
     } else {
-        got.context("git-lfs could not fetch a locked big file")
+        got?;
     }
+    Ok(path)
 }
 
 /// The conversation with git-lfs (its "custom transfer agent"). Uploads were already done by the push itself.
@@ -542,15 +1055,15 @@ pub fn agent(unit: &Unit) -> Result<()> {
                     if ready.is_none() {
                         let keys = crate::keys::from_environment()?;
                         // whoever asks for big files has just fetched the state that names them
-                        let commit = unit
-                            .store
-                            .local(&unit.id)
-                            .context("the forge has no locked blocks for this folder")?;
-                        let head = unit.store.head(keys.as_ref(), &unit.id, &commit)?;
-                        ready = Some((keys, head, commit));
+                        let memo = unit.memo()?;
+                        ensure!(
+                            !memo.commit.is_empty(),
+                            "the forge has nothing of this folder"
+                        );
+                        ready = Some((keys, memo.head, memo.commit));
                     }
                     let (keys, head, commit) = ready.as_ref().context("not ready")?;
-                    if read_note(format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 0\n").as_bytes()).is_none() {
+                    if read_note(note_text(&oid, 0).as_bytes()).is_none() {
                         bail!("git-lfs asked for something that is no big file");
                     }
                     fetch(unit, keys.as_ref(), head, commit, &oid)
@@ -568,4 +1081,31 @@ pub fn agent(unit: &Unit) -> Result<()> {
         out.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What git-lfs writes is a note, and nothing else: whatever else it is, somebody has written it.
+    #[test]
+    fn a_note_is_what_git_lfs_writes() {
+        let oid = "0a".repeat(32);
+        let good = note_text(&oid, 7);
+        let (first, rest) = good.split_once('\n').unwrap();
+        let (which, size) = rest.split_once('\n').unwrap();
+        assert_eq!(read_note(good.as_bytes()), Some((oid.clone(), 7)));
+        for bad in [
+            format!("{good}see page 3\n"),
+            format!("{first}\nsee page 3\n{rest}"),
+            format!("{first}\next-0-pack sha256:{oid}\n{rest}"),
+            format!("{first}\n\n{rest}"),
+            format!("{first}\n{size}{which}\n"),
+            format!("{first}\n{which}\n"),
+            good.trim_end().into(),
+            rest.into(),
+        ] {
+            assert_eq!(read_note(bad.as_bytes()), None, "{bad}");
+        }
+    }
 }

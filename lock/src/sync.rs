@@ -3,9 +3,11 @@
 use crate::{
     git::Repo,
     keys::KeyServer,
-    lfs, seal,
+    lfs,
+    place::on_disk,
+    seal,
     store::{beside, check, is_reference, random_hex, Block, Head, Parts, Scratch, PART},
-    unit::Unit,
+    unit::{split, Unit},
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{
@@ -28,113 +30,117 @@ pub struct Want {
 /// The one refusal that joining the other side's work helps against.
 pub const FETCH_FIRST: &str = "fetch first";
 
+/// A state at the forge: its commit, and its head when that was opened.
+pub type Seen = (String, Option<Head>);
+
 /// For each reference: done, or why not.
 pub type Answers = Vec<(String, Option<String>)>;
 
 impl Unit {
-    /// Brings every block that is not here yet into the open repository. Git's own branches are not moved. `ask`: fetch the state from the
-    /// forge first; not needed when that has just happened for all folders.
-    pub fn bring(&self, keys: &dyn KeyServer, ask: bool) -> Result<Option<Head>> {
+    /// Brings every block that is not here yet into the open repository. Git's own branches are not moved. `there`: the commit the forge has, when
+    /// that was asked just now for all folders, and its head, if it was opened already.
+    pub fn bring(&self, keys: &dyn KeyServer, there: Option<Seen>) -> Result<Option<Head>> {
         let _one = self.alone()?;
-        Ok(self.bring_in(keys, ask)?.map(|(_, h)| h))
+        Ok(self.bring_in(keys, there)?.map(|(_, h)| h))
     }
 
-    fn bring_in(&self, keys: &dyn KeyServer, mut ask: bool) -> Result<Option<(String, Head)>> {
-        let mut before = None;
+    fn bring_in(
+        &self,
+        keys: &dyn KeyServer,
+        mut there: Option<Seen>,
+    ) -> Result<Option<(String, Head)>> {
+        let (place, mut before) = (&self.place, None);
         loop {
-            let commit = if ask {
-                self.store.fetch(&self.id)?
-            } else {
-                self.store.local(&self.id)
+            let (commit, head) = match there.take() {
+                Some((c, h)) => (Some(c), h),
+                None => (self.store.fetch(&self.id)?, None),
             };
+            let memo = self.memo()?;
             let Some(commit) = commit else {
                 ensure!(
-                    self.turn()? == 0,
-                    "the forge no longer has the locked blocks of {}",
-                    self.place()?
+                    memo.head.turn == 0,
+                    "the forge no longer has the locked blocks of {place}. `cflk lock {place}` puts them back from here"
                 );
                 return Ok(None);
             };
-            let head = self.store.head(keys, &self.id, &commit)?;
-            let turn = self.turn()?;
+            if commit == memo.commit {
+                return Ok(Some((commit, memo.head)));
+            }
+            let head = match head {
+                Some(h) => h,
+                None => self.store.head(keys, &self.id, &commit)?,
+            };
+            // The number counts up with every push, so for the same number there is one state only. Anything else means that the forge shows different
+            // people different things, or that it was set back to an old copy of itself.
             ensure!(
-                head.turn >= turn,
-                "the forge offers an older state of {} ({}) than was seen before ({})",
-                head.place,
+                head.turn > memo.head.turn,
+                "the forge offers {} state of {place} ({}) than was seen before ({}). If it was set back to a backup: `cflk lock {place}` joins both and puts that there",
+                if head.turn < memo.head.turn { "an older" } else { "another" },
                 head.turn,
-                turn
+                memo.head.turn
             );
             match self.unpack(keys, &commit, &head) {
                 Ok(()) => {
-                    self.seen(&head)?;
+                    self.seen(&commit, &head, false)?;
                     self.check_emergency(&head)?;
                     return Ok(Some((commit, head)));
                 }
                 // somebody may have packed the blocks anew in this moment, and the forge no longer gives the old ones: look again, once per state
                 Err(e) if before.as_ref() == Some(&commit) => return Err(e),
-                Err(_) => (before, ask) = (Some(commit), true),
+                Err(_) => before = Some(commit),
             }
         }
     }
 
     /// Whoever may change a folder could also put an emergency key of their own in place of the right one; that must not go unnoticed.
     fn check_emergency(&self, head: &Head) -> Result<()> {
-        let mine = crate::git::emergency_keys();
+        let mine = crate::git::emergency_keys()?;
         if !mine.is_empty() && !head.emergency.iter().all(|e| mine.contains(e)) {
             eprintln!(
                 "cflk: WARNING: {} is also locked for an emergency key that is not set on this computer",
-                head.place
+                self.place
             );
         }
         if !mine.iter().any(|m| head.emergency.contains(m)) && !mine.is_empty() {
             eprintln!(
                 "cflk: WARNING: the emergency key set on this computer does not open {}",
-                head.place
+                self.place
             );
         }
         Ok(())
     }
 
-    /// Before something is locked anew. A key that somebody slipped in would open it for them, also after their right was taken away.
+    /// Before something is locked anew. A key that somebody slipped in would open it for them, also after their right was taken away. So this computer
+    /// locks only for the keys that are set on it, and for none that a folder brings along.
     fn trust(&self, head: &Head) -> Result<()> {
-        let mut mine = crate::git::emergency_keys();
-        if mine.is_empty() {
-            // none is set here: then those count that the folder had when it was opened
-            let had = self.git.out(&["config", "--get-all", "cflk.emergency"]);
-            mine = had?.lines().map(String::from).collect();
-        }
+        let mine = crate::git::emergency_keys()?;
         match head.emergency.iter().find(|e| !mine.contains(e)) {
             None => Ok(()),
-            Some(e) => bail!("{} is also locked for an emergency key that is not set on this computer; nothing was sent. If that key is right: git config --global --add cflk.emergency {e}", self.place()?),
+            Some(e) if mine.is_empty() => bail!("no emergency key is set on this computer, so nothing is locked here and nothing was sent. {} brings this one; if you know it is right: git config --global --add cflk.emergency {e}", self.place),
+            Some(e) => bail!("{} is also locked for an emergency key that is not set on this computer; nothing was sent. If that key is right: git config --global --add cflk.emergency {e}", self.place),
         }
     }
 
     /// The working copy of a single locked file is the folder it lies in, so a version of it may hold nothing else: git would lay that out among
     /// the neighbours, and over some of them.
     fn too_much(&self, tip: &str) -> Result<Option<String>> {
-        if !self.is_file() {
+        if !self.file {
             return Ok(None);
         }
-        let place = self.place()?;
-        let name = place.rsplit('/').next().unwrap_or(&place);
-        let all = self.git.bytes(&["ls-tree", "-z", tip], None)?;
-        let good = |l: &[u8]| {
-            let l = String::from_utf8_lossy(l);
-            l.starts_with("100") && l.split_once('\t').is_some_and(|(_, n)| n == name)
-        };
-        let all: Vec<&[u8]> = all.split(|b| *b == 0).filter(|l| !l.is_empty()).collect();
-        Ok((all.len() > 1 || !all.iter().all(|l| good(l)))
+        let name = self.name();
+        let all = split(&self.git.bytes(&["ls-tree", "-z", tip], None)?);
+        let good =
+            |l: &String| l.starts_with("100") && l.split_once('\t').is_some_and(|(_, n)| n == name);
+        Ok((all.len() > 1 || !all.iter().all(good))
             .then(|| "it holds something else than this one file".to_string()))
     }
 
-    /// The state as it was left by the last fetch or push, if everything of it is here. Whether the forge still has it is decided by the push.
-    fn last(&self, keys: &dyn KeyServer) -> Result<Option<(String, Head)>> {
-        let Some(commit) = self.store.local(&self.id) else {
-            return Ok(None);
-        };
-        let head = self.store.head(keys, &self.id, &commit)?;
-        let tips: Vec<String> = head.refs.values().cloned().collect();
-        Ok((head.turn == self.turn()? && self.whole(&tips)).then_some((commit, head)))
+    /// The state as it was left by the last fetch or push. Whether the forge still has it is decided by the push.
+    pub fn last(&self) -> Result<Option<(String, Head)>> {
+        let memo = self.memo()?;
+        // the store is only a copy: when somebody has deleted it, the state comes from the forge again
+        Ok((memo.head.turn > 0 && self.store.repo.has(&memo.commit)?)
+            .then_some((memo.commit, memo.head)))
     }
 
     fn unpack(&self, keys: &dyn KeyServer, commit: &str, head: &Head) -> Result<()> {
@@ -160,12 +166,12 @@ impl Unit {
                     .spawn()?;
                 let copied = std::io::copy(&mut open, &mut to.stdin.take().context("no input")?);
                 let ended = to.wait_with_output()?;
-                copied.with_context(|| format!("block {} of {}", b.name, head.place))?;
+                copied.with_context(|| format!("block {} of {}", b.name, self.place))?;
                 ensure!(
                     ended.status.success(),
                     "git does not accept block {} of {}: {}",
                     b.name,
-                    head.place,
+                    self.place,
                     String::from_utf8_lossy(&ended.stderr).trim()
                 );
             }
@@ -174,10 +180,10 @@ impl Unit {
             ensure!(
                 self.whole(std::slice::from_ref(tip)),
                 "the blocks of {} do not hold everything of {name}",
-                head.place
+                self.place
             );
             if let Some(no) = self.too_much(tip)? {
-                bail!("{}, {name}: {no}", self.place()?);
+                bail!("{}, {name}: {no}", self.place);
             }
         }
         Ok(())
@@ -199,14 +205,16 @@ impl Unit {
         self.git.ok(&args)
     }
 
-    /// Remembers the state: as references of its own (so nothing of it is tidied away here), as git's view of the other side, and as a number.
-    fn seen(&self, head: &Head) -> Result<()> {
+    /// Remembers the state: as references of its own (so nothing of it is tidied away here), as git's view of the other side, and in the memo.
+    /// `own`: it was pushed from here.
+    fn seen(&self, commit: &str, head: &Head, own: bool) -> Result<()> {
         let old = self.git.out(&[
             "for-each-ref",
-            "--format=%(refname)",
+            "--format=%(refname) %(objectname)",
             "refs/cflk/seen",
             "refs/remotes/origin",
         ])?;
+        let old: BTreeMap<&str, &str> = old.lines().filter_map(|l| l.split_once(' ')).collect();
         let mut new = BTreeMap::new();
         for (name, tip) in &head.refs {
             new.insert(name.replacen("refs/", "refs/cflk/seen/", 1), tip);
@@ -216,32 +224,63 @@ impl Unit {
         }
         // The commits the blocks were cut at as well, also those no branch names any more: the next block leaves out what they hold, and git here
         // must not have tidied them away until then.
-        for t in head.blocks.iter().flat_map(|b| &b.tips) {
-            if self.git.has(t)? {
-                new.insert(format!("refs/cflk/seen/tips/{t}"), t);
-            }
+        let tips: Vec<&String> = head.blocks.iter().flat_map(|b| &b.tips).collect();
+        let have = self.having(&tips)?;
+        for t in tips.into_iter().filter(|t| have.contains(*t)) {
+            new.insert(format!("refs/cflk/seen/tips/{t}"), t);
         }
         // first away with the old ones, by themselves: a `draft` that is gone and a `draft/a` that is new cannot be done in one step
-        let gone = old.lines().filter(|o| !new.contains_key(*o));
+        let gone = old.keys().filter(|o| !new.contains_key(**o));
         let gone: String = gone.map(|o| format!("delete {o}\n")).collect();
         let new: String = new
             .iter()
+            .filter(|(n, t)| old.get(n.as_str()) != Some(&t.as_str()))
             .map(|(n, t)| format!("update {n} {t}\n"))
             .collect();
         for lines in [gone, new] {
-            self.git
-                .out_in(&["update-ref", "--no-deref", "--stdin"], lines.as_bytes())?;
+            if !lines.is_empty() {
+                self.git
+                    .feed(&["update-ref", "--no-deref", "--stdin"], lines.as_bytes())?;
+            }
         }
         self.know_big(head)?;
-        self.git
-            .out(&["config", "cflk.turn", &head.turn.to_string()])?;
-        Ok(())
+        let around = self.around_is_open(&head.at)?;
+        // Before the memo says that this state is here, or after a power cut nobody would fetch again what is missing of it.
+        on_disk(&self.git.dir)?;
+        self.change(|m| {
+            if own {
+                // unless it was renamed once more meanwhile
+                m.renamed &= m.at.differs(&head.at, true);
+            } else if head.at.differs(&m.head.at, around) {
+                // Somebody gave it another place, and whoever is first at the forge is right: a name given here in the same moment is dropped.
+                m.renamed = false;
+                m.wanted = (m.at != head.at).then(|| head.at.clone());
+            }
+            m.commit = commit.into();
+            m.head = head.clone();
+        })
+    }
+
+    /// Which of these objects are here.
+    fn having(&self, ids: &[&String]) -> Result<BTreeSet<String>> {
+        if ids.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let ask: String = ids.iter().map(|i| format!("{i}\n")).collect();
+        let said = self
+            .git
+            .out_in(&["cat-file", "--batch-check=%(objectname)"], ask.as_bytes())?;
+        Ok(said
+            .lines()
+            .filter(|l| !l.ends_with(" missing"))
+            .map(String::from)
+            .collect())
     }
 
     /// A single locked file has its rule for big files beside the repository, where nobody else gets it from: whoever sees the first big version
     /// writes it down, before git lays that version out.
     fn know_big(&self, head: &Head) -> Result<()> {
-        if !self.is_file() {
+        if !self.file {
             return Ok(());
         }
         let mut ids = String::new();
@@ -251,19 +290,18 @@ impl Unit {
         }
         let ids: Vec<&str> = ids.lines().filter(|l| !l.is_empty()).collect();
         if !lfs::among(&self.git, &ids)?.is_empty() {
-            std::fs::create_dir_all(self.git.dir.join("info"))?;
-            let rule = "* filter=lfs diff=lfs merge=lfs -text\n";
-            std::fs::write(self.git.dir.join("info/attributes"), rule)?;
+            let rule = b"* filter=lfs diff=lfs merge=lfs -text\n";
+            crate::git::write_whole(&self.git.dir.join("info/attributes"), rule)?;
         }
         Ok(())
     }
 
-    /// After a push: clears the second copies of big files that are at the forge.
-    pub fn make_room(&self, keys: &dyn KeyServer) -> Result<u64> {
+    /// Clears the second copies of big files that are at the forge.
+    pub fn make_room(&self) -> Result<u64> {
         let _one = self.alone()?;
-        match self.last(keys)? {
+        match self.last()? {
             Some((commit, head)) => lfs::make_room(self, &head, &commit),
-            None => Ok(0), // somebody else pushed in between; next time
+            None => Ok(0),
         }
     }
 
@@ -277,6 +315,7 @@ impl Unit {
         mut first: Option<BTreeMap<String, String>>,
     ) -> Result<Answers> {
         let _one = self.alone()?;
+        self.store.make()?;
         // The first try goes without asking the forge anything: mostly nobody else was there, and each question costs a journey.
         for round in 0..20 {
             if let Some(said) = self.push_once(keys, wants, anew, round > 0, &mut first)? {
@@ -292,7 +331,7 @@ impl Unit {
         }
         bail!(
             "others push to {} all the time; try again later",
-            self.place()?
+            self.place
         )
     }
 
@@ -304,16 +343,16 @@ impl Unit {
         ask: bool,
         first: &mut Option<BTreeMap<String, String>>,
     ) -> Result<Option<Answers>> {
-        let known = if ask { None } else { self.last(keys)? };
+        let known = if ask { None } else { self.last()? };
         let known = match known {
             Some(k) => Some(k),
             // a folder that never was at the forge: its number is new, so nobody else can have pushed
-            None if self.turn()? == 0 && !ask && self.store.local(&self.id).is_none() => None,
-            None => self.bring_in(keys, true)?,
+            None if !ask && self.memo()?.head.turn == 0 => None,
+            None => self.bring_in(keys, None)?,
         };
         let (old, mut head) = match known {
             Some((c, h)) => (Some(c), h),
-            None => (None, self.first_head()?),
+            None => (None, self.memo()?.head),
         };
         let before = head.refs.clone();
         // What the branches stood at when this began. Deleting and overwriting were meant for that state, not for what somebody pushed meanwhile.
@@ -367,7 +406,18 @@ impl Unit {
         if !ask && said.iter().any(|(_, no)| no.is_some()) {
             return Ok(None); // refused only by what the forge has now, not by what was seen some time ago
         }
-        if head.refs == before && !anew && (old.is_some() || before.is_empty()) {
+        let memo = self.memo()?;
+        // Its whole way goes along with every push, also when only the folder around it was renamed: it is for those who may not open that one.
+        let same = memo.wanted.is_none() && !head.at.differs(&memo.at, true);
+        if memo.renamed || (same && self.around_is_open(&memo.at)?) {
+            head.at = memo.at.clone();
+            head.at.place = self.place.clone();
+        }
+        let news = head.refs != before || (memo.renamed && head.at != memo.head.at);
+        if !news && !anew && (old.is_some() || before.is_empty()) {
+            if memo.renamed {
+                self.change(|m| m.renamed = false)?; // the forge has that name already
+            }
             return Ok(Some(said));
         }
         if !head
@@ -378,9 +428,23 @@ impl Unit {
                 head.branch = b.to_string();
             }
         }
+        Ok(self
+            .send(keys, head, old.as_deref(), old.as_slice(), anew)?
+            .then_some(said))
+    }
+
+    /// Sends a new state in place of `old`. False: somebody else was faster. `notes_of`: the states whose big files count as known, that one alone except
+    /// after a loss at the forge.
+    fn send(
+        &self,
+        keys: &dyn KeyServer,
+        mut head: Head,
+        old: Option<&str>,
+        notes_of: &[String],
+        anew: bool,
+    ) -> Result<bool> {
         head.turn += 1;
         self.trust(&head)?;
-
         let tips: Vec<String> = head
             .refs
             .values()
@@ -394,7 +458,8 @@ impl Unit {
             .map(|b| b.tips.clone())
             .unwrap_or_default();
         let files = lfs::big_files(self, &tips, if anew { &[] } else { &known })?;
-        let mut notes = lfs::send(self, keys, &head, old.as_deref(), &files, anew)?;
+        let known: Vec<&str> = notes_of.iter().map(String::as_str).collect();
+        let mut notes = lfs::send(self, keys, &head, &known, &files, anew)?;
 
         let scratch = Scratch::new(&self.at)?;
         let there = self.store.beside(&scratch)?;
@@ -453,7 +518,7 @@ impl Unit {
                 .keys()
                 .map(|o| lfs::note_name(&head, o))
                 .collect::<Result<BTreeSet<_>>>()?;
-            if let Some(o) = &old {
+            for o in notes_of {
                 for l in self.store.repo.out(&["ls-tree", "-r", o, "l/"])?.lines() {
                     let (what, name) = l.split_once('\t').context("git ls-tree")?;
                     if names.contains(name) {
@@ -473,50 +538,67 @@ impl Unit {
         check(&head)?;
         let new = self.state(
             keys,
-            &head,
-            if anew { None } else { old.as_deref() },
+            &mut head,
+            if anew { None } else { old },
             &parts,
             &notes,
         )?;
-        if !self
-            .store
-            .push(&there, &scratch, &self.id, &new, old.as_deref())?
-        {
-            return Ok(None);
+        if !self.store.push(&there, &scratch, &self.id, &new, old)? {
+            return Ok(false);
         }
-        self.seen(&head)?;
+        self.seen(&new, &head, true)?;
         lfs::done(self)?;
-        Ok(Some(said))
+        Ok(true)
     }
 
-    /// Written down before the first push: when that is interrupted, the big files that did arrive are found again by it.
-    fn name_key(&self) -> Result<String> {
-        if let Some(k) = self.git.get("cflk.namekey")? {
-            return Ok(k);
+    /// `cflk lock` for something that is locked already. The forge has lost it (somebody deleted the branch), or it shows an older or another state than this
+    /// computer has seen (it came back from a backup): what it has is joined with what is known here, and that is sent. Nobody else has to do anything;
+    /// for them it is simply the next state. False: all is well there.
+    pub fn put_back(&self, keys: &dyn KeyServer) -> Result<bool> {
+        let _one = self.alone()?;
+        for _ in 0..20 {
+            let there = self.store.fetch(&self.id)?;
+            let memo = self.memo()?;
+            if there.as_ref() == Some(&memo.commit) {
+                return Ok(false);
+            }
+            let mut head = memo.head.clone();
+            if let Some(commit) = &there {
+                let theirs = self.store.head(keys, &self.id, commit)?;
+                if theirs.turn > head.turn {
+                    return Ok(false); // simply newer; `cflk open` takes it in
+                }
+                self.unpack(keys, commit, &theirs)?;
+                for (name, tip) in theirs.refs {
+                    let older =
+                        |a: &str, b: &str| self.git.yes(&["merge-base", "--is-ancestor", a, b]);
+                    match head.refs.get(&name).cloned() {
+                        Some(ours) if older(&tip, &ours)? => {}
+                        Some(ours) if !older(&ours, &tip)? => {
+                            // both went on from there: theirs keeps the name, what was known here gets one of its own
+                            head.refs.insert(format!("{name}-{}", memo.head.turn), ours);
+                            head.refs.insert(name, tip);
+                        }
+                        _ => {
+                            head.refs.insert(name, tip);
+                        }
+                    }
+                }
+            }
+            // The state known here may name big files whose notes the forge has lost with it; the store still has them, unless it was made anew. And what the
+            // forge has now may name some that were never here.
+            let mut known: Vec<String> = there.iter().cloned().collect();
+            if self.store.repo.has(&memo.commit)? {
+                known.push(memo.commit);
+            }
+            if self.send(keys, head, there.as_deref(), &known, true)? {
+                return Ok(true);
+            }
         }
-        let k = random_hex(32);
-        self.git.out(&["config", "cflk.namekey", &k])?;
-        Ok(k)
-    }
-
-    fn first_head(&self) -> Result<Head> {
-        Ok(Head {
-            v: 1,
-            unit: self.id.clone(),
-            place: self.place()?,
-            file: self.is_file(),
-            turn: 0,
-            branch: "main".into(),
-            refs: BTreeMap::new(),
-            blocks: vec![],
-            name_key: self.name_key()?,
-            emergency: self
-                .git
-                .out(&["config", "--get-all", "cflk.emergency"])?
-                .lines()
-                .map(String::from)
-                .collect(),
-        })
+        bail!(
+            "others push to {} all the time; try again later",
+            self.place
+        )
     }
 
     /// Everything `tips` reach and the block before does not, as one pack. None when there is nothing new.
@@ -527,11 +609,10 @@ impl Unit {
         to: &std::path::Path,
     ) -> Result<Option<u64>> {
         let mut revs: String = tips.iter().map(|t| format!("{t}\n")).collect();
-        for t in before.iter().flat_map(|b| &b.tips) {
-            // left out it only makes the block bigger, never incomplete
-            if self.git.has(t)? {
-                revs += &format!("^{t}\n");
-            }
+        // one that is not here any more is left out: that only makes the block bigger, never incomplete
+        let before: Vec<&String> = before.iter().flat_map(|b| &b.tips).collect();
+        for t in self.having(&before)? {
+            revs += &format!("^{t}\n");
         }
         let mut c = self
             .git
@@ -563,7 +644,7 @@ impl Unit {
     fn state(
         &self,
         keys: &dyn KeyServer,
-        head: &Head,
+        head: &mut Head,
         from: Option<&str>,
         parts: &[String],
         notes: &BTreeMap<String, String>,
@@ -628,6 +709,13 @@ impl Unit {
             shelves.insert(shelf.into(), format!("040000 tree {id}\t{shelf}\n"));
         }
 
+        let shelves: Vec<String> = shelves.into_values().collect();
+        for (lines, id) in [(blocks, &mut head.b), (shelves, &mut head.l)] {
+            *id = match lines.is_empty() {
+                true => String::new(),
+                false => tree(&lines)?,
+            };
+        }
         let mut text = Vec::new();
         seal::seal(
             keys,
@@ -641,14 +729,10 @@ impl Unit {
             "100644 blob {}\th\n",
             r.out_in(&["hash-object", "-w", "--stdin"], &text)?
         )];
-        if !blocks.is_empty() {
-            top.push(format!("040000 tree {}\tb\n", tree(&blocks)?));
-        }
-        if !shelves.is_empty() {
-            top.push(format!(
-                "040000 tree {}\tl\n",
-                tree(&shelves.into_values().collect::<Vec<_>>())?
-            ));
+        for (id, name) in [(&head.b, "b"), (&head.l, "l")] {
+            if !id.is_empty() {
+                top.push(format!("040000 tree {id}\t{name}\n"));
+            }
         }
         self.store.commit(&tree(&top)?)
     }

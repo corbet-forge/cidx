@@ -1,31 +1,36 @@
-//! What lies at the forge for one locked folder: the Git reference `refs/cflk/<number>`, a commit without parent and without history, with
+//! What lies at the forge for one locked folder: the branch `cflk/<number>`, a commit without parent and without history, with
 //!
 //!   h                    the head: where the folder belongs, its branches, the list of its blocks (locked)
 //!   b/<name>.<part>      a block: a Git pack with new commits, trees and small files (locked, cut into parts of 48 MiB)
 //!   l/<xx>/<rest>        a big file: the Git LFS note that names its locked form; the path is a keyed hash, so it says nothing
 //!
+//! An ordinary branch, not a hidden reference: so every clone, every mirror and every backup of the repository has the locked folders too, by itself.
+//! A forge's push mirrors carry branches and tags and nothing else.
+//!
 //! A new state is a new commit that names the old blocks again and the new ones; blocks that were packed anew are no longer named, and the forge's
-//! own tidying frees them. Only new things travel: the reference is fetched without big blobs, and when it is pushed the old commit is marked
+//! own tidying frees them. Only new things travel: the branch is fetched without big blobs, and when it is pushed the old commit is marked
 //! as "shallow", which makes git leave out everything that the old commit names (without the mark git sends it all again).
 
 use crate::{
     git::{self, Repo},
     keys::KeyServer,
+    memo::Where,
     seal,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{IsTerminal, Read},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Stdio},
+    sync::OnceLock,
 };
 
 pub const PART: u64 = 48 << 20; // GitHub takes no file above 100 MiB, and warns above 50
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Block {
     pub name: String,
     pub parts: u32,
@@ -34,12 +39,12 @@ pub struct Block {
     pub tips: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Head {
     pub v: u32,
     pub unit: String,
-    /// The way from the top of the repository, for a folder in a locked folder too.
-    pub place: String,
+    #[serde(flatten)]
+    pub at: Where,
     /// A single locked file instead of a folder.
     pub file: bool,
     /// Counts up with every change: an older state that is offered again is recognised.
@@ -47,140 +52,220 @@ pub struct Head {
     pub branch: String,
     pub refs: BTreeMap<String, String>,
     pub blocks: Vec<Block>,
+    /// The Git trees `b/` and `l/` of this state, empty when there is none. What lies in them is not bound to the head by itself; without this the forge could
+    /// put something of an older state beside the newest head, or a damaged block, and the next save would pass that on to everybody.
+    pub b: String,
+    pub l: String,
     /// For the names below `l/`.
     pub name_key: String,
     /// The emergency keys, public halves. They travel with the folder, inside the lock: the forge cannot put in one of its own.
     pub emergency: Vec<String>,
 }
 
+impl Head {
+    /// Of a folder that was never at the forge.
+    pub fn first(unit: &str, at: Where, file: bool, emergency: Vec<String>) -> Head {
+        Head {
+            v: 1,
+            unit: unit.into(),
+            at,
+            file,
+            turn: 0,
+            branch: "main".into(),
+            refs: BTreeMap::new(),
+            blocks: vec![],
+            b: String::new(),
+            l: String::new(),
+            name_key: random_hex(32),
+            emergency,
+        }
+    }
+}
+
 /// Blobs up to this size come along when the state is fetched, so small folders need one request; bigger ones wait until somebody opens them.
 const SMALL: &str = "blob:limit=64k";
+/// Far more than any head needs. Whoever may push to the repository can put a branch there, also without a right to anything that is locked in it.
+const MOST: u64 = 16 << 20;
+const ALL: &str = "+refs/heads/cflk/*:refs/heads/cflk/*";
 
 /// The place on this computer for what the forge holds: one bare repository for all locked folders of a repository, `.git/cflk/store`. It is only a
 /// copy, it can be deleted at any time.
-#[derive(Clone)]
 pub struct Store {
     pub repo: Repo,
-    pub remote: String,
-}
-
-fn quoted(p: &Path) -> String {
-    format!(
-        "\"{}\"",
-        p.to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-    )
+    common: PathBuf,
+    remote: OnceLock<String>,
 }
 
 impl Store {
     /// `common`: the folder with the outer repository's settings; address and credentials are taken from there.
-    pub fn at(common: &Path, remote: &str) -> Result<Store> {
-        let s = Store {
-            repo: Repo::bare(common.join("cflk/store")),
-            remote: remote.into(),
-        };
-        s.set_up(common, &s.repo.dir)?;
-        Ok(s)
+    pub fn at(common: &Path) -> Store {
+        Store::in_folder(common, common.join("cflk/store"))
     }
 
-    fn set_up(&self, common: &Path, dir: &Path) -> Result<()> {
-        let remote = &self.remote;
-        let kind = Repo::bare(common).out(&["rev-parse", "--show-object-format"])?;
-        if !dir.join("HEAD").exists() {
-            std::fs::create_dir_all(dir)?;
-            git::plain()
-                .args(["init", "-q", "--bare", "--template="])
-                .arg(format!("--object-format={kind}"))
-                .arg(dir)
-                .status()?;
+    fn in_folder(common: &Path, dir: PathBuf) -> Store {
+        Store {
+            repo: Repo::bare(dir),
+            common: common.into(),
+            remote: OnceLock::new(),
         }
-        // Locked bytes do not get smaller, so git need not try. No tidying by git: the own states name blocks that were never kept here, which
-        // git takes for damage; `renew` below replaces the whole store instead.
-        let text = format!(
-            "[include]\n\tpath = {}\n[core]\n\trepositoryformatversion = 1\n\tbare = true\n\tcompression = 0\n[pack]\n\tcompression = 0\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[lfs]\n\tstorage = lfs\n\tlocksverify = false\n[extensions]\n\tpartialClone = {remote}\n\tobjectFormat = {kind}\n[remote \"{remote}\"]\n\tpromisor = true\n\tpartialCloneFilter = {SMALL}\n",
-            quoted(&common.join("config")),
+    }
+
+    /// The name of the forge in the outer repository's settings: `origin`, or the only one that there is. Somebody may have renamed it (`git remote rename`) or have
+    /// given it another name from the beginning (`git clone -o`).
+    pub fn remote(&self) -> Result<&str> {
+        if self.remote.get().is_none() {
+            let g = Repo::bare(&self.common);
+            let all = g.get_like(r"^(cflk\.remote|remote\..*\.url)$")?;
+            let all = all.iter().filter_map(|l| l.split_once('\n'));
+            let (mut set, mut remotes) = (None, BTreeSet::new());
+            for (name, value) in all {
+                match name.strip_prefix("remote.") {
+                    Some(n) => drop(remotes.insert(n.trim_end_matches(".url"))),
+                    None => set = Some(value).filter(|v| !v.is_empty()),
+                }
+            }
+            let one = match (set, remotes.len()) {
+                (Some(set), _) => set,
+                (_, 0) => bail!("this repository has no forge yet: `git remote add origin <address>`"),
+                (_, 1) => remotes.first().context("no remote")?,
+                _ if remotes.contains("origin") => "origin",
+                _ => bail!("which of the remotes of this repository is the forge? `git config cflk.remote <name>`"),
+            };
+            let _ = self.remote.set(one.into());
+        }
+        self.remote.get().map(String::as_str).context("no remote")
+    }
+
+    /// Makes it, if it is not there yet or was made for another forge.
+    pub fn make(&self) -> Result<()> {
+        let (dir, remote) = (&self.repo.dir, self.remote()?);
+        let made = format!("\n[cflk]\n\tmadeFor = {}\n", git::quoted(remote));
+        let ready = || std::fs::read_to_string(dir.join("config")).is_ok_and(|t| t.contains(&made));
+        if ready() {
+            return Ok(());
+        }
+        // several may lock their first folder in the same moment
+        let one = File::create(dir.with_extension("making"))?;
+        one.lock()?;
+        if ready() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
+        git::init(&self.common, dir)?;
+        // Below what git wrote itself, so ours counts. Locked bytes do not get smaller, so git need not try. No tidying by git: the own states name
+        // blocks that were never kept here, which git takes for damage; `fetch_all` replaces the whole store instead.
+        // `lfs.storage`: a store for big files that this computer shares among its repositories may be readable to others.
+        let mut text = std::fs::read(dir.join("config"))?;
+        text.extend(
+            format!(
+                "[include]\n\tpath = ../../config\n[core]\n\trepositoryformatversion = 1\n\tbare = true\n\tcompression = 0\n[pack]\n\tcompression = 0\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[lfs]\n\tstorage = lfs\n\tlocksverify = false\n\trepositoryformatversion = 0\n[extensions]\n\tpartialClone = {0}\n[remote {0}]\n\tpromisor = true\n\tpartialCloneFilter = {SMALL}{made}",
+                git::quoted(remote),
+            )
+            .bytes(),
         );
-        if std::fs::read_to_string(dir.join("config")).ok().as_deref() != Some(&text) {
-            std::fs::write(dir.join("config"), text)?;
-        }
-        Ok(())
+        git::write_whole(&dir.join("config"), &text)
     }
 
     /// Whoever works with the store holds this; it only keeps `fetch_all` from replacing the store meanwhile.
     pub fn hold(&self) -> Result<File> {
         let f = File::create(self.repo.dir.with_extension("lock"))?;
-        f.lock_shared()?;
+        self.share(&f)?;
         Ok(f)
     }
 
-    /// The commit that was fetched or pushed last.
-    pub fn local(&self, unit: &str) -> Option<String> {
-        self.repo
-            .out(&["rev-parse", "-q", "--verify", &reference(unit)])
-            .ok()
+    fn share(&self, lock: &File) -> Result<()> {
+        // What an earlier run left behind when it was killed. Only while nobody else is in here: two that clear away at the same time could take away the lock
+        // that the git of the other one has got in between.
+        if lock.try_lock().is_ok() {
+            git::clear_dead_locks(&self.repo.dir, true)?;
+        }
+        Ok(lock.lock_shared()?)
     }
 
-    /// The commit at the forge, or none when there is nothing yet.
+    /// The commit at the forge, or none when it has none.
     pub fn fetch(&self, unit: &str) -> Result<Option<String>> {
+        self.make()?;
         let r = reference(unit);
-        let got = self.get(&[&format!("+{r}:{r}")]);
-        if let Err(e) = got {
+        if let Err(e) = self.get(&[&format!("+{r}:{r}")]) {
             // not there, or no answer at all? Only the first is an answer.
-            if !self.repo.out(&["ls-remote", &self.remote, &r])?.is_empty() {
+            if !self
+                .repo
+                .out(&["ls-remote", self.remote()?, &r])?
+                .is_empty()
+            {
                 return Err(e);
             }
             let _ = self.repo.ok(&["update-ref", "-d", &r]);
+            return Ok(None);
         }
-        Ok(self.local(unit))
+        self.repo.out(&["rev-parse", "--verify", &r]).map(Some)
     }
 
     fn get(&self, what: &[&str]) -> Result<()> {
-        let mut args = vec!["fetch", "-q", "--no-tags", "--no-write-fetch-head"];
+        // `--refmap=`: only what is asked for, and not also what the settings of the repository around it say
+        let mut args = vec![
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--refmap=",
+        ];
         let filter = format!("--filter={SMALL}");
-        args.extend([filter.as_str(), &self.remote]);
+        args.extend([filter.as_str(), self.remote()?]);
         args.extend(what);
         self.repo.out(&args).map(drop)
     }
 
-    /// All locked folders of the repository in one request; gives their numbers.
-    pub fn fetch_all(&self, common: &Path) -> Result<Vec<String>> {
+    /// All locked folders of the repository in one request: their numbers, each with its commit.
+    pub fn fetch_all(&self) -> Result<BTreeMap<String, String>> {
         // many small packs make git slow: then the store is made anew, if nobody is working with it
         let packs = std::fs::read_dir(self.repo.dir.join("objects/pack")).map_or(0, |d| d.count());
         let alone = File::create(self.repo.dir.with_extension("lock"))?;
         if packs > 300 && alone.try_lock().is_ok() {
-            let new = common.join("cflk/store.new");
+            let new = self.common.join("cflk/store.new");
             let _ = std::fs::remove_dir_all(&new);
-            self.set_up(common, &new)?;
-            let there = Store {
-                repo: Repo::bare(&new),
-                remote: self.remote.clone(),
-            };
-            there.get(&["+refs/cflk/*:refs/cflk/*"])?;
+            let there = Store::in_folder(&self.common, new.clone());
+            there.make()?;
+            there.get(&[ALL])?;
             std::fs::remove_dir_all(&self.repo.dir)?;
             std::fs::rename(&new, &self.repo.dir)?;
         } else {
-            alone.lock_shared()?;
-            self.get(&["--prune", "+refs/cflk/*:refs/cflk/*"])?;
+            self.share(&alone)?;
+            self.make()?;
+            self.get(&["--prune", ALL])?;
         }
-        let list = self
-            .repo
-            .out(&["for-each-ref", "--format=%(refname)", "refs/cflk/"])?;
+        let list = "--format=%(refname:lstrip=3) %(objectname)";
+        let list = self.repo.out(&["for-each-ref", list, "refs/heads/cflk/"])?;
         Ok(list
             .lines()
-            .filter_map(|l| l.strip_prefix("refs/cflk/"))
-            .filter(|id| is_number(id))
-            .map(String::from)
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(id, _)| is_number(id))
+            .map(|(id, c)| (id.to_string(), c.to_string()))
             .collect())
     }
 
+    /// The head of a state, opened, and compared with what lies beside it.
     pub fn head(&self, keys: &dyn KeyServer, unit: &str, commit: &str) -> Result<Head> {
-        let locked = self
-            .repo
-            .bytes(&["cat-file", "blob", &format!("{commit}:h")], None)?;
+        let list = self.repo.out(&["ls-tree", commit])?; // "<mode> <kind> <object>\t<name>"
+        let id = |name: &str| {
+            let mut all = list.lines().filter_map(|l| l.split_once('\t'));
+            let what = all.find(|(_, n)| *n == name)?.0;
+            what.rsplit(' ').next()
+        };
+        let h = id("h").with_context(|| format!("no head lies in cflk/{unit}"))?;
+        let locked = Parts::new(&self.repo, vec![h.into()]).take(MOST);
         let mut text = Vec::new();
-        seal::open(keys, unit, "h", &locked[..])?.read_to_end(&mut text)?;
-        read_head(&text, unit)
+        seal::open(keys, unit, "h", locked)?.read_to_end(&mut text)?;
+        let head = read_head(&text, unit)?;
+        for (what, own, name) in [("blocks", &head.b, "b"), ("notes", &head.l, "l")] {
+            ensure!(
+                own == id(name).unwrap_or_default(),
+                "the forge has put the {what} of another state beside the head of {}",
+                head.at.place
+            );
+        }
+        Ok(head)
     }
 
     /// The store with a place of its own for the time of one operation, where git puts big blocks it fetches or is about to push.
@@ -230,6 +315,7 @@ impl Store {
             .map(|i| format!("{i}\n"))
             .collect();
         if !missing.is_empty() {
+            let remote = self.remote()?;
             there.out_in(
                 &[
                     "-c",
@@ -240,7 +326,7 @@ impl Store {
                     "--no-write-fetch-head",
                     "--filter=blob:none",
                     "--stdin",
-                    &self.remote,
+                    remote,
                 ],
                 missing.as_bytes(),
             )?;
@@ -302,7 +388,7 @@ impl Store {
                 "push",
                 "--no-verify",
                 &format!("--force-with-lease={r}:{}", old.unwrap_or("")),
-                &self.remote,
+                self.remote()?,
                 &format!("{new}:{r}"),
             ])
             .stdin(Stdio::null())
@@ -319,7 +405,7 @@ impl Store {
             return Ok(true);
         }
         // What git says about it differs by version and language; whether somebody was faster is asked directly.
-        let now = self.repo.out(&["ls-remote", &self.remote, &r])?;
+        let now = self.repo.out(&["ls-remote", self.remote()?, &r])?;
         if now.split_whitespace().next() != old {
             return Ok(false);
         }
@@ -330,8 +416,9 @@ impl Store {
     }
 }
 
+/// The branch of a locked folder, at the forge and in the store.
 pub fn reference(unit: &str) -> String {
-    format!("refs/cflk/{unit}")
+    format!("refs/heads/cflk/{unit}")
 }
 
 pub fn is_number(id: &str) -> bool {
@@ -357,8 +444,32 @@ pub fn read_head(text: &[u8], unit: &str) -> Result<Head> {
 /// others. Its words end up in calls of git, so each may only be what it is meant to be.
 /// Also asked before a head is sent: what the next reader would refuse must not get there.
 pub fn check(h: &Head) -> Result<()> {
-    check_place(&h.place)?;
-    let id = |t: &String| matches!(t.len(), 40 | 64) && t.bytes().all(|b| b.is_ascii_hexdigit());
+    check_place(&h.at.place)?;
+    match &h.at.inside {
+        Some(outer) => {
+            ensure!(is_number(outer), "not a number: {outer:?}");
+            check_place(&h.at.way)?;
+        }
+        None => ensure!(h.at.way.is_empty(), "a way from nowhere"),
+    }
+    // each new state adds one to it, and a number that starts anew at 0 would mean "never at the forge"
+    ensure!(h.turn < 1 << 62, "not a turn: {}", h.turn);
+    let hex = |t: &str| t.bytes().all(|b| b.is_ascii_hexdigit());
+    let id = |t: &String| matches!(t.len(), 40 | 64) && hex(t);
+    ensure!(
+        [&h.b, &h.l].iter().all(|t| t.is_empty() || id(t)),
+        "not a tree: {:?} {:?}",
+        h.b,
+        h.l
+    );
+    // a short one would let the forge try out which files lie in the folder
+    ensure!(
+        h.name_key.len() == 64 && hex(&h.name_key),
+        "not a key for names"
+    );
+    for e in &h.emergency {
+        seal::emergency(e)?;
+    }
     for (name, tip) in &h.refs {
         ensure!(
             is_reference(name) && id(tip),
@@ -412,16 +523,24 @@ pub fn is_reference(name: &str) -> bool {
 
 /// The place comes from whoever may write the folder; it must not lead out of the repository or into git's own files.
 pub fn check_place(place: &str) -> Result<()> {
+    // Git obeys these wherever they lie, in the repository around it too: with one of them a single locked file could bring other locked folders back out of the
+    // ignore list, or send big files elsewhere.
+    const RULES: [&str; 4] = [".gitignore", ".gitattributes", ".gitmodules", ".lfsconfig"];
+    // as git and some disks compare names: without the end, and capitals are like small letters
+    let is = |s: &str, name: &str| s.trim_end_matches([' ', '.']).eq_ignore_ascii_case(name);
     let bad = |s: &str| {
         s.is_empty()
             || s == "."
             || s == ".."
-            || s.trim_end_matches([' ', '.']).eq_ignore_ascii_case(".git")
+            || is(s, ".git")
             || s.to_ascii_lowercase().starts_with("git~") // the short name of .git on Windows disks
             || s.contains(|c: char| c.is_control() || c == '\\') // a name is also shown in a terminal, which obeys some signs
     };
     if place.split('/').any(bad) {
-        bail!("not a place in a repository: {place:?}");
+        bail!("{place:?} cannot be the place of something locked: it leads elsewhere, or has a sign in it that a terminal obeys, as a tab");
+    }
+    if let Some(r) = RULES.iter().find(|r| place.split('/').any(|s| is(s, r))) {
+        bail!("{place}: git itself reads a {r}, so nothing of that name can be locked");
     }
     Ok(())
 }
@@ -512,6 +631,8 @@ impl Drop for Parts {
 mod tests {
     use super::*;
 
+    const C: &str = "0123456789012345678901234567890123456789";
+
     #[test]
     fn a_head_may_only_name_branches_blocks_and_places() {
         for good in ["refs/heads/main", "refs/tags/v1.0", "refs/heads/a/b-c"] {
@@ -520,6 +641,7 @@ mod tests {
         for bad in [
             "HEAD",
             "refs/cflk/x",
+            "refs/notes/commits",
             "refs/heads/",
             "refs/heads/a b",
             "refs/heads/a\ndelete refs/heads/main",
@@ -542,22 +664,39 @@ mod tests {
         ] {
             assert!(check_place(bad).is_err(), "{bad}");
         }
+        for bad in [
+            ".gitignore",
+            "a/.GitAttributes",
+            "a/.gitmodules.",
+            ".lfsconfig",
+        ] {
+            assert!(check_place(bad).is_err(), "{bad}");
+        }
         assert!(check_place("law/court [1]/.github").is_ok());
         let head = |tips: &str, refs: &str| {
+            let key = "ab".repeat(32);
             format!(
-                r#"{{"v":1,"unit":"u","place":"a","file":false,"turn":1,"branch":"main","refs":{refs},"blocks":[{{"name":"ab","parts":1,"bytes":1,"tips":[{tips}]}}],"name_key":"","emergency":[]}}"#
+                r#"{{"v":1,"unit":"u","place":"a","file":false,"turn":1,"branch":"main","refs":{refs},"blocks":[{{"name":"ab","parts":1,"bytes":1,"tips":[{tips}]}}],"b":"{C}","l":"","name_key":"{key}","emergency":[]}}"#
             )
         };
-        let c = "0123456789012345678901234567890123456789";
-        assert!(read_head(
-            head(
-                &format!("\"{c}\""),
-                &format!(r#"{{"refs/heads/main":"{c}"}}"#)
-            )
-            .as_bytes(),
-            "u"
-        )
-        .is_ok());
+        let good = head(
+            &format!("\"{C}\""),
+            &format!(r#"{{"refs/heads/main":"{C}"}}"#),
+        );
+        assert!(read_head(good.as_bytes(), "u").is_ok());
+        for (from, to) in [
+            (r#""turn":1"#, r#""turn":18446744073709551615"#),
+            ("abab", ""),
+            (r#""l":"""#, r#""l":"--all""#),
+            (r#""emergency":[]"#, r#""emergency":["\u001b]0;x"]"#),
+            (r#""place":"a""#, r#""place":".gitignore""#),
+        ] {
+            let bad = good.replace(from, to);
+            assert!(
+                bad != good && read_head(bad.as_bytes(), "u").is_err(),
+                "{to}"
+            );
+        }
         assert!(read_head(head(r#""--output=/tmp/x""#, "{}").as_bytes(), "u").is_err());
         assert!(read_head(head("", r#"{"refs/heads/main":"--all"}"#).as_bytes(), "u").is_err());
     }
