@@ -78,6 +78,10 @@ pub struct Older {
     /// What came in the place of the commits that the forge had at that time, without those that lie before another one. It holds nothing of the place, and nothing that
     /// was not open at the forge already.
     pub instead: BTreeSet<String>,
+    /// The places at which it stood openly in the old history. A `git rebase` gives an old commit another number, and then its place is the only thing by which somebody
+    /// knows it who has not opened the folder. It may have got another place since (`cflk move`), or had another one before (`--was`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub places: BTreeSet<String>,
 }
 
 impl Older {
@@ -182,7 +186,7 @@ impl Store {
             return Ok(());
         }
         // several may lock their first folder in the same moment
-        let one = File::create(dir.with_extension("making"))?;
+        let one = self.beside_it("making")?;
         one.lock()?;
         if ready() {
             return Ok(());
@@ -206,9 +210,17 @@ impl Store {
         git::write_whole(&dir.join("config"), &text)
     }
 
+    /// A file beside the store that is only locked. In a further working copy in which nothing was ever opened its folder is missing too, and the first one to come by is the
+    /// guard of a `git push`.
+    fn beside_it(&self, what: &str) -> Result<File> {
+        let at = self.repo.dir.with_extension(what);
+        at.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+        Ok(File::create(at)?)
+    }
+
     /// Whoever works with the store holds this; it only keeps `fetch_all` from replacing the store meanwhile.
     pub fn hold(&self) -> Result<File> {
-        let f = File::create(self.repo.dir.with_extension("lock"))?;
+        let f = self.beside_it("lock")?;
         self.share(&f)?;
         Ok(f)
     }
@@ -260,7 +272,7 @@ impl Store {
     pub fn fetch_all(&self) -> Result<BTreeMap<String, String>> {
         // many small packs make git slow: then the store is made anew, if nobody is working with it
         let packs = std::fs::read_dir(self.repo.dir.join("objects/pack")).map_or(0, |d| d.count());
-        let alone = File::create(self.repo.dir.with_extension("lock"))?;
+        let alone = self.beside_it("lock")?;
         if packs > 300 && alone.try_lock().is_ok() {
             let new = self.repo.dir.with_extension("new");
             let _ = std::fs::remove_dir_all(&new);
@@ -546,6 +558,9 @@ pub fn check(h: &Head) -> Result<()> {
             bail!("{name} and {other} cannot exist side by side in git");
         }
     }
+    // Not its places: nothing is ever laid out there, they are only compared. A folder may have had a name that nothing may be locked under, and it would be closed for good.
+    let mut old = h.older.first.iter().chain(&h.older.instead);
+    ensure!(old.all(id), "not commits: {:?}", h.older);
     for b in &h.blocks {
         let good = !b.name.is_empty() && b.name.bytes().all(|c| c.is_ascii_hexdigit());
         ensure!(
@@ -749,6 +764,14 @@ mod tests {
             ("abab", ""),
             (r#""l":"""#, r#""l":"--all""#),
             (r#""emergency":[]"#, r#""emergency":["\u001b]0;x"]"#),
+            (
+                r#""emergency":[]"#,
+                r#""emergency":[],"older":{"first":["HEAD"],"instead":[]}"#,
+            ),
+            (
+                r#""emergency":[]"#,
+                r#""emergency":[],"older":{"first":[],"instead":["--all"]}"#,
+            ),
             (r#""place":"a""#, r#""place":".gitignore""#),
         ] {
             let bad = good.replace(from, to);

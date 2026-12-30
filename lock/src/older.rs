@@ -56,8 +56,30 @@ impl Old {
     }
 
     /// What came in its place at the forge, as "^<commit>": to be left out.
-    pub fn clean(&self) -> String {
+    fn clean(&self) -> String {
         self.instead.iter().map(|id| format!("^{id}\n")).collect()
+    }
+
+    /// The same for all folders of a repository. What came in the place of the old history of one of them may hold another one openly: that one went out later, and the
+    /// head of the first does not say so at the forge before somebody saves it again. Such a commit is as old as any other for the second one, and does not count here.
+    ///
+    /// Git 2.56 only leaves out what lies in the commits right beside the ones that are pushed, and those would be found by `is_in` alone. But all that its manual says is
+    /// that whatever the other side has may be missing, and then the second folder would go out without a word.
+    pub fn all_clean(g: &Repo, all: &[&Old]) -> Result<String> {
+        let mut new: BTreeSet<&String> = all.iter().flat_map(|o| &o.instead).collect();
+        for o in all {
+            // one question for all of them; which one it is only when there is one
+            if o.is_in(g, new.iter().copied())? {
+                let mut left = BTreeSet::new();
+                for id in new {
+                    if !o.is_in(g, [id])? {
+                        left.insert(id);
+                    }
+                }
+                new = left;
+            }
+        }
+        Ok(new.iter().map(|id| format!("^{id}\n")).collect())
     }
 
     /// Whether one of these commits has the old history before it. It looks only at what is new since that was taken out, so that this costs nothing in a repository
@@ -575,7 +597,7 @@ impl Outer {
         let ends: Vec<_> = ends.collect();
         let branch = join(&unit, &ends)?;
         between();
-        self.not_again(&unit, &plan, &written)?;
+        self.not_again(&unit, &old, &plan, &written)?;
         between();
         // from here on the forge has them, whatever happens to this computer
         self.send(
@@ -820,7 +842,7 @@ impl Outer {
     }
 
     /// Before anybody can fetch the new history, everybody's guard has to know the old one. That goes to the others with the older versions, in the head of the folder.
-    fn not_again(&self, unit: &Unit, plan: &Plan, new: &Written) -> Result<()> {
+    fn not_again(&self, unit: &Unit, was: &str, plan: &Plan, new: &Written) -> Result<()> {
         let at: HashMap<&str, usize> = plan.h.ids.iter().map(String::as_str).zip(0..).collect();
         for u in self.units()? {
             let (memo, own) = (u.memo()?, u.id == unit.id);
@@ -837,6 +859,7 @@ impl Outer {
             if own {
                 older.first.extend(plan.first());
                 older.instead.extend(plan.instead(new));
+                older.places.insert(was.into());
             }
             u.change(|m| m.older = Some(older).filter(|o| *o != m.head.older))?;
         }
@@ -1154,6 +1177,9 @@ impl Outer {
                 true => BTreeSet::new(),
                 false => kept.before.values().cloned().collect(),
             };
+            if older.is_none() {
+                older.places.clear();
+            }
             m.older = Some(older).filter(|o| *o != m.head.older);
         })?;
         between();
@@ -1640,6 +1666,47 @@ mod tests {
             format!("{i}<{}", before.join("+"))
         };
         all.map(one).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn what_is_clean_for_one_folder_is_looked_at_for_all() {
+        let d = tempfile::tempdir().unwrap();
+        let mut g = Repo::bare(d.path());
+        for name in [
+            "AUTHOR_NAME",
+            "AUTHOR_EMAIL",
+            "COMMITTER_NAME",
+            "COMMITTER_EMAIL",
+        ] {
+            g.env.push((format!("GIT_{name}"), "nobody".into()));
+        }
+        let new = std::process::Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(d.path())
+            .status();
+        assert!(new.unwrap().success());
+        let nothing = g.out_in(&["mktree"], b"").unwrap();
+        let commit = |before: &[&String], what: &str| {
+            let mut ask = vec!["commit-tree", nothing.trim()];
+            for id in before {
+                ask.extend(["-p", id]);
+            }
+            g.out_in(&ask, what.as_bytes()).unwrap().trim().to_string()
+        };
+        let first = commit(&[], "nothing of them");
+        let both = commit(&[&first], "law and tax");
+        let tax = commit(&[&first], "tax alone, after law was taken out");
+        let more = commit(&[&tax], "more, after law was taken out");
+        let none = commit(&[&first], "more, after tax was taken out too");
+        let old = |first: &String, instead: &String| Old {
+            first: [first.clone()].into(),
+            instead: [instead.clone()].into(),
+        };
+        let (law, tax) = (old(&both, &more), old(&tax, &none));
+        assert_eq!(Old::all_clean(&g, &[&law]).unwrap(), format!("^{more}\n"));
+        for all in [[&law, &tax], [&tax, &law]] {
+            assert_eq!(Old::all_clean(&g, &all).unwrap(), format!("^{none}\n"));
+        }
     }
 
     #[test]

@@ -1175,6 +1175,30 @@ fn a_forge_that_nobody_knows_or_that_has_lost_the_folder_stops_a_push() {
     git(&push);
 }
 
+/// Somebody else has given a folder another place. He has not heard of that, and begins something of his own just there.
+#[test]
+fn the_place_that_somebody_else_has_given_it_is_guarded_too() {
+    let w = World::new();
+    let anna = two(&w);
+    let ben = w.person("ben");
+    ben.run("cflk", &["open"]);
+    anna.run("cflk", &["move", "law", "contracts"]);
+    ben.write("contracts/new.txt", "words of a new contract\n");
+    ben.run("git", &["add", "contracts"]);
+    ben.run("git", &["commit", "-qm", "a commit asks nobody else"]);
+    // the second time there is nothing new at the forge any more, and nothing has moved here either
+    for _ in 0..2 {
+        let no = ben.fails("git", &["push", "-q", "origin", "HEAD:main"]);
+        assert!(no.contains("contracts/new.txt lies in contracts"), "{no}");
+    }
+    assert!(!holds(&w.all_the_forge_sees(), "new contract"));
+    ben.run("git", &["mv", "contracts", "mine"]);
+    ben.run("git", &["commit", "-q", "--amend", "-m", "elsewhere"]);
+    ben.run("git", &["push", "-q", "origin", "HEAD:main"]);
+    ben.run("cflk", &["open"]);
+    assert_eq!(ben.read("contracts/pay.txt"), SECRET);
+}
+
 /// What a refusal says for whoever means it is done here word by word. With `--no-verify` git would not ask git-lfs either, and that one sends the big files at this moment: the
 /// forge would have the note of the film, and nobody the film.
 #[test]

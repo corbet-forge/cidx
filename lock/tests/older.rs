@@ -775,9 +775,206 @@ fn what_is_locked_by_somebody_else_meanwhile_does_not_come_back_either() {
         let why = "somebody else has locked something in this repository; it cannot be read";
         assert!(no.contains(why), "{no}");
         w.keys.lock().unwrap().off = false;
+        // With a login that has run out it says the same to both of them as it says to Dora about this one folder.
+        w.keys.lock().unwrap().holds = Some(1);
+        let mut c = p.command("git", &to_main);
+        let o = c.env("BAO_TOKEN", format!("{}@1", p.name)).output();
+        let o = o.unwrap();
+        let no = String::from_utf8_lossy(&o.stderr);
+        let why = "the key server opens nothing for you at this moment";
+        assert!(!o.status.success() && no.contains(why), "{no}");
+        w.keys.lock().unwrap().holds = None;
         p.run("git", &to_main);
     }
     assert_eq!(open_at_the_forge(&w, "law"), "");
+}
+
+/// He has only another folder open. A `git rebase` and a `git cherry-pick` make the old commits anew, with other numbers, and what lay in them he cannot compare with anything. So
+/// it is the place that tells it: the one where it lay openly, which is not where it lies now.
+#[test]
+fn a_place_from_before_does_not_come_back_in_a_commit_made_anew() {
+    for renamed_before in [true, false] {
+        let w = World::new();
+        let anna = w.person("anna");
+        // nothing may be locked under this name, and it had it all the same
+        let place = if renamed_before { "git~old" } else { "law" };
+        anna.write("README.md", "open\n");
+        by(&anna, "Ada", "2022-01-01", "first");
+        anna.write(&format!("{place}/law.txt"), "words of the law\n");
+        by(&anna, "Ada", "2022-02-01", "a law");
+        let law = anna.run("git", &["rev-parse", "HEAD"]);
+        anna.write("README.md", "open, more\n");
+        by(&anna, "Ada", "2022-03-01", "readme");
+        anna.run("git", &["push", "-q", "-u", "origin", "HEAD:main"]);
+        anna.write("own/a.txt", "mine\n");
+        anna.run("cflk", &["lock", "own"]);
+        let ben = w.person("ben");
+        ben.run("cflk", &["open"]);
+
+        if renamed_before {
+            anna.run("git", &["mv", place, "law"]);
+        }
+        anna.run("cflk", &["lock", "law"]);
+        by(&anna, "Anna", "2024-01-01", "law is locked");
+        anna.run("git", &["push", "-q"]);
+        let was: &[&str] = if renamed_before {
+            &["--was", place, "--yes"]
+        } else {
+            &["--yes"]
+        };
+        let said = older(&anna, was);
+        push(&anna, &said);
+        if !renamed_before {
+            anna.run("cflk", &["move", "law", "contracts"]);
+        }
+        assert_eq!(open_at_the_forge(&w, place), "");
+
+        ben.run("git", &["fetch", "-q"]);
+        let refused = |why: &str| {
+            assert!(ben.has(&format!("{place}/law.txt")));
+            let no = ben.fails("git", &["push", "-q", "origin", "HEAD:main"]);
+            assert!(no.contains(why), "{no}");
+            assert_eq!(open_at_the_forge(&w, place), "");
+        };
+        let by_place = format!("{place}/law.txt lies in {place}: what stood openly there is");
+        ben.run("git", &["rebase", "-q", "origin/main"]);
+        refused(&by_place);
+        ben.run("git", &["reset", "-q", "--hard", "origin/main"]);
+        ben.run("git", &["cherry-pick", law.trim()]);
+        refused(&by_place);
+        // With the folder open here it is the content that tells it, and the old place is as free as any other.
+        ben.run("cflk", &["open"]);
+        refused("law.txt has the same content as a file in");
+        ben.run("git", &["reset", "-q", "--hard", "origin/main"]);
+        ben.write(&format!("{place}/plan.txt"), "a plan of Ben\n");
+        if renamed_before {
+            by(&ben, "Ben", "2024-02-01", "a plan");
+            ben.run("git", &["push", "-q", "origin", "HEAD:main"]);
+        }
+    }
+}
+
+/// Two folders, one after the other. What came in the place of the first one's old history still holds the second one openly. At the forge the head of the first one goes on calling
+/// that clean, until somebody saves it.
+#[test]
+fn what_is_clean_for_one_folder_is_not_for_the_next() {
+    for heard in [true, false] {
+        let w = World::new();
+        let anna = w.person("anna");
+        anna.write("README.md", "open\n");
+        by(&anna, "Ada", "2022-01-01", "first");
+        anna.write("law/a.txt", "words of the law\n");
+        anna.write("tax/b.txt", "words about taxes\n");
+        by(&anna, "Ada", "2022-02-01", "both");
+        anna.write("README.md", "open, more\n");
+        by(&anna, "Ada", "2022-03-01", "readme");
+        anna.run("git", &["push", "-q", "-u", "origin", "HEAD:main"]);
+        let lock = |place: &str| {
+            anna.run("cflk", &["lock", place]);
+            by(&anna, "Anna", "2024-01-01", &format!("{place} is locked"));
+            anna.run("git", &["push", "-q"]);
+        };
+        let take_out = |place: &str| {
+            let said = anna.run("cflk", &["lock", "--older", place, "--yes"]);
+            push(&anna, &said);
+            assert_eq!(open_at_the_forge(&w, place), "");
+        };
+        lock("law");
+        take_out("law");
+        let ben = w.person("ben");
+        ben.run("cflk", &["open"]);
+        lock("tax");
+        if heard {
+            ben.run("git", &["pull", "-q"]);
+            ben.run("cflk", &["open"]);
+        }
+        take_out("tax");
+        ben.run("git", &["fetch", "-q"]);
+        ben.run("git", &["rebase", "-q", "origin/main"]);
+        let new = ["log", "--oneline", "origin/main..", "--", "tax"];
+        assert!(!ben.run("git", &new).is_empty());
+        let no = ben.fails("git", &["push", "-q", "origin", "HEAD:main"]);
+        let why = if heard { "is locked" } else { "has locked" };
+        assert!(no.contains("tax/b.txt lies in tax, which"), "{no}");
+        assert!(no.contains(why), "{no}");
+        assert_eq!(open_at_the_forge(&w, "tax"), "");
+    }
+}
+
+/// A licence lay in the folder and beside it too, in all its versions. What came in the place of the old history has nothing new in it for the forge, however that is named in the push.
+#[test]
+fn what_always_lay_beside_it_too_goes_out_again() {
+    let w = World::new();
+    let anna = w.person("anna");
+    for (n, day) in ["2022-01-01", "2022-02-01", "2022-03-01"]
+        .iter()
+        .enumerate()
+    {
+        for name in ["LICENCE.txt", "law/LICENCE.txt"] {
+            anna.write(name, format!("words of the licence, {n}\n"));
+        }
+        by(&anna, "Ada", day, "licence");
+    }
+    anna.run("git", &["push", "-q", "-u", "origin", "HEAD:main"]);
+    anna.run("cflk", &["lock", "law"]);
+    by(&anna, "Anna", "2024-01-01", "law is locked");
+    anna.run("git", &["push", "-q"]);
+    let said = older(&anna, &["--yes"]);
+    let was = w.git(&["-C", "forge.git", "rev-parse", "main"]);
+    let address = anna.run("git", &["remote", "get-url", "origin"]);
+    let address = address.trim();
+    let other = address.replace("/forge.git", "/./forge.git");
+    assert_ne!(other, address);
+    let by_address = said.replace("    origin \\\n", &format!("    {address} \\\n"));
+    assert_ne!(by_address, said);
+    // by its name; with an address of its own for a push; by the address alone
+    for (said, own) in [(&said, None), (&said, Some(&other)), (&by_address, None)] {
+        w.git(&[
+            "-C",
+            "forge.git",
+            "update-ref",
+            "refs/heads/main",
+            was.trim(),
+        ]);
+        assert_ne!(open_at_the_forge(&w, "law"), "");
+        if let Some(own) = own {
+            anna.run("git", &["config", "remote.origin.pushurl", own]);
+        }
+        push(&anna, said);
+        assert_eq!(open_at_the_forge(&w, "law"), "");
+        if own.is_some() {
+            anna.run("git", &["config", "--unset", "remote.origin.pushurl"]);
+        }
+    }
+}
+
+/// Forges have copies of themselves, and these may lag behind. This one says that there is something new, and when that is fetched another one answers that has not heard of it.
+#[test]
+fn a_forge_that_shows_the_old_state_a_moment_later() {
+    let w = World::new();
+    let (anna, ben, _) = locked_for_three(&w);
+    let dir = w.dir.path().to_str().unwrap();
+    ben.run(
+        "cp",
+        &[
+            "-a",
+            &format!("{dir}/forge.git"),
+            &format!("{dir}/lagging.git"),
+        ],
+    );
+    let said = older(&anna, &["--yes"]);
+    push(&anna, &said);
+    let answers = format!(
+        "f() {{ if [ -e {dir}/asked ]; then git-upload-pack {dir}/lagging.git; else touch {dir}/asked; git-upload-pack \"$1\"; fi; }}; f"
+    );
+    ben.run("git", &["config", "remote.origin.uploadpack", &answers]);
+    let to = ["push", "-q", "origin", "HEAD:refs/heads/new"];
+    let no = ben.fails("git", &to);
+    assert!(no.contains("and it did not come here"), "{no}");
+    assert_eq!(open_at_the_forge(&w, "law"), "");
+    ben.run("git", &["config", "--unset", "remote.origin.uploadpack"]);
+    let no = ben.fails("git", &to);
+    assert!(no.contains("this has the old history in it"), "{no}");
 }
 
 /// Older versions stand openly at the forge, and nobody has taken them out. Then every branch may go on from them, and everybody else has pushed in the meantime.

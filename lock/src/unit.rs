@@ -1207,7 +1207,7 @@ pub fn os(name: &[u8]) -> &std::ffi::OsStr {
 
 /// It would arrive as an empty folder with a number, and its content would be missing for everybody else without a word.
 pub fn foreign(place: &str, n: &str) -> anyhow::Error {
-    anyhow!("{place}/{n} is a repository of its own; its content would not be locked. Lock it by itself, or put it elsewhere")
+    anyhow!("{place}/{n} is a repository of its own; its content would not be locked. Lock what is in it there (`cflk lock` in that repository), or put it elsewhere")
 }
 
 /// A name for the terminal, which obeys some signs.

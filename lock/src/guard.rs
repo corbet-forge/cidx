@@ -22,7 +22,7 @@ use crate::{
     older::{word, Old},
     outer::Outer,
     side_by_side,
-    store::{is_number, reference, Head},
+    store::{is_number, reference, Older},
     unit::{beneath, names, shown, split, Unit, HUGE},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -82,7 +82,30 @@ pub fn set_up(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-type Since = Vec<(String, Head)>;
+/// A place where something locked lies at the forge, and this computer has not heard of that: somebody else has locked it since, or has given it this place.
+struct Far {
+    place: String,
+    file: bool,
+    older: Older,
+}
+
+impl Far {
+    /// Why something with this place may not go out openly.
+    fn why(&self, at: &str) -> Option<String> {
+        let over = |p: &str| p == at || (!self.file && beneath(at, p));
+        let place = &self.place;
+        let end = "which somebody else has locked; `cflk open` opens that here";
+        if over(place) {
+            return Some(format!("lies in {place}, {end}"));
+        }
+        // an old commit that a `git rebase` has made anew: only by its place it is known again
+        let was = self.older.places.iter().find(|p| over(p))?;
+        Some(format!(
+            "lies in {}: what stood openly there is {place} now, {end}",
+            shown(was)
+        ))
+    }
+}
 
 /// The repository somebody commits in or pushes from: the ordinary one, or a locked folder that holds others.
 struct Here {
@@ -95,8 +118,8 @@ struct Here {
     units: Vec<Unit>,
     /// The same in the other working copies of the repository (`git worktree`): what is open there lies on this computer too, and is as soon copied over by hand.
     others: Vec<Unit>,
-    /// What somebody else has locked and this computer has not heard of yet, each with its place. Only a push asks the forge, so only that one finds them.
-    since: Since,
+    /// Only a push asks the forge, so only that one finds them.
+    since: Vec<Far>,
 }
 
 impl Here {
@@ -348,7 +371,7 @@ impl To<'_> {
 
     /// What the other side has at this moment. First what of it is here too, as "^<commit>": to be left out. Then what is not here yet of the branches that this computer has
     /// fetched before; of the others there may be hundreds. Brings the newest state of what is locked, and last names what this computer has not heard of yet (`Here::since`).
-    fn asked(&self) -> Result<(String, BTreeSet<String>, Since)> {
+    fn asked(&self) -> Result<(String, BTreeSet<String>, Vec<Far>)> {
         let (g, forge, from) = (&self.here.git, self.outer.store.remote()?, self.from()?);
         let ask = ["ls-remote", "--heads", "--tags", "--refs", from];
         let all = git::listed(&self.say(OTHER_SIDE, &ask)?)?;
@@ -369,6 +392,9 @@ impl To<'_> {
                 Some(_) => {
                     let news = keys::from_environment().and_then(|k| u.bring(k.as_ref(), None));
                     news.with_context(|| format!("{place} has got something new at the forge that cannot be read here at this moment, and without that nobody can tell whether older versions of it would go out openly{ALL_THE_SAME}"))?;
+                    // The forge said so a moment ago. When the old state came all the same, another one has answered in its name (a copy that lags behind), or another
+                    // `cflk` here has just noted what it saw before that.
+                    ensure!(u.memo()?.commit != memo.commit, "{place} has got something new at the forge, and it did not come here; the same push again{ALL_THE_SAME}");
                 }
                 None if memo.head.turn == 0 => {} // it was never sent, so nobody else can have done anything with it
                 None => bail!("the forge has nothing of {place} any more, which is locked, so nobody can tell whether older versions of it would go out openly. `cflk lock {}` puts it back there{ALL_THE_SAME}", word(place)),
@@ -401,27 +427,50 @@ impl To<'_> {
 
     /// See `Here::since`. `words`: what the forge has. For whoever has locked it nothing of it lies open any more. Here it still does: in the old history, and in what somebody was
     /// just working at.
-    fn since(&self, words: &BTreeMap<String, String>) -> Result<Since> {
+    fn since(&self, words: &BTreeMap<String, String>) -> Result<Vec<Far>> {
         let (outer, mut since) = (self.outer, Vec::new());
-        let known = |id: &str| self.here.places().any(|u| u.id == id) || outer.is_over(id);
-        let new: Vec<(&str, &str)> = words
+        for u in self.here.places() {
+            // Somebody else has given it another place. Until `cflk open` it lies where it was here, and both have to stay free. Of its old history the folder itself knows.
+            let memo = u.memo()?;
+            if let (Some(at), false) = (memo.wanted, memo.head.ended) {
+                since.push(Far {
+                    place: outer.place_at(&at)?,
+                    file: u.file,
+                    older: Older::default(),
+                });
+            }
+        }
+        let all = words
             .iter()
             .filter_map(|(name, commit)| Some((name.strip_prefix("refs/heads/cflk/")?, &**commit)))
-            .filter(|(id, _)| is_number(id) && !known(id))
-            .collect();
+            .filter(|(id, _)| is_number(id) && !outer.is_over(id));
+        let (open, new): (Vec<_>, Vec<_>) =
+            all.partition(|(id, _)| self.here.places().any(|u| u.id == *id));
         if new.is_empty() {
             return Ok(since);
         }
-        let heads = keys::from_environment().and_then(|k| outer.store.heads(k.as_ref(), &new));
         let why = || {
             format!("somebody else has locked something in this repository; it cannot be read here at this moment, so nobody can tell whether some of it would go out openly{ALL_THE_SAME}")
         };
-        for h in heads.with_context(why)? {
+        let keys = keys::from_environment().with_context(why)?;
+        let heads = |of: &[(&str, &str)]| outer.store.heads(keys.as_ref(), of).with_context(why);
+        let mut may = false;
+        for h in heads(&new)? {
             match h {
                 Ok(h) if h.ended => {} // an ordinary folder again
-                Ok(h) => since.push((outer.place_at(&h.at)?, h)),
-                // whoever has no right to it is not told where it lies, and is not kept from working either
-                Err(e) if matches!(e.downcast_ref(), Some(KeyError::NoRight(_))) => {}
+                Ok(h) => since.push(Far {
+                    place: outer.place_at(&h.at)?,
+                    file: h.file,
+                    older: h.older,
+                }),
+                // Whoever has no right to it is not told where it lies, and is not kept from working either. But the key server says the same to somebody whose login has run
+                // out. That one it does not open anything for, not even what is open here already, and nothing else tells the two apart.
+                Err(e) if matches!(e.downcast_ref(), Some(KeyError::NoRight(_))) => {
+                    for one in &open {
+                        may = may || heads(&[*one])?.iter().any(|h| h.is_ok());
+                    }
+                    ensure!(may, "somebody else has locked something in this repository, and the key server opens nothing for you at this moment, not even what is open here already: has your login there run out? Until it does, nobody can tell whether some of that would go out openly{ALL_THE_SAME}");
+                }
                 Err(e) => return Err(e.context(why())),
             }
         }
@@ -453,9 +502,8 @@ impl To<'_> {
     /// this the push of the new history would be refused for every file that is in the locked folder too, and always was in both.
     fn not_again(&self, sent: &[Sent], has: &str) -> Result<String> {
         let (outer, here, remote) = (self.outer, &self.here, self.remote);
-        let mut clean = String::new();
         if !here.over.is_empty() {
-            return Ok(clean); // in the history of a locked folder they are right
+            return Ok(String::new()); // in the history of a locked folder they are right
         }
         let (g, mut all) = (&here.git, Vec::new());
         for u in here.units.iter().chain(&here.others) {
@@ -463,10 +511,10 @@ impl To<'_> {
                 all.push((&u.place, Some(u), Old::of(g, u)?));
             }
         }
-        for (place, h) in &here.since {
-            all.push((place, None, Old::here(g, h.older.clone())?));
+        for far in &here.since {
+            all.push((&far.place, None, Old::here(g, far.older.clone())?));
         }
-        for (place, u, old) in all {
+        for (place, u, old) in &all {
             if old.is_in(g, sent.iter().map(|s| &s.id))? {
                 for s in sent {
                     // As long as the forge has it itself, this may go on from there; or it is another one of them. For a branch that is there already only that one counts.
@@ -481,11 +529,13 @@ impl To<'_> {
                     bail!("nothing was pushed: this has the old history in it, in which {place} stands openly, and `cflk lock --older` has taken that out of here. Each branch has to go over to the new one: `git fetch`, then `git reset --keep {remote}/<branch>`, and what was new here once more on top of that (`git cherry-pick <commit>`){ALL_THE_SAME}");
                 }
             }
-            if outer.store.remote().is_ok_and(|forge| forge == remote) {
-                clean += &old.clean();
-            }
         }
-        Ok(clean)
+        // by its name, whatever address that has for a push, or by the address alone
+        let forge = outer.store.remote()?;
+        if remote != forge && self.from()? != forge {
+            return Ok(String::new());
+        }
+        Old::all_clean(g, &all.iter().map(|(.., old)| old).collect::<Vec<_>>())
     }
 }
 
@@ -570,11 +620,8 @@ fn judge(
         let over = |p: &str, file: bool| p == place || (!file && beneath(&place, p));
         if let Some(u) = here.places().find(|u| over(&u.place, u.file)) {
             bad.insert(&n.name, format!("lies in {}, which is locked", u.place));
-        } else if let Some((p, _)) = here.since.iter().find(|(p, h)| over(p, h.file)) {
-            bad.insert(
-                &n.name,
-                format!("lies in {p}, which somebody else has locked; `cflk open` opens that here"),
-            );
+        } else if let Some(why) = here.since.iter().find_map(|far| far.why(&place)) {
+            bad.insert(&n.name, why);
         }
     }
     let mut seen = BTreeMap::new();

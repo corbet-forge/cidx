@@ -460,6 +460,13 @@ fn a_repository_inside_the_folder_is_not_silently_left_out() {
         let index = anna.run("git", &["ls-files", "-s", "law/tool"]);
         assert!(index.starts_with("160000 "), "{lies}: {index}");
     }
+    // and named itself
+    let said = anna.fails("cflk", &["lock", "law/tool"]);
+    let why = "law/tool is a repository of its own";
+    assert!(said.contains(why), "{said}");
+    let index = anna.run("git", &["ls-files", "-s", "law/tool"]);
+    assert!(index.starts_with("160000 ") && !anna.has("law/tool/.git"));
+    assert!(anna.run("cflk", &["status"]).is_empty());
     anna.run("git", &["rm", "-q", "--cached", "law/tool"]);
     anna.run("git", &["commit", "-qm", "no submodule"]);
     // also one without any commit, and one that was noted with git's own means

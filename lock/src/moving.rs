@@ -339,10 +339,13 @@ impl Outer {
             ended |= m.head.ended || m.ending;
         }
         // A pull may have brought the ordinary folder; and what was killed in the middle of that goes on. Not while a `cflk unlock` is at work here: it holds this lock, and
-        // when it saves something, git asks the guard, which comes by here too and would wait for it for ever.
-        if let (true, Ok(_one)) = (ended, self.opening()) {
-            if let Err(e) = self.let_go_ended(false) {
-                eprintln!("cflk: {e:#}");
+        // when it saves something, git asks the guard, which comes by here too and would wait for it for ever. And only when there is something to do: every command comes by here,
+        // and a `cflk open` that starts in the same moment would be told that another one is at work.
+        if ended {
+            if let Ok(_one) = self.opening() {
+                if let Err(e) = self.let_go_ended(false) {
+                    eprintln!("cflk: {e:#}");
+                }
             }
         }
         if !any {

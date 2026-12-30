@@ -1150,11 +1150,20 @@ fn tracked(around: &Around, path: &Path, place: &str) -> Result<Vec<OsString>> {
     // "<mode> <object> <stage>", a tab, and the name
     for l in all.split(|b| *b == 0) {
         let mut parts = l.splitn(2, |b| *b == b'\t');
-        let name = parts.nth(1).and_then(|n| n.strip_prefix(over.as_bytes()));
-        let Some(n) = name.map(os) else { continue };
+        let Some(name) = parts.nth(1) else { continue };
         // A submodule. When it was never fetched here, an empty folder lies there or nothing at all, and its number would go out of the repository without a word.
+        let submodule = |at: &Path| {
+            Ok::<_, anyhow::Error>(l.starts_with(b"160000 ") && guard::pointed_at(at)?.is_none())
+        };
+        ensure!(
+            name != around.inside.as_bytes() || !submodule(path)?,
+            "{place} is a repository of its own"
+        );
+        let Some(n) = name.strip_prefix(over.as_bytes()).map(os) else {
+            continue;
+        };
         let at = path.join(n);
-        if l.starts_with(b"160000 ") && guard::pointed_at(&at)?.is_none() {
+        if submodule(&at)? {
             return Err(foreign(place, &shown(n)));
         }
         if git::lies(&at)? {

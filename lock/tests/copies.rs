@@ -143,6 +143,39 @@ fn a_renaming_reaches_the_other_one_with_its_next_open() {
     ben.run("git", &["commit", "-qm", "a plan"]);
 }
 
+/// Nothing was ever opened in the second one, so there is nothing of `cflk` for it on this computer yet, and somebody else has locked a folder that nobody here has heard of.
+#[test]
+fn a_push_from_one_in_which_nothing_was_ever_opened() {
+    let w = World::new();
+    let (anna, ben, there) = world(&w);
+    anna.write("med/c.txt", "something new\n");
+    anna.run("cflk", &["lock", "med"]);
+    let goes = ["push", "-q", "origin", "HEAD:refs/heads/plan"];
+    // the very first thing there: a commit would have asked `cflk` already
+    there.run("git", &goes);
+    // and it has not taken the lock of a `cflk open`: one that starts in that moment would be refused
+    let mine = ben.repo.join(".git/cflk/worktrees/second");
+    assert!(mine.join("store.lock").exists() && !mine.join("open.lock").exists());
+    for (name, well) in [("plan.txt", true), ("med/mine.txt", false)] {
+        there.write(name, format!("words of mine for {name}\n"));
+        there.run("git", &["add", name]);
+        there.run("git", &["commit", "-qm", name]);
+        if well {
+            there.run("git", &goes);
+            continue;
+        }
+        let no = there.fails("git", &goes);
+        let why = "med/mine.txt lies in med, which somebody else has locked";
+        assert!(no.contains(why), "{no}");
+    }
+    // what it has made for itself there is in nobody's way
+    there.run("cflk", &["status"]);
+    let way = there.repo.to_str().unwrap();
+    ben.run("git", &["worktree", "remove", way]);
+    ben.run("cflk", &["open"]);
+    assert_eq!(ben.read("med/c.txt"), "something new\n");
+}
+
 #[test]
 fn the_guard_knows_what_is_open_in_the_others() {
     let w = World::new();
