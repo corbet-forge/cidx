@@ -18,6 +18,7 @@ pub mod rekey;
 pub mod seal;
 pub mod store;
 pub mod sync;
+pub mod taken;
 pub mod unit;
 
 use std::sync::atomic::{AtomicUsize, Ordering};

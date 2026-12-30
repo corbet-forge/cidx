@@ -9,6 +9,7 @@ For whoever changes the code. What it does for people stands in the [README](REA
 | `src/main.rs` | the commands. Under the name `git-remote-cflk` the same program answers git (`helper.rs`), and git also calls `cflk filter`, `cflk lfs-agent`, `cflk merge-notes` and `cflk hook` |
 | `src/outer.rs` | the ordinary repository: which locked folders are open in it, locking, opening |
 | `src/unit.rs` | one locked folder: its state (`look`), commit, save, laying out its files |
+| `src/taken.rs` | a file is missing: did somebody delete it, or did git take it away? |
 | `src/join.rs`, `src/exchange.rs` | joining what others have saved; many files change places, and a death in the middle is put right |
 | `src/moving.rs` | another name or place |
 | `src/ending.rs` | a locked folder becomes an ordinary one again |
@@ -30,6 +31,7 @@ In the `.git` of the ordinary repository:
 | `cflk/<number>/git/` | the open repository of one locked folder; the file `.git` in the folder points there |
 | `cflk/<number>/memo.json` | what is remembered about it: its place, how far opening or locking has come, the newest state seen |
 | `cflk/<number>/journal.json` | only while files change places: which one lies where, which one comes |
+| `cflk/<number>/whole` | where the repositories around it stood in git's diary (the reflog of HEAD) when nothing was missing here the last time, see `taken.rs` |
 | `cflk/<number>/nowhere/` | always empty: git works in it while the folder itself is gone |
 | `cflk/<number>/notes/` | only until a push has arrived: big files that were sent for it. Which of them are there, the forge is asked (`lfs::arrived`) |
 | `cflk/<number>/rekey/` | only until a new key has arrived: `begun.json` says what the new state will be, `notes/` which big files were sent for it, and in `store/` they lie on their way |

@@ -438,54 +438,6 @@ impl Unit {
         Ok(look)
     }
 
-    /// Files that are missing here and that a repository around it once held open: git may have taken them away as described at `Look::gone`, when
-    /// only a part of the folder was there before the locking. Or somebody deleted them. That cannot be told apart, so it is asked.
-    pub fn taken(&self, outer: &Outer, look: &Look) -> Result<Vec<OsString>> {
-        if look.missing.is_empty() || self.file {
-            return Ok(Vec::new());
-        }
-        let missing: BTreeSet<&OsString> = look.missing.iter().collect();
-        // under every name it had: an older version around it knows the older one
-        let mut once = BTreeSet::new();
-        for place in std::iter::once(&self.place).chain(&self.memo()?.former) {
-            for around in outer.all_around(place, &self.id)? {
-                let over = format!("{}/", around.inside);
-                let g = &around.git;
-                // not `git log`, which a person's settings change: it may leave out the first commit, or put words about signatures between the names
-                // `--full-history`: otherwise it leaves out a whole side branch when joining it has changed nothing here
-                let old = [
-                    "rev-list",
-                    "--all",
-                    "--reflog",
-                    "--full-history",
-                    "--",
-                    &around.inside,
-                ];
-                let old = g.bytes(&old, None)?;
-                let ask = [
-                    "diff-tree",
-                    "--stdin",
-                    "--root",
-                    "-r",
-                    "-m",
-                    "--no-commit-id",
-                    "--name-only",
-                    "--no-renames",
-                    "--diff-filter=A",
-                    "-z",
-                    "--",
-                    &around.inside,
-                ];
-                for n in names(&g.bytes(&ask, Some(&old))?) {
-                    let n = n.as_bytes().strip_prefix(over.as_bytes());
-                    once.extend(n.map(|n| os(n).to_os_string()));
-                }
-            }
-        }
-        let taken = missing.into_iter().filter(|n| once.contains(*n));
-        Ok(taken.cloned().collect())
-    }
-
     /// Whether a single locked file is, byte for byte, what the open branch has.
     fn as_committed(&self, g: &Repo) -> Result<bool> {
         // "<kind> blob <object> <size>\t<name>", with more spaces before a short size
@@ -825,6 +777,7 @@ impl Unit {
             memo.laying == Laying::Over,
             "{place} was not opened completely; `cflk open` goes on with it"
         );
+        self.stand(outer)?; // before the look, see there
         let look = self.look()?;
         for around in outer.all_around(place, &self.id)? {
             if !around.holds()? {
@@ -935,6 +888,7 @@ impl Unit {
     pub fn lay_out(&self, keys: &dyn KeyServer, outer: &Outer, head: Option<&Head>) -> Result<()> {
         no_link_on(&self.top, Path::new(&self.place))?;
         std::fs::create_dir_all(self.tree())?; // first, or `work` leaves alone what broke off in it
+        self.stand(outer)?;
         let _work = self.work(true)?;
         let g = self.open()?;
         if let Some(head) = head {
@@ -973,6 +927,7 @@ impl Unit {
         self.point()?;
         on_disk(&self.tree())?;
         self.change(|m| m.laying = Laying::Over)?;
+        self.all_here(outer)?;
         // The big ones last, and their notes before: whatever is missing then is named, and the next `cflk open` tries again.
         self.fill(keys, None).map(drop)
     }

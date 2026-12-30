@@ -15,12 +15,12 @@ use crate::{
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::File,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 /// The number of a locking that came to nothing.
@@ -38,6 +38,8 @@ pub struct Outer {
     pub store: Arc<Store>,
     /// The locked folder we were started in, if in one.
     pub from: Option<String>,
+    /// The newest lines of git's diary for each repository, from when somebody first asked in this run; see taken.rs.
+    stood: Mutex<BTreeMap<PathBuf, Vec<String>>>,
 }
 
 /// What lies around a place: the ordinary repository, or a locked folder.
@@ -245,6 +247,7 @@ impl Outer {
             git: Repo::bare(git).on(top),
             store: Arc::new(Store::at(&common, &home)),
             from: None,
+            stood: Mutex::default(),
             common,
             home,
         })
@@ -259,9 +262,17 @@ impl Outer {
             git: Repo::bare(&spot.common),
             store: Arc::new(Store::at(&spot.common, &home)),
             from: Some(spot.id),
+            stood: Mutex::default(),
             common: spot.common,
             home,
         })
+    }
+
+    /// What `ask` says about this repository, asked only once in a run.
+    pub fn stood(&self, g: &Repo, ask: impl Fn(&Repo) -> Vec<String>) -> Vec<String> {
+        let mut all = self.stood.lock().unwrap_or_else(PoisonError::into_inner);
+        let line = all.entry(g.dir.clone()).or_insert_with(|| ask(g));
+        line.clone()
     }
 
     /// One after the other: whatever changes which folders are here, where they lie, or the list of the repository around them.
@@ -723,6 +734,7 @@ impl Outer {
     /// Before an interrupted locking goes on: the repository around it may have been switched to another version meanwhile, and then git took files away.
     /// Nobody has deleted them, and what was in here already lies there again after this.
     fn back(&self, keys: &dyn KeyServer, u: &Unit) -> Result<()> {
+        u.stand(self)?;
         let look = u.look()?;
         if look.gone || !u.taken(self, &look)?.is_empty() {
             u.lay_out(keys, self, None)?;
@@ -761,6 +773,8 @@ impl Outer {
         // what is locked in it hangs on it from now on
         self.anchor(true)?;
         drop(one);
+        u.stand(self)?;
+        u.taken(self, &u.look()?)?; // all of it lies here, and that is noted down
         let old = around
             .git
             .out(&["rev-list", "-1", "HEAD", "--", &around.inside]);
@@ -846,6 +860,9 @@ impl Outer {
         let mut opened = 0;
         let mut here = self.units()?;
         here.retain(|u| !stay.contains(&u.id));
+        for u in &here {
+            u.stand(self)?; // before the looks, see there
+        }
         let looks = side_by_side(&here, Unit::look);
         for (u, look) in here.iter().zip(looks) {
             match look.and_then(|l| self.refresh(keys, u, l)) {

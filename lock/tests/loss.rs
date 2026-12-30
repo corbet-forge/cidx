@@ -903,18 +903,22 @@ fn a_part_that_git_took_away_is_not_taken_for_deleted() {
     assert!(said.contains("a.txt is missing here"), "{said}");
     anna.run("cflk", &["open"]);
     assert_eq!(anna.read("law/a.txt"), "one\n");
-    // one that never lay open there goes without a question, the other one with a word
-    std::fs::remove_file(anna.repo.join("law/b.txt")).unwrap();
-    anna.run("cflk", &["save"]);
-    std::fs::remove_file(anna.repo.join("law/a.txt")).unwrap();
-    anna.run("cflk", &["git", "law", "rm", "-q", "--cached", "a.txt"]);
+    // one that never lay open there goes without a question, the other one with a word, as long as it is not clear who did that
     anna.write("law/c.txt", "c\n");
+    anna.run("cflk", &["save"]);
+    anna.run("git", &["checkout", "-q", "HEAD~1"]);
+    anna.run("git", &["checkout", "-q", "-"]);
+    std::fs::remove_file(anna.repo.join("law/b.txt")).unwrap();
+    let said = anna.fails("cflk", &["save"]);
+    assert!(said.contains("a.txt is missing here"), "{said}");
+    anna.run("cflk", &["git", "law", "rm", "-q", "--cached", "a.txt"]);
     anna.run("cflk", &["save"]);
     ben.run("cflk", &["open"]);
     assert!(!ben.has("law/a.txt") && !ben.has("law/b.txt") && ben.has("law/c.txt"));
 }
 
-/// It lay open on a side branch only, and joining that did not take it over. Git leaves such a branch out when it is asked for the history of a file.
+/// It lay open on a side branch only, and joining that did not take it over. Git leaves such a branch out when it is asked for the history of a file. Without the diary
+/// (`src/taken.rs`) the whole history is what is asked.
 #[test]
 fn a_part_that_lay_open_on_a_side_branch_is_asked_about_too() {
     let w = World::new();
@@ -931,6 +935,8 @@ fn a_part_that_lay_open_on_a_side_branch_is_asked_about_too() {
     );
     anna.run("git", &["push", "-q", "origin", "main"]);
     let ben = w.person("ben");
+    std::fs::remove_dir_all(ben.repo.join(".git/logs")).unwrap();
+    ben.run("git", &["config", "core.logAllRefUpdates", "false"]);
     ben.write("law/a.txt", "one\n");
     ben.write("law/b.txt", "two\n");
     ben.run("cflk", &["lock", "law"]);
