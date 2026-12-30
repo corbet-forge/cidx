@@ -21,7 +21,7 @@ path = "src/main.rs"
 age = { version = "0.13", default-features = false }
 age-core = "0.13"
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 hmac = "0.13"
 rand = "0.10"
 rustix = { version = "1", features = ["fs", "process"] }
