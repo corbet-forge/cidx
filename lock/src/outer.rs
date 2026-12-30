@@ -12,7 +12,7 @@ use crate::{
     side_by_side,
     store::{check_place, is_number, random_hex, Head, Store},
     sync::{Again, Want},
-    unit::{about, beneath, foreign, names, os, shown, split, Look, Unit},
+    unit::{about, all_seen, beneath, foreign, names, os, shown, split, Look, Unit},
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
@@ -92,9 +92,13 @@ impl Around {
         Some(ask("merge")?.strip_prefix("refs/heads/")?.into())
     }
 
-    /// Fetches the branch that this one follows, or else all branches of the forge. Never the locked ones: with an archive in them that would take hours.
+    /// Fetches the branch that this one follows, or else all branches of the forge.
     pub fn fetch(&self, forge: &str) -> Result<()> {
-        let one = self.follows(forge).unwrap_or("*".into());
+        self.fetch_only(forge, &self.follows(forge).unwrap_or("*".into()))
+    }
+
+    /// One branch of the forge, or all of them (`*`). Never the locked ones: with an archive in them that would take hours.
+    pub fn fetch_only(&self, forge: &str, one: &str) -> Result<()> {
         let one = format!("+refs/heads/{one}:refs/remotes/{forge}/{one}");
         let locked = "^refs/heads/cflk/*";
         self.git
@@ -102,12 +106,13 @@ impl Around {
             .map(drop)
     }
 
-    /// Whether the forge has the commit that brings the ordinary one there, and it is not joined here yet. Also when that one is gone from there again by now, renamed or locked
-    /// anew: then nothing more comes, and nothing has to be waited for.
+    /// Whether the forge has the commit that brings the ordinary one there. Also when that one is gone from there again by now, renamed or locked anew, and also when it is joined here
+    /// already: then nothing more comes, and nothing has to be waited for.
     ///
-    /// Before that commit there was nothing at that place. An old branch in which somebody had changed something there before it was locked brings nothing back, and with it alone
-    /// the files would go here long before the others come.
-    pub fn comes(&self, forge: &str) -> Result<bool> {
+    /// Before that commit there was nothing at that place, and it is none of those that were known when the folder was unlocked (`before`, see `stands`). Many a branch has brought
+    /// something there before it was locked: a draft that nobody has joined, or the one that somebody has not pulled yet. With these alone the files would go here long before the
+    /// others come.
+    pub fn comes(&self, forge: &str, before: &BTreeSet<String>) -> Result<bool> {
         let git = &self.git;
         let mut from = match self.follows(forge) {
             Some(one) => {
@@ -123,18 +128,34 @@ impl Around {
                 format!("--glob=refs/remotes/{forge}"),
             ],
         };
-        if git.there("HEAD")? {
-            from.push("^HEAD".into());
+        // as far as they are here: one that was never sent only the one has who made it
+        let known = git.objects(&before.iter().map(String::as_str).collect())?;
+        from.extend(known.keys().map(|id| format!("^{id}")));
+        Ok(!self.bring(&from)?.is_empty())
+    }
+
+    /// What this repository has when something in it becomes an ordinary folder again, for `comes` on the computers of the others: all those that have brought something to its place
+    /// until now, in any branch. And the commit that lies open, so that they need not go through all of the history before it.
+    pub fn stands(&self) -> Result<BTreeSet<String>> {
+        let mut all = self.bring(&["--all".into()])?;
+        if self.git.there("HEAD")? {
+            all.insert(self.git.out(&["rev-parse", "HEAD"])?);
         }
+        Ok(all)
+    }
+
+    /// Those of these commits, and of all before them, that have brought something to this place where there was nothing.
+    fn bring(&self, from: &[String]) -> Result<BTreeSet<String>> {
         // All of the history: where it was brought and locked anew on a branch of its own, git would follow only the other side of that, which never had anything there.
         let mut ask = vec!["rev-list", "--full-history"];
         ask.extend(from.iter().map(String::as_str));
         ask.extend(["--", &self.inside]);
-        let commits = git.out(&ask)?;
+        let commits = self.git.out(&ask)?;
         // `-t`: a folder counts as added too, when there was none. `-c`: also by a commit that joins others, when none of those has it.
         let how = ["-c", "-t", "--diff-filter=A"];
-        let new = git.brought(&commits, &how, &[&self.inside])?;
-        Ok(new.contains(&self.inside))
+        let new = self.git.brought(&commits, &how, &[&self.inside])?;
+        let new = new.into_iter().filter(|(_, name)| *name == self.inside);
+        Ok(new.map(|(commit, _)| commit).collect())
     }
 
     /// Takes back a `git add -A` that came after something locked was moved there by hand. Not when its last version has something there too: that is another thing.
@@ -676,6 +697,8 @@ impl Outer {
         let id = begun.map_or_else(|| self.new_number(&place), |u| u.id);
         let around = self.around(&place, &id)?;
         // now, and not after hours of sending
+        let (_, git) = around.called();
+        all_seen(&around.git, &[&around.inside], &git).with_context(|| place.clone())?;
         if around.holds()? {
             around.let_go(true).with_context(|| place.clone())?;
         }
@@ -965,10 +988,13 @@ impl Outer {
         }
 
         let here = self.units()?;
-        let new: Vec<_> = at_forge
-            .iter()
-            .filter(|(id, _)| !here.iter().any(|u| u.id == **id) && !self.is_over(id))
-            .collect();
+        let new = at_forge.iter().map(|(id, c)| (id.as_str(), c.as_str()));
+        let new = new.filter(|(id, _)| !here.iter().any(|u| u.id == *id) && !self.is_over(id));
+        let all: Vec<_> = new.collect();
+        let new = self.store.locked(all.clone())?;
+        for (id, _) in all.iter().filter(|one| !new.contains(one)) {
+            eprintln!("cflk: cflk/{id} is an ordinary branch, nothing is locked in it");
+        }
         let heads = side_by_side(&new, |(id, commit)| self.store.head(keys, id, commit));
         let (mut found, mut closed) = (Vec::new(), 0);
         for ((id, commit), head) in new.into_iter().zip(heads) {
@@ -976,7 +1002,7 @@ impl Outer {
                 // an ordinary folder again since before this computer knew it; noted, so that it is not asked for each time
                 Ok(h) if h.ended => {
                     let mut memo = Memo::new(self.way_here(), h.at.clone(), h);
-                    (memo.commit, memo.over) = (commit.clone(), true);
+                    (memo.commit, memo.over) = (commit.to_string(), true);
                     let at = self.home.join(id);
                     std::fs::create_dir_all(&at)?;
                     memo.write(&at)?;

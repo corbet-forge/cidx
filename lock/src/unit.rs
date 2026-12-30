@@ -97,6 +97,29 @@ impl Look {
     }
 }
 
+/// The files (at these places; none: all) of which git says nothing, whether they were changed or are missing here, because somebody has told it so: `git update-index --assume-unchanged`
+/// or `--skip-worktree`, and a clone that leaves some of them out (`git sparse-checkout`).
+pub fn unseen(g: &Repo, places: &[&str]) -> Result<BTreeSet<OsString>> {
+    let ask = [&["ls-files", "-v", "-z", "--"], places].concat();
+    let all = names(&g.bytes(&ask, None)?);
+    // "H <name>"; S when it is left out here, and a small letter when it counts as unchanged
+    let all = all.iter().map(|l| l.as_bytes().split_at(2));
+    let told = all.filter(|(what, _)| what[0] == b'S' || what[0].is_ascii_lowercase());
+    Ok(told.map(|(_, name)| os(name).to_os_string()).collect())
+}
+
+/// Refuses while there is such a file. Locking and unlocking hand over what lies here, for everybody. What is left out on this computer would stay in the open repository after the one, and
+/// be deleted for all after the other; and a change that somebody wanted to keep to himself would go to all of them. `git`: how a person calls it there.
+pub fn all_seen(g: &Repo, places: &[&str], git: &str) -> Result<()> {
+    match unseen(g, places)?.first() {
+        None => Ok(()),
+        Some(n) => {
+            let n = shown(n);
+            bail!("git was told to say nothing about {n}, not even when it was changed or is missing here. First end that, then the same command again: `{git} sparse-checkout disable` when this clone leaves files out, otherwise `{git} update-index --no-skip-worktree {n}` and `{git} update-index --no-assume-unchanged {n}`")
+        }
+    }
+}
+
 impl Unit {
     pub fn memo(&self) -> Result<Memo> {
         Memo::read(&self.at)?.with_context(|| format!("{} has no memo", self.at.display()))

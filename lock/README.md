@@ -73,7 +73,7 @@ The ignore list keeps a locked folder out of the repository around it. But a loc
 
 Whoever means it switches it off for this one command: `git -c hook.cflk-commit.enabled=false commit …`, `git -c hook.cflk-push.enabled=false push …`. Not with `--no-verify`: before a push that switches off git-lfs too, and the big files stay on this computer. Without `cflk` in the `PATH` git refuses every commit there.
 
-Before each `git push` it asks the forge what that has, and for the newest state of everything locked: somebody may have locked another folder since, given one another place, or taken older versions out of the history, and `git pull origin main` says nothing about that. That is one question, about half a second. No answer, no way to read the newest state (the key server does not answer, your login there has run out, or the right was taken away), a locked folder that the forge has lost: then nothing goes out. `cflk save` does not need that question.
+Before each `git push` it asks the forge what that has, and for the newest state of everything locked: somebody may have locked another folder since, given one another place, or taken older versions out of the history, and `git pull origin main` says nothing about that. That is one question, about half a second. No answer within a minute, no way to read the newest state (the key server does not answer, your login there has run out, or the right was taken away), a locked folder that the forge has lost: then nothing goes out. `cflk save` does not need that question.
 
 **For a whole computer.** These hooks stand in the settings of the clones in which something locked was opened. Whoever has just cloned a repository has none, and does not see either that something in it is locked: there is no such folder, and what is written at its place would go out openly. With these two settings the guard looks at every push on the computer:
 
@@ -90,7 +90,7 @@ It is there against accidents, not against a person who wants to, and it has lim
 - Only git itself asks, from 2.54 on. A program with a git of its own (some editors have one) may not.
 - `git stash -u` and `git stash -a` do not ask either. What they take lies openly in the repository on this computer until the stash is dropped, and `-a` takes single locked files too, as it takes all ignored ones.
 - What the other side has already may go there again, only not at the place of something locked.
-- Without the setting for the whole computer it looks only in a clone in which something locked is open, or was. In any other one nothing holds back an old history, or a new file at the place of something locked. With it, a clone still knows nothing of a repository that it has never fetched from. And whoever has no right to a folder is not told what lies in it, so not held back either. The key server says the same to somebody whose login has run out: where nothing is open yet, nobody can tell the two apart.
+- Without the setting for the whole computer it looks only in a clone in which something locked is open, or was. In any other one nothing holds back an old history, or a new file at the place of something locked. With it, a clone still knows nothing of a repository that it has never fetched from. And whoever has no right to a folder is not told what lies in it, so not held back either. The key server says the same to somebody whose login has run out: where nothing is locked yet, nobody can tell the two apart.
 - A refused push also ends the `git push` that it belongs to (the shell says `Terminated`, or the exit code is 143), because git would go on to git-lfs, and that would send the big files all the same. This works on Linux only.
 
 ## The emergency key
@@ -144,6 +144,7 @@ A change adds a small block. Blocks grow like the digits of a number: a new one 
 - An archive takes its time over a slow line. From the first moment on the folder is hidden from the repository around it and guarded, and `cflk status` shows that it is not locked completely yet. When the way breaks off, the same command goes on from there. Until the end git-lfs needs room for a second copy of every big file; opening needs none.
 - Only branches and tags are kept, and only what is on a branch is saved.
 - What was noted for the next commit (`git add`) would be lost when the repository around it lets go of the folder, if the file has changed since then or is gone. `cflk lock` begins nothing then and names the file.
+- `cflk lock` begins nothing either, nor does `cflk unlock`, while git was told to say nothing about a file in there (`git sparse-checkout`, `git update-index --assume-unchanged` or `--skip-worktree`), and it names the file. What is left out on this computer would stay open after the one, and be missing for everybody after the other.
 - Beside a single locked file, the names under which editors keep copies of it (`report.bak`, `report~`, `.report.*` and the like) are hidden from the repository around it too, also when something else has such a name.
 
 ## Older versions

@@ -33,15 +33,19 @@ use std::{
 pub struct Old {
     first: BTreeSet<String>,
     instead: BTreeSet<String>,
+    /// Where it stood openly. None once it is an ordinary folder again: then something lies at that place that everybody may see.
+    places: BTreeSet<String>,
 }
 
 impl Old {
     pub fn of(g: &Repo, u: &Unit) -> Result<Old> {
         let memo = u.memo()?;
-        Old::here(g, memo.older.unwrap_or(memo.head.older))
+        let older = memo.older.unwrap_or(memo.head.older);
+        Old::here(g, older, memo.head.ended)
     }
 
-    pub fn here(g: &Repo, older: Older) -> Result<Old> {
+    /// `ended`: it is an ordinary folder again.
+    pub fn here(g: &Repo, older: Older, ended: bool) -> Result<Old> {
         // what git has cleared away by now, nothing here can hold any more
         let all = older.first.iter().chain(&older.instead);
         let there = g.objects(&all.map(String::as_str).collect())?;
@@ -52,7 +56,13 @@ impl Old {
         Ok(Old {
             first: there(older.first),
             instead: there(older.instead),
+            places: older.places.into_iter().filter(|_| !ended).collect(),
         })
+    }
+
+    /// Of what came in its place only these count from now on.
+    pub fn only(&mut self, clean: &BTreeSet<String>) {
+        self.instead.retain(|id| clean.contains(id));
     }
 
     /// What came in its place at the forge, as "^<commit>": to be left out.
@@ -60,26 +70,40 @@ impl Old {
         self.instead.iter().map(|id| format!("^{id}\n")).collect()
     }
 
-    /// The same for all folders of a repository. What came in the place of the old history of one of them may hold another one openly: that one went out later, and the
-    /// head of the first does not say so at the forge before somebody saves it again. Such a commit is as old as any other for the second one, and does not count here.
+    /// What came in the place of the old history of these folders, of all in a repository, as far as it brings none of them back. `has`: what the other side has, as "^<commit>".
     ///
-    /// Git 2.56 only leaves out what lies in the commits right beside the ones that are pushed, and those would be found by `is_in` alone. But all that its manual says is
-    /// that whatever the other side has may be missing, and then the second folder would go out without a word.
-    pub fn all_clean(g: &Repo, all: &[&Old]) -> Result<String> {
-        let mut new: BTreeSet<&String> = all.iter().flat_map(|o| &o.instead).collect();
-        for o in all {
-            // one question for all of them; which one it is only when there is one
-            if o.is_in(g, new.iter().copied())? {
-                let mut left = BTreeSet::new();
-                for id in new {
-                    if !o.is_in(g, [id])? {
-                        left.insert(id);
-                    }
+    /// It may hold one of them openly all the same. When a second folder goes out later, the head of the first does not say so at the forge before somebody saves that one again. And two
+    /// people can take something out at the same time, two folders or two names of the same one: each of them starts from the old history, and neither knows what the other one has
+    /// taken out. Such a commit is as old as any other, and does not count here.
+    pub fn all_clean(g: &Repo, all: &[&Old], has: &str) -> Result<BTreeSet<String>> {
+        let mut clean: BTreeSet<&String> = all.iter().flat_map(|o| &o.instead).collect();
+        let places = all.iter().flat_map(|o| &o.places).map(String::as_str);
+        let mut places: BTreeSet<&str> = places.collect();
+        // By the numbers of the first commits that held a folder. And by its places: after something else was taken out before them these commits got other numbers, and nobody has
+        // written those down.
+        let brings = |ids: &BTreeSet<&String>, places: &BTreeSet<&str>| -> Result<bool> {
+            let ask: String = ids.iter().map(|id| format!("{id}\n")).collect();
+            let ask = ask + has;
+            let new = g.out_in(&["rev-list", "--stdin"], ask.as_bytes())?;
+            let old = |id| all.iter().any(|o| o.first.contains(id));
+            Ok(new.lines().any(old) || ever_there(g, &ask, places)?)
+        };
+        // one question for all of them; which one it is only when there is one
+        if !clean.is_empty() && brings(&clean, &places)? {
+            // What still stands openly in the history that the other side has is not brought back. Everybody goes on with that, also whoever has just taken something else out of it.
+            let there = has.replace('^', "");
+            for p in places.clone() {
+                if ever_there(g, &there, &[p].into())? {
+                    places.remove(p);
                 }
-                new = left;
+            }
+            for id in clean.clone() {
+                if brings(&[id].into(), &places)? {
+                    clean.remove(id);
+                }
             }
         }
-        Ok(new.iter().map(|id| format!("^{id}\n")).collect())
+        Ok(clean.into_iter().cloned().collect())
     }
 
     /// Whether one of these commits has the old history before it. It looks only at what is new since that was taken out, so that this costs nothing in a repository
@@ -100,6 +124,17 @@ impl Old {
             .lines()
             .any(|l| self.first.contains(l) || self.instead.contains(l)))
     }
+}
+
+/// Whether something ever lay at one of these places, in these commits or before them (one in each line; "^<commit>": not that one, and nothing before it).
+fn ever_there(g: &Repo, commits: &str, places: &BTreeSet<&str>) -> Result<bool> {
+    if places.is_empty() {
+        return Ok(false);
+    }
+    // all of the history: where it came and went on a branch of its own, git would follow only the other side of that
+    let mut ask = vec!["rev-list", "-1", "--full-history", "--stdin", "--"];
+    ask.extend(places);
+    Ok(!g.out_in(&ask, commits.as_bytes())?.is_empty())
 }
 
 /// What `cflk lock --older` is to do.
@@ -1166,12 +1201,20 @@ impl Outer {
         let why = format!("cflk: back to before the older versions of {place} were locked");
         g.feed(&["update-ref", "-m", &why, "--stdin"], lines.as_bytes())?;
         between();
-        // nobody's guard shall look for a history that counts again
-        let ask: String = kept.before.values().map(|id| format!("{id}\n")).collect();
-        let all = self.git.out_in(&["rev-list", "--stdin"], ask.as_bytes())?;
-        let all: HashSet<&str> = all.lines().collect();
-        u.change(|m| {
-            let mut older = m.older.take().unwrap_or(m.head.older.clone());
+        // Nobody's guard shall look for a history that counts again. Unless somebody else has taken another name of it out of the same history at the same time: what this computer
+        // had made still holds that one, and it stays out for everybody.
+        let memo = u.memo()?;
+        let mut older = memo.older.unwrap_or(memo.head.older);
+        let tips = |of: &BTreeMap<String, String>| -> String {
+            of.values().map(|id| format!("{id}\n")).collect()
+        };
+        let places = older.places.iter().map(String::as_str).collect();
+        if ever_there(&self.git, &tips(&kept.after), &places)? {
+            eprintln!("cflk: somebody else has taken another part of the old history out in the meantime, so nothing goes on from it any more: `git fetch`, and each branch over to theirs (`git reset --keep {}/<branch>`)", self.store.remote()?);
+        } else {
+            let ask = tips(&kept.before);
+            let all = self.git.out_in(&["rev-list", "--stdin"], ask.as_bytes())?;
+            let all: HashSet<&str> = all.lines().collect();
             older.first.retain(|id| !all.contains(id.as_str()));
             older.instead = match older.is_none() {
                 true => BTreeSet::new(),
@@ -1180,8 +1223,8 @@ impl Outer {
             if older.is_none() {
                 older.places.clear();
             }
-            m.older = Some(older).filter(|o| *o != m.head.older);
-        })?;
+            u.change(|m| m.older = Some(older).filter(|o| *o != m.head.older))?;
+        }
         between();
         self.forget(&u.id, &kept)?;
         drop(one);
@@ -1701,12 +1744,43 @@ mod tests {
         let old = |first: &String, instead: &String| Old {
             first: [first.clone()].into(),
             instead: [instead.clone()].into(),
+            places: BTreeSet::new(),
         };
         let (law, tax) = (old(&both, &more), old(&tax, &none));
-        assert_eq!(Old::all_clean(&g, &[&law]).unwrap(), format!("^{more}\n"));
+        let clean = |all: &[&Old], has: &str| Old::all_clean(&g, all, has).unwrap();
+        assert_eq!(clean(&[&law], ""), [more.clone()].into());
         for all in [[&law, &tax], [&tax, &law]] {
-            assert_eq!(Old::all_clean(&g, &all).unwrap(), format!("^{none}\n"));
+            assert_eq!(clean(&all, ""), [none.clone()].into());
+            // what the other side has is open there already
+            let has = format!("^{more}\n");
+            assert_eq!(clean(&all, &has), [more.clone(), none.clone()].into());
         }
+
+        // Somebody else has taken something out before it, so the commits that hold it have other numbers now, and nobody has written those down. Also when it came and went on a
+        // side that was joined later.
+        let text = g.out_in(&["hash-object", "-w", "--stdin"], b"one\n");
+        let there = format!("100644 blob {}\tlaw\n", text.unwrap().trim());
+        let open = g.out_in(&["mktree"], there.as_bytes()).unwrap();
+        let came = ["commit-tree", open.trim(), "-p", &first];
+        let came = g.out_in(&came, b"law").unwrap().trim().to_string();
+        let gone = commit(&[&came], "law is gone again");
+        let joined = commit(&[&none, &gone], "both");
+        let law = |ended| {
+            let older = Older {
+                first: [both.clone()].into(),
+                instead: [joined.clone()].into(),
+                places: ["law".into()].into(),
+            };
+            Old::here(&g, older, ended).unwrap()
+        };
+        // once it is an ordinary folder again, everybody may see what lies there
+        assert_eq!(clean(&[&law(true)], ""), [joined.clone()].into());
+        let law = law(false);
+        assert_eq!(clean(&[&law], ""), BTreeSet::new());
+        assert_eq!(clean(&[&law, &tax], ""), [none.clone()].into());
+        // as long as the other side has it openly itself, that is not brought back by anything
+        let has = format!("^{gone}\n");
+        assert_eq!(clean(&[&law], &has), [joined].into());
     }
 
     #[test]

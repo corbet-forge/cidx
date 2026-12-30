@@ -480,8 +480,8 @@ impl Unit {
             .then_some(said))
     }
 
-    /// The last state of a folder that is an ordinary one from now on. False: somebody was faster, and theirs has to be taken in first.
-    pub fn end_for_all(&self, keys: &dyn KeyServer) -> Result<bool> {
+    /// The last state of a folder that is an ordinary one from now on. `before`: see `Head`. False: somebody was faster, and theirs has to be taken in first.
+    pub fn end_for_all(&self, keys: &dyn KeyServer, before: BTreeSet<String>) -> Result<bool> {
         let _one = self.alone()?;
         self.store.make()?;
         let known = match self.last()? {
@@ -489,7 +489,7 @@ impl Unit {
             None => self.bring_in(keys, None)?,
         };
         let (commit, mut head) = known.context("the forge has nothing of it")?;
-        (head.v, head.ended) = (2, true);
+        (head.v, head.ended, head.before) = (2, true, before);
         self.send(
             keys,
             head,

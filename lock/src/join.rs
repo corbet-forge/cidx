@@ -15,7 +15,7 @@ use crate::{
     lfs,
     outer::Outer,
     place::{between, Mark},
-    unit::{beneath, list, names, os, shown, Rule, Unit},
+    unit::{beneath, list, names, os, shown, unseen, Rule, Unit},
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -450,15 +450,9 @@ impl Unit {
 
         // What git takes for changed, or does not know, may still be one of the two versions: the new one when somebody has put the same file here, and the old
         // one when a new rule for big files counts for it. And of some git says nothing, whatever is in them (`git update-index --skip-worktree`).
-        let modes = modes(g)?;
-        let said = names(&g.bytes(&["ls-files", "-v", "-z"], None)?); // "H <name>", and another letter when there is something special about it
-        let special = said.iter().map(|l| l.as_bytes().split_at(2));
-        let special = special.filter(|(what, _)| *what != b"H ");
-        let special: BTreeSet<&OsStr> = special.map(|(_, name)| os(name)).collect();
+        let (modes, unseen) = (modes(g)?, unseen(g, &[])?);
         let doubtful = |c: &&mut Change| {
-            let sure = c.old.is_some()
-                && !written.contains(&c.name)
-                && !special.contains(c.name.as_os_str());
+            let sure = c.old.is_some() && !written.contains(&c.name) && !unseen.contains(&c.name);
             !c.done && c.here.is_some() && !sure
         };
         let mut doubtful: Vec<&mut Change> = all.iter_mut().filter(doubtful).collect();

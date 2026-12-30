@@ -355,9 +355,14 @@ impl Repo {
         }
     }
 
-    /// The names of what these commits (one in each line) have changed at these places, each compared with the one before it. The first one of all has nothing before it, so all of
-    /// it is new. `how`: which changes count, and what is done with a commit that joins others.
-    pub fn brought(&self, commits: &str, how: &[&str], places: &[&str]) -> Result<Vec<String>> {
+    /// What these commits (one in each line) have changed at these places, each compared with the one before it: the commit and the name. The first one of all has nothing before it, so
+    /// all of it is new. `how`: which changes count, and what is done with a commit that joins others.
+    pub fn brought(
+        &self,
+        commits: &str,
+        how: &[&str],
+        places: &[&str],
+    ) -> Result<Vec<(String, String)>> {
         if commits.is_empty() {
             return Ok(vec![]);
         }
@@ -368,7 +373,6 @@ impl Repo {
             "-r",
             "-z",
             "--name-only",
-            "--no-commit-id",
             "--no-renames",
         ];
         // without an end of line the last commit is left out
@@ -376,7 +380,16 @@ impl Repo {
             &[&ask[..], how, &["--"], places].concat(),
             Some(format!("{commits}\n").as_bytes()),
         )?;
-        Ok(split(&said))
+        // the commit, and after it the names
+        let (all, mut commit) = (BTreeSet::from_iter(commits.lines()), String::new());
+        let mut out = Vec::new();
+        for w in split(&said) {
+            match all.contains(w.as_str()) {
+                true => commit = w,
+                false => out.push((commit.clone(), w)),
+            }
+        }
+        Ok(out)
     }
 
     /// Which of these objects it has: kind and size.

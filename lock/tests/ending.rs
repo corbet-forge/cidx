@@ -858,3 +858,142 @@ fn big_files_that_were_left_out_are_fetched_first() {
     carl.run("cflk", &["unlock", "law"]);
     assert!(size(&carl) > 1_000_000);
 }
+
+/// Git was told not to look at a file (`git update-index --assume-unchanged`, or a clone that leaves out files), so it says nothing when somebody changes it. That is no saved one: it
+/// stays, and with the same command here too it gets into the ordinary folder.
+#[test]
+fn a_change_that_git_was_told_not_to_see_stays() {
+    for mark in ["--assume-unchanged", "--skip-worktree"] {
+        let w = World::new();
+        let (anna, ben) = world(&w);
+        ben.run("cflk", &["git", "law", "update-index", mark, "a.txt"]);
+        // one that is left out here is no loss
+        let gone = ["git", "law", "update-index", "--skip-worktree", "run.sh"];
+        ben.run("cflk", &gone);
+        std::fs::remove_file(ben.repo.join("law/run.sh")).unwrap();
+        ben.write("law/a.txt", "only on this computer\n");
+        anna.run("cflk", &["unlock", "law"]);
+        send(&anna);
+        let said = ben.run("cflk", &["open"]);
+        assert_eq!(ben.read("law/a.txt"), "only on this computer\n", "{said}");
+        assert!(ben.has("law/.git"), "{mark}: {said}");
+        let said = ben.run("cflk", &["status"]);
+        assert!(said.contains("The same command here too"), "{mark}: {said}");
+        // as it says; but everybody would get what he keeps to himself, and lose what is left out here
+        for (name, see) in [("a.txt", mark), ("run.sh", "--skip-worktree")] {
+            let no = ben.fails("cflk", &["unlock", "law"]);
+            let told = format!("git was told to say nothing about {name}");
+            assert!(no.contains(&told), "{mark}: {no}");
+            let see = see.replacen("--", "--no-", 1);
+            ben.run("cflk", &["git", "law", "update-index", &see, name]);
+        }
+        ben.run("cflk", &["git", "law", "restore", "run.sh"]);
+        ben.run("cflk", &["unlock", "law"]);
+        let now = ben.run("git", &["show", ":law/a.txt"]);
+        assert_eq!(now, "only on this computer\n", "{mark}");
+        assert_eq!(ben.read("law/run.sh"), "#!/bin/sh\n");
+    }
+}
+
+/// The same the other way round: a clone that leaves out files, and a change that somebody keeps to himself.
+#[test]
+fn what_git_was_told_not_to_see_is_said_before_locking() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    for name in ["law/a.txt", "law/deep/b.txt", "tax/1.txt"] {
+        anna.write(name, "one\n");
+    }
+    anna.run("git", &["add", "-A"]);
+    anna.run("git", &["commit", "-qm", "three"]);
+    let some = ["sparse-checkout", "set", "--no-cone", "/*", "!/law/deep/"];
+    anna.run("git", &some);
+    assert!(!anna.has("law/deep"));
+    let mine = ["update-index", "--assume-unchanged", "tax/1.txt"];
+    anna.run("git", &mine);
+    anna.write("tax/1.txt", "only for me\n");
+    let before = anna.run("git", &["ls-files", "-s"]);
+    for (place, name) in [("law", "law/deep/b.txt"), ("tax", "tax/1.txt")] {
+        let no = anna.fails("cflk", &["lock", place]);
+        let told = format!("git was told to say nothing about {name}");
+        assert!(no.contains(&told), "{no}");
+        assert!(!anna.has(&format!("{place}/.git")));
+    }
+    assert_eq!(anna.run("git", &["ls-files", "-s"]), before);
+    // as it says
+    anna.run("git", &["sparse-checkout", "disable"]);
+    let see = ["update-index", "--no-assume-unchanged", "tax/1.txt"];
+    anna.run("git", &see);
+    for place in ["law", "tax"] {
+        anna.run("cflk", &["lock", place]);
+    }
+    let ben = w.person("ben");
+    ben.run("cflk", &["open"]);
+    assert_eq!(ben.read("law/deep/b.txt"), "one\n");
+    assert_eq!(ben.read("tax/1.txt"), "only for me\n");
+}
+
+/// What the forge had of the place before it was locked does not bring the ordinary folder. Not a draft that was never joined and in which somebody had made the folder by himself, nor
+/// the commit that made it first, when somebody has only not pulled that one yet.
+#[test]
+fn what_was_there_before_the_locking_brings_nothing() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    let [ben, cleo] = ["ben", "cleo"].map(|n| w.person(n));
+    let commit = |p: &Person, name: &str, text: &str| {
+        p.write(name, text);
+        p.run("git", &["add", "-A"]);
+        p.run("git", &["commit", "-qm", text.trim()]);
+        p.run("git", &["push", "-q", "origin", "HEAD"]);
+    };
+    // whoever unlocks it later has never heard of this one
+    cleo.run("git", &["switch", "-qc", "draft"]);
+    commit(&cleo, "law/a.txt", "a draft\n");
+    commit(&anna, "law/a.txt", "one\n");
+    anna.run("cflk", &["lock", "law"]);
+    commit(&anna, "README.md", "law is locked\n");
+    // one is on a branch that follows none, the other one has not pulled yet
+    let own = ["switch", "-q", "--no-track", "-c", "own", "origin/main"];
+    cleo.run("git", &["fetch", "-q"]);
+    cleo.run("git", &own);
+    for p in [&ben, &cleo] {
+        p.run("cflk", &["open"]);
+    }
+    assert!(!ben.run("git", &["log", "--oneline"]).contains("locked"));
+    anna.run("cflk", &["unlock", "law"]);
+    for p in [&ben, &cleo] {
+        let said = p.run("cflk", &["open"]);
+        assert!(
+            p.has("law/a.txt") && p.has("law/.git"),
+            "{}: {said}",
+            p.name
+        );
+    }
+    send(&anna);
+    for p in [&ben, &cleo] {
+        let said = p.run("cflk", &["open"]);
+        assert!(said.contains("its files come with the next"), "{said}");
+        p.run("git", &["merge", "-q", "--ff-only", "origin/main"]);
+        assert_eq!(p.read("law/a.txt"), "one\n");
+    }
+}
+
+/// It was unlocked and locked anew, and somebody has pulled both before he says `cflk open`. The ordinary one came and went for him without a file of it ever lying here.
+#[test]
+fn both_came_with_one_pull() {
+    let w = World::new();
+    let (anna, ben) = world(&w);
+    let first = anna.id("law");
+    anna.run("git", &["push", "-q", "origin", "HEAD"]);
+    ben.run("git", &["pull", "-q"]);
+    anna.run("cflk", &["unlock", "law"]);
+    send(&anna);
+    anna.run("cflk", &["lock", "law"]);
+    send(&anna);
+    ben.run("git", &["pull", "-q"]);
+    let said = ben.run("cflk", &["open"]);
+    assert!(said.contains("law is an ordinary one again"), "{said}");
+    assert!(ben.id("law") == anna.id("law") && ben.id("law") != first);
+    assert_eq!(ben.read("law/a.txt"), "one\n");
+}

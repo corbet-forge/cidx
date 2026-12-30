@@ -344,6 +344,12 @@ impl To<'_> {
         if self.outer.from.is_some() {
             return Ok(false); // in a locked folder all of it is known
         }
+        // What was open here and is an ordinary folder again. Its versions from before that were taken out of the history stay out, and `git` need not have heard anything of all that.
+        for u in self.outer.ended()? {
+            if !u.memo()?.head.older.is_none() {
+                return Ok(true);
+            }
+        }
         let remotes = store.remotes()?;
         // Whoever works with a fork has the forge under another name, and `origin` may know of nothing. So the one that has something locked is the forge, and first of all the one
         // that this goes to. Unless somebody has said which one it is (`git config cflk.remote`): then no other counts.
@@ -420,6 +426,9 @@ impl To<'_> {
         let mut g = self.here.git.clone();
         g.set
             .extend(["http.lowSpeedLimit=1", "http.lowSpeedTime=60"]);
+        if let Some(ssh) = ssh_that_gives_up(&g)? {
+            g.env.push(("GIT_SSH_COMMAND".into(), ssh.into()));
+        }
         // not `Repo::out`: that names the address when it fails, and there may be a password in it
         let o = g.cmd(args).stdin(Stdio::null()).output()?;
         ensure!(
@@ -533,19 +542,24 @@ impl To<'_> {
             .iter()
             .filter_map(|(name, commit)| Some((name.strip_prefix("refs/heads/cflk/")?, &**commit)))
             .filter(|(id, _)| is_number(id) && !outer.is_over(id));
-        let (open, new): (Vec<_>, Vec<_>) =
-            all.partition(|(id, _)| self.here.places().any(|u| u.id == *id));
+        let new: Vec<_> = all
+            .filter(|(id, _)| !self.here.places().any(|u| u.id == *id))
+            .collect();
         if new.is_empty() {
             return Ok(since);
         }
         let why = || {
             format!("somebody else has locked something in this repository; it cannot be read here at this moment, so nobody can tell whether some of it would go out openly{ALL_THE_SAME}")
         };
+        let new = outer.store.locked(new).with_context(why)?;
+        if new.is_empty() {
+            return Ok(since);
+        }
         let keys = keys::from_environment().with_context(why)?;
         let heads = |of: &[(&str, &str)]| outer.store.heads(keys.as_ref(), of).with_context(why);
         // Whoever has no right to one is not told where it lies, and is not kept from working either. But the key server says the same to somebody whose login has run out. That one
-        // it does not open anything for, not even what is open here already, and nothing else tells the two apart. When it does open that, the login may have been renewed just then:
-        // so the refused ones are asked for once more, and only the second time it counts. Where nothing is open yet nobody can tell.
+        // it does not open anything for, not even what is locked here already or on its way to the forge, and nothing else tells the two apart. When it does open that, the login may
+        // have been renewed just then: so the refused ones are asked for once more, and only the second time it counts. Where nothing is locked here nobody can tell.
         let (mut ask, mut may) = (new, false);
         while !ask.is_empty() {
             let mut refused = Vec::new();
@@ -563,11 +577,11 @@ impl To<'_> {
                     Err(e) => return Err(e.context(why())),
                 }
             }
-            if may || refused.is_empty() || open.is_empty() {
+            if may || refused.is_empty() || self.here.nothing() {
                 break;
             }
-            for one in &open {
-                may = may || heads(&[*one])?.iter().any(|h| h.is_ok());
+            for u in self.here.places() {
+                may = may || keys::lets_open(keys.as_ref(), &u.id).with_context(why)?;
             }
             ensure!(may, "somebody else has locked something in this repository, and the key server opens nothing for you at this moment, not even what is open here already: has your login there run out? Until it does, nobody can tell whether some of that would go out openly{ALL_THE_SAME}");
             ask = refused;
@@ -597,7 +611,7 @@ impl To<'_> {
     /// newest state. As long as the forge has the old history itself, everybody can go on with it.
     ///
     /// Gives what came in the place of commits that the forge has, as "^<commit>": all of that was open there already under the same names, so nothing in it is new. Without
-    /// this the push of the new history would be refused for every file that is in the locked folder too, and always was in both.
+    /// this the push of the new history would be refused for every file that is in the locked folder too, and always was in both. Only as far as it is clean, see `Old::all_clean`.
     fn not_again(&self, sent: &[Sent], has: &str) -> Result<String> {
         let (outer, here, remote) = (self.outer, &self.here, self.remote);
         if !here.over.is_empty() {
@@ -610,7 +624,12 @@ impl To<'_> {
             all.push((&u.place, Some(u), Old::of(g, u)?));
         }
         for far in &here.since {
-            all.push((&far.place, None, Old::here(g, far.older.clone())?));
+            let old = Old::here(g, far.older.clone(), far.ended)?;
+            all.push((&far.place, None, old));
+        }
+        let clean = Old::all_clean(g, &all.iter().map(|(.., old)| old).collect::<Vec<_>>(), has)?;
+        for (.., old) in &mut all {
+            old.only(&clean);
         }
         for (place, u, old) in &all {
             if old.is_in(g, sent.iter().map(|s| &s.id))? {
@@ -633,8 +652,28 @@ impl To<'_> {
         if remote != forge && self.from()? != forge {
             return Ok(String::new());
         }
-        Old::all_clean(g, &all.iter().map(|(.., old)| old).collect::<Vec<_>>())
+        Ok(clean.iter().map(|id| format!("^{id}\n")).collect())
     }
+}
+
+/// How git shall call `ssh` so that this does not wait for ever for somebody who says nothing: as this person has it, and with an end to the waiting. What they have set themselves in that
+/// command counts before ours. None: another program, which would not understand these words.
+fn ssh_that_gives_up(g: &Repo) -> Result<Option<String>> {
+    // in the order in which git asks for it
+    let set = match std::env::var("GIT_SSH_COMMAND") {
+        Ok(c) => Some(c),
+        Err(_) => g.get("core.sshCommand")?,
+    };
+    let ssh = match set {
+        Some(c) => c,
+        None if std::env::var_os("GIT_SSH").is_some() => return Ok(None),
+        None => "ssh".into(),
+    };
+    let program = ssh.split_whitespace().next().unwrap_or_default();
+    let known = program.rsplit('/').next() == Some("ssh");
+    // until it is connected, and then for as long as nothing comes back
+    let ends = "-o ConnectTimeout=60 -o ServerAliveInterval=15 -o ServerAliveCountMax=4";
+    Ok(known.then(|| format!("{ssh} {ends}")))
 }
 
 /// What this computer remembers of a remote (`*`: of all of them), as "^<commit>". It is as old as the last `git fetch`.
@@ -674,11 +713,17 @@ fn at_the_places(here: &Here, revs: &str) -> Result<Vec<String>> {
     if places.is_empty() {
         return Ok(vec![]);
     }
-    let ask = [&["rev-list", "--stdin", "--"], &places[..]].concat();
+    // All of the history: what somebody has brought there on a branch of his own and taken out again goes to the forge too, and git would follow only the other side of that.
+    let ask = [
+        &["rev-list", "--full-history", "--stdin", "--"],
+        &places[..],
+    ]
+    .concat();
     let commits = here.git.out_in(&ask, revs.as_bytes())?;
     // of a commit that joins others only what none of those has (`-c`)
-    here.git
-        .brought(&commits, &["-c", "--diff-filter=ACMRT"], &places)
+    let how = ["-c", "--diff-filter=ACMRT"];
+    let new = here.git.brought(&commits, &how, &places)?;
+    Ok(new.into_iter().map(|(_, name)| name).collect())
 }
 
 /// Exactly what would be sent: everything these commits hold and the other side does not ("^<commit>").

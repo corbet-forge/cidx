@@ -64,6 +64,10 @@ pub struct Head {
     /// and go on saving, and then there would be two folders at one place.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ended: bool,
+    /// What the repository around it had when that happened: the commit that lay open there, and all those that had brought something to this place until then, in whatever branch. The
+    /// ordinary one comes with none of them and with nothing before them, see `Around::comes`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub before: BTreeSet<String>,
     /// Its older versions stood openly in the history of the repository around it, and were taken out of there.
     #[serde(default, skip_serializing_if = "Older::is_none")]
     pub older: Older,
@@ -123,6 +127,7 @@ impl Head {
             name_key: random_hex(32),
             emergency,
             ended: false,
+            before: BTreeSet::new(),
             older: Older::default(),
         }
     }
@@ -353,24 +358,44 @@ impl Store {
             .collect())
     }
 
-    /// The heads of these states, each with the number of its folder, whether this computer has heard of them before or not. No reference is moved for that: another `cflk` may be
-    /// at work in here, and with those it says what it has seen itself.
+    /// The heads of these states, each with the number of its folder, whether this computer has heard of them before or not.
     pub fn heads(
         &self,
         keys: &dyn KeyServer,
         states: &[(&str, &str)],
     ) -> Result<Vec<Result<Head>>> {
         let _hold = self.hold()?;
+        self.bring(states)?;
+        Ok(side_by_side(states, |(unit, commit)| {
+            self.head(keys, unit, commit)
+        }))
+    }
+
+    /// Those of these states that hold something locked. Whoever may push to the repository can give an ordinary branch such a name too. In that there is nothing that a key opens, and nobody
+    /// has to wait for one.
+    pub fn locked<'a>(&self, states: Vec<(&'a str, &'a str)>) -> Result<Vec<(&'a str, &'a str)>> {
+        let _hold = self.hold()?;
+        self.bring(&states)?;
+        let has = |(_, commit): &(&str, &str)| self.repo.out(&["ls-tree", commit, "--", "h"]);
+        let mut out = Vec::new();
+        for (one, h) in states.iter().zip(side_by_side(&states, has)) {
+            if !h?.is_empty() {
+                out.push(*one);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetches these states as far as they are not here. No reference is moved for that: another `cflk` may be at work in here, and with those it says what it has seen itself.
+    fn bring(&self, states: &[(&str, &str)]) -> Result<()> {
         self.make()?;
         let mut far: BTreeSet<&str> = states.iter().map(|(_, commit)| *commit).collect();
         let here = self.repo.objects(&far)?;
         far.retain(|commit| !here.contains_key(*commit));
-        if !far.is_empty() {
-            self.get(&Vec::from_iter(far))?;
+        match far.is_empty() {
+            true => Ok(()),
+            false => self.get(&Vec::from_iter(far)),
         }
-        Ok(side_by_side(states, |(unit, commit)| {
-            self.head(keys, unit, commit)
-        }))
     }
 
     /// The head of a state, opened, and compared with what lies beside it.
@@ -619,7 +644,8 @@ pub fn check(h: &Head) -> Result<()> {
     }
     // Not its places: nothing is ever laid out there, they are only compared. A folder may have had a name that nothing may be locked under, and it would be closed for good.
     let mut old = h.older.first.iter().chain(&h.older.instead);
-    ensure!(old.all(id), "not commits: {:?}", h.older);
+    let good = old.all(id) && h.before.iter().all(id);
+    ensure!(good, "not commits: {:?} {:?}", h.older, h.before);
     for b in &h.blocks {
         let good = !b.name.is_empty() && b.name.bytes().all(|c| c.is_ascii_hexdigit());
         ensure!(
@@ -844,6 +870,10 @@ mod tests {
             (
                 r#""emergency":[]"#,
                 r#""emergency":[],"older":{"first":[],"instead":["--all"]}"#,
+            ),
+            (
+                r#""emergency":[]"#,
+                r#""emergency":[],"before":["--output=/tmp/x"]"#,
             ),
             (r#""place":"a""#, r#""place":".gitignore""#),
         ] {

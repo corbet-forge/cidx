@@ -346,11 +346,17 @@ pub fn no_empty_folders(p: &Path, top: &Path) {
 /// its place and look like somebody's change. So before files get into their place, and before something is written down that speaks of them.
 pub fn on_disk(tree: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
-    rustix::fs::syncfs(std::fs::File::open(tree)?)?;
+    {
+        use rustix::io::Errno;
+        match rustix::fs::syncfs(std::fs::File::open(tree)?) {
+            // Some containers do not know this call, or do not allow it. Every other error says that something has not got onto the disk.
+            Err(Errno::NOSYS | Errno::PERM) => {}
+            done => return Ok(done?),
+        }
+    }
     #[cfg(not(target_os = "linux"))]
     let _ = tree;
-    #[cfg(not(target_os = "linux"))]
-    rustix::fs::sync();
+    rustix::fs::sync(); // all disks
     Ok(())
 }
 

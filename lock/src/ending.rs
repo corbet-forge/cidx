@@ -18,7 +18,7 @@ use crate::{
     lfs,
     memo::Memo,
     outer::{Around, Outer},
-    unit::{list, names, Look, Unit},
+    unit::{all_seen, list, names, unseen, Look, Unit},
 };
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -38,6 +38,8 @@ impl Outer {
         let u = self.all()?.into_iter().find(|u| u.place == place);
         let u = u.with_context(|| format!("{place} is not locked, or not open here"))?;
         let around = self.around(&place, &u.id)?;
+        let git = format!("cflk git {place}");
+        all_seen(&u.open()?, &[], &git).with_context(|| place.clone())?;
         if u.memo()?.head.turn == 0 {
             // Locking it broke off, or is still on its way. Killed in the moment in which the forge had just got it, this computer does not know that; then everybody else could
             // open a locked folder there while an ordinary one lies here. So the forge is asked, and before that nothing of ours may still be sending: `making` is a `cflk lock`,
@@ -72,6 +74,10 @@ impl Outer {
                 format!("{place} has big files, and git-lfs cannot get ready here to send them")
             })?;
         }
+        if around.unit.is_none() {
+            // for `stands`: also the branches of others that nobody has fetched here yet
+            around.fetch_only(self.store.remote()?, "*")?;
+        }
         for round in 0.. {
             ensure!(
                 round < 20,
@@ -88,7 +94,7 @@ impl Outer {
                     missing == 0,
                     "{place}: not every big file could be fetched, so it stays locked"
                 );
-                Ok(u.memo()?.head.ended || u.end_for_all(keys)?)
+                Ok(u.memo()?.head.ended || u.end_for_all(keys, around.stands()?)?)
             })();
             if matches!(done, Ok(true)) {
                 break;
@@ -191,7 +197,7 @@ impl Outer {
                     continue;
                 }
                 u.mend()?;
-                if !u.look()?.clean() {
+                if !u.may_go(&u.look()?)? {
                     continue;
                 }
                 // Also when another working copy of this repository has let go of it already, and has perhaps committed the ordinary one: that may go away again there, and until the
@@ -209,7 +215,7 @@ impl Outer {
                         continue;
                     }
                 }
-                if !around.comes(forge)? {
+                if !around.comes(forge, &memo.head.before)? {
                     continue;
                 }
                 // Also in a locked folder, which `cflk` itself joins: as new files on both sides, all that has changed since would have to be decided by hand.
@@ -314,6 +320,19 @@ impl Outer {
 }
 
 impl Unit {
+    /// Whether nothing would be lost if its files went from here. `Look::clean` is what git says, and a file of which it says nothing may have been changed.
+    fn may_go(&self, look: &Look) -> Result<bool> {
+        if !look.clean() {
+            return Ok(false);
+        }
+        for n in unseen(&self.open()?, &[])? {
+            if self.lies_here(&n)?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Takes away all of its files that lie here as they were saved last. What somebody writes meanwhile stays. False: something in here is not saved, and nothing has happened.
     fn clear(&self) -> Result<bool> {
         let _work = self.work(true)?;
@@ -323,7 +342,7 @@ impl Unit {
         for n in names(&self.open()?.bytes(&["ls-files", "-z"], None)?) {
             here.extend(self.lies_here(&n)?.map(|m| (n, m)));
         }
-        if !self.look()?.clean() {
+        if !self.may_go(&self.look()?)? {
             return Ok(false);
         }
         let mut j = Journal::default();
@@ -344,7 +363,7 @@ pub fn waits(outer: &Outer, u: &Unit, look: &Look) -> Result<Option<&'static str
     Ok(match u.memo()?.head.ended {
         false => None,
         true if !outer.comes_back(u)? => Some("somebody has unlocked it into the locked folder around it, which is not open here; so nothing new comes here any more"),
-        true if !look.clean() => Some(ENDED),
+        true if !u.may_go(look)? => Some(ENDED),
         true => Some("somebody has unlocked it; as soon as the ordinary one is at the forge, `cflk open` and then `git pull` bring it"),
     })
 }

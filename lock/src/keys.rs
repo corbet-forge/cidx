@@ -48,6 +48,17 @@ pub trait KeyServer: Sync {
     }
 }
 
+/// Whether the key server lets this person open something with the key of this folder. It is given something that no key opens, and what it says to that is another thing than what it says
+/// to somebody who may not ask. So it can also be asked about a folder that is still on its way, of which the forge has nothing that could be opened.
+pub fn lets_open(keys: &dyn KeyServer, unit: &str) -> Result<bool> {
+    let nothing = format!("vault:v1:{}", B64.encode([0; 44]));
+    match keys.unwrap(unit, "", &nothing).map_err(|e| e.downcast()) {
+        Err(Ok(KeyError::NoRight(_))) => Ok(false),
+        Err(Ok(e @ KeyError::Unreachable(_))) => Err(e.into()),
+        _ => Ok(true),
+    }
+}
+
 pub fn key_name(unit: &str) -> String {
     format!("cflk-{unit}")
 }
@@ -380,6 +391,35 @@ mod tests {
         ] {
             assert!(!safe_address(bad), "{bad}");
         }
+    }
+
+    /// A key server that gives one answer to everything.
+    struct Says(fn() -> Result<SmallKey>);
+    impl KeyServer for Says {
+        fn create(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn rotate(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn wrap(&self, _: &str, _: &str, _: &[u8; 16]) -> Result<String> {
+            unreachable!()
+        }
+        fn unwrap(&self, _: &str, _: &str, _: &str) -> Result<SmallKey> {
+            self.0()
+        }
+    }
+
+    #[test]
+    fn what_no_key_opens_tells_whether_somebody_may_open() {
+        let says = |answer| lets_open(&Says(answer), "u").ok();
+        let no = || Err(KeyError::NoRight("open u".into()).into());
+        let silent = || Err(KeyError::Unreachable("503".into()).into());
+        assert_eq!(says(no), Some(false));
+        assert_eq!(says(silent), None);
+        // it was not asked for nothing: this one may open what fits
+        let nonsense = || Err(KeyError::Other("400: invalid ciphertext".into()).into());
+        assert_eq!(says(nonsense), Some(true));
     }
 
     /// There is no server here and no way to get a token: whoever asks for one gets an error.

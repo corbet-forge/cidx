@@ -3,7 +3,7 @@
 
 mod world;
 use std::path::PathBuf;
-use world::{asks, everywhere, holds, Person, World};
+use world::{asks, bad_git, everywhere, holds, with_bad_git, Person, World};
 
 /// One more clone of somebody's, made with these words.
 fn clone<'a>(p: &Person<'a>, name: &str, how: &[&str]) -> Person<'a> {
@@ -349,15 +349,16 @@ fn whatever_is_in_the_file_its_place_stays_free() {
     ben.run("git", &["add", "empty.txt"]);
     commit(&ben, "law/empty.txt", "");
     refused("law/empty.txt");
-    // what somebody has taken out again in a branch of his own is not there any more
+    // Somebody has taken it out again in a branch of his own, and joined that one. Nothing lies there any more, but the name goes to the forge all the same.
     ben.run("git", &["switch", "-qc", "side"]);
-    commit(&ben, "law/empty.txt", "");
-    ben.run("git", &["rm", "-q", "law/empty.txt"]);
+    commit(&ben, "law/a-private-name.txt", "");
+    ben.run("git", &["rm", "-q", "law/a-private-name.txt"]);
     commit(&ben, "b.txt", "words\n");
     ben.run("git", &["switch", "-qC", "new", "origin/main"]);
     commit(&ben, "c.txt", "more words\n");
     ben.run("git", &["merge", "-q", "--no-edit", "side"]);
-    asks(&ben, &["origin", "new"], true);
+    refused("law/a-private-name.txt");
+    assert!(!holds(&w.all_the_forge_sees(), "private-name"));
     // of a merge only what none of the two sides had: here somebody joins what everybody could see before
     ben.run("git", &["switch", "-qc", "old", "origin/main~2"]);
     commit(&ben, "d.txt", "old words\n");
@@ -500,4 +501,125 @@ fn a_save_in_the_middle_of_a_push() {
     ben.run("cflk", &["open"]);
     assert_eq!(ben.read("law/a.txt"), "one and more\n", "{said}");
     assert_eq!(ben.read("med/b.txt"), "two\n", "{said}");
+}
+
+/// Somebody has given an ordinary branch a name like those of the locked ones. It is none: there is nothing in it that a key opens, and nobody has to wait for one.
+#[test]
+fn an_ordinary_branch_that_is_called_like_a_locked_one() {
+    let w = World::new();
+    let anna = w.person("anna");
+    everywhere(&anna);
+    anna.begin();
+    let like = "HEAD:refs/heads/cflk/0123456789abcdef";
+    anna.run("git", &["push", "-q", "origin", like]);
+    w.keys.lock().unwrap().off = true;
+    let ben = w.person("ben");
+    everywhere(&ben);
+    let shallow = clone(&ben, "shallow", &["--depth", "1"]);
+    for p in [&anna, &ben, &shallow] {
+        p.run("git", &["fetch", "-q"]);
+        commit(p, "plan.txt", &format!("a plan, {:?}\n", p.repo));
+        let to = format!(
+            "HEAD:refs/heads/{}",
+            if p.repo == ben.repo { "ben" } else { "new" }
+        );
+        asks(p, &["-f", "origin", &to], true);
+    }
+    w.keys.lock().unwrap().off = false;
+    // and beside it something is really locked
+    anna.write("law/a.txt", "one\n");
+    anna.run("cflk", &["lock", "law"]);
+    let said = ben.run("cflk", &["open"]);
+    assert!(said.contains("1 newly opened"), "{said}");
+    commit(&shallow, "law/new.txt", "words of mine\n");
+    let no = asks(&shallow, &["origin", "HEAD:refs/heads/new"], false).1;
+    assert!(no.contains("law/new.txt lies in law,"), "{no}");
+}
+
+/// Somebody locks his first folder here, and that is still on its way to the forge. Meanwhile his login at the key server has run out. For what somebody else has locked the server then
+/// says the same as to somebody who has no right to it, and that must not count.
+#[test]
+fn a_login_that_has_run_out_while_the_first_folder_is_on_its_way() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    let ben = w.person("ben");
+    ben.write("own/a.txt", "mine\n");
+    w.refuse(true); // it does not arrive
+    ben.fails("cflk", &["lock", "own"]);
+    w.refuse(false);
+    ben.write("own/a.txt", "mine\n");
+    let at = ben.home.join("on-its-way");
+    let wait = format!(
+        ": > '{0}'; while [ -e '{0}' ]; do sleep 0.05; done; exec REAL \"$@\"",
+        at.display()
+    );
+    let dir = bad_git(&ben, "push --no-verify", &wait);
+    std::thread::scope(|s| {
+        let locks = s.spawn(|| with_bad_git(&ben, &dir, &["lock", "own"]));
+        while !at.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        anna.write("law/a.txt", "one\n");
+        anna.run("cflk", &["lock", "law"]);
+        commit(&ben, "law/new.txt", "words of mine\n");
+        let key = format!("cflk-{}", anna.id("law"));
+        let push = |token: &str| {
+            let mut c = ben.command("git", &["push", "-q", "origin", "HEAD:refs/heads/new"]);
+            let o = c.env("BAO_TOKEN", token).output().unwrap();
+            let said = String::from_utf8_lossy(&o.stderr).into_owned();
+            (o.status.success(), said)
+        };
+        w.keys.lock().unwrap().holds = Some(1);
+        let (well, said) = push("ben@1");
+        w.keys.lock().unwrap().holds = None;
+        // whoever really has no right to it goes on working
+        w.keys.lock().unwrap().refused.insert(("ben".into(), key));
+        let (free, other) = push("ben");
+        std::fs::remove_file(&at).unwrap(); // first, or the other one waits for ever
+        let (done, all) = locks.join().unwrap();
+        assert!(!well && said.contains("opens nothing for you"), "{said}");
+        assert!(free, "{other}");
+        assert!(done, "{all}");
+    });
+}
+
+/// With another way to the forge than https nobody says that it does not answer. So `ssh` is told how long to wait for it, whatever else somebody has set for that.
+#[test]
+fn a_forge_that_says_nothing_is_not_waited_for_for_ever() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    anna.write("law/a.txt", "one\n");
+    anna.run("cflk", &["lock", "law"]);
+    // it runs here what it was to run there, and writes down how it was called
+    let (ssh, told) = (anna.home.join("ssh"), anna.home.join("told"));
+    let text = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nwhile [ $# -gt 1 ]; do shift; done\nexec sh -c \"$1\"\n",
+        told.display()
+    );
+    world::script(&ssh, &text);
+    let address = format!("ssh://forge{}", w.forge().display());
+    for how in ["GIT_SSH_COMMAND", "core.sshCommand"] {
+        let mine = format!("{} -o Mine=yes", ssh.display());
+        let mut p = at(&anna, anna.repo.clone());
+        p.run("git", &["remote", "set-url", "origin", &address]);
+        if how == "core.sshCommand" {
+            p.run("git", &["config", how, &mine]);
+        } else {
+            p.more = vec![(how.into(), mine)];
+        }
+        commit(&p, "plan.txt", &format!("a plan, {how}\n"));
+        p.run("git", &["push", "-q", "origin", "HEAD:main"]);
+        let all = std::fs::read_to_string(&told).unwrap();
+        std::fs::remove_file(&told).unwrap();
+        let asked = all.lines().filter(|l| l.contains("git-upload-pack"));
+        let asked: Vec<&str> = asked.collect();
+        assert!(!asked.is_empty(), "{all}");
+        for l in asked {
+            assert!(l.contains("Mine=yes"), "{l}");
+            assert!(l.contains("ConnectTimeout=60"), "{l}");
+            assert!(l.contains("ServerAliveInterval=15"), "{l}");
+        }
+    }
 }
