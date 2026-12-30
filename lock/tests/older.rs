@@ -746,7 +746,7 @@ fn what_is_locked_by_somebody_else_meanwhile_does_not_come_back_either() {
     let why = "law/contract.txt lies in law, which somebody else has locked";
     assert!(no.contains(why), "{no}");
     // The same when his login has just run out, and somebody renews it in that moment: the key server refuses `law`, which is asked for first, and opens his own folder.
-    w.keys.lock().unwrap().late = 1;
+    w.keys.lock().unwrap().next = vec![403];
     let no = ben.fails("git", &to_main);
     assert!(no.contains(why), "{no}");
     assert!(!holds(&w.all_the_forge_sees(), "new contract"));
@@ -1065,36 +1065,55 @@ fn what_was_taken_out_stays_out_of_an_ordinary_folder_too() {
 /// other one has added stays. Else nobody would hold that back any more.
 #[test]
 fn what_two_people_say_about_the_old_history_is_joined() {
-    let w = World::new();
-    let anna = w.person("anna");
-    anna.write("README.md", "open\n");
-    anna.write("old/contract.txt", "words of the first name\n");
-    by(&anna, "Ada", "2022-01-01", "first");
-    anna.run("git", &["mv", "old", "law"]);
-    by(&anna, "Ada", "2022-02-01", "another name");
-    anna.write("law/contract.txt", "words of the second name\n");
-    by(&anna, "Ada", "2022-03-01", "changed");
-    anna.run("git", &["push", "-q", "origin", "HEAD:main"]);
-    anna.run("cflk", &["lock", "law"]);
-    by(&anna, "Anna", "2024-01-01", "law is locked");
-    anna.run("git", &["push", "-q", "-u", "origin", "HEAD:main"]);
-    let [ben, cleo] = ["ben", "cleo"].map(|n| w.person(n));
-    for p in [&ben, &cleo] {
-        p.run("cflk", &["open"]);
+    // both names from the same commit on, or one after the other; and whether the second one was faster than the way back of the first
+    for (together, late) in [(false, false), (false, true), (true, false), (true, true)] {
+        let w = World::new();
+        let anna = w.person("anna");
+        anna.write("README.md", "open\n");
+        anna.write("old/contract.txt", "words of the first name\n");
+        if together {
+            anna.write("law/contract.txt", "words of the second name\n");
+        }
+        by(&anna, "Ada", "2022-01-01", "first");
+        if !together {
+            anna.run("git", &["mv", "old", "law"]);
+            by(&anna, "Ada", "2022-02-01", "another name");
+        } else {
+            anna.run("git", &["rm", "-qr", "old"]);
+        }
+        anna.write("law/contract.txt", "more words of the second name\n");
+        by(&anna, "Ada", "2022-03-01", "changed");
+        anna.run("git", &["push", "-q", "origin", "HEAD:main"]);
+        anna.run("cflk", &["lock", "law"]);
+        by(&anna, "Anna", "2024-01-01", "law is locked");
+        anna.run("git", &["push", "-q", "-u", "origin", "HEAD:main"]);
+        let [ben, cleo] = ["ben", "cleo"].map(|n| w.person(n));
+        for p in [&ben, &cleo] {
+            p.run("cflk", &["open"]);
+        }
+        older(&anna, &["--yes"]);
+        if !late {
+            w.refuse(true);
+            older(&anna, &["--back"]);
+            w.refuse(false);
+        }
+        let said = older(&ben, &["--was", "old", "--yes"]);
+        push(&ben, &said);
+        if late {
+            older(&anna, &["--back"]);
+        }
+        let when = format!("together: {together}, late: {late}");
+        assert_eq!(open_at_the_forge(&w, "old"), "", "{when}");
+        assert_ne!(open_at_the_forge(&w, "law"), "", "{when}");
+        anna.write("law/contract.txt", "and on it goes\n");
+        anna.run("cflk", &["save"]);
+        let mut c = cleo.command("git", &["push", "-q", "origin", "HEAD:refs/heads/new"]);
+        let no = String::from_utf8_lossy(&c.output().unwrap().stderr).into_owned();
+        assert_eq!(open_at_the_forge(&w, "old"), "", "{when}: {no}");
+        // where both came with one commit, only what is in it tells the two apart
+        let known = no.contains("this has the old history in it");
+        assert!(known || together, "{when}: {no}");
     }
-    older(&anna, &["--yes"]);
-    w.refuse(true);
-    older(&anna, &["--back"]);
-    w.refuse(false);
-    let said = older(&ben, &["--was", "old", "--yes"]);
-    push(&ben, &said);
-    assert_eq!(open_at_the_forge(&w, "old"), "");
-    assert_ne!(open_at_the_forge(&w, "law"), "");
-    anna.write("law/contract.txt", "and on it goes\n");
-    anna.run("cflk", &["save"]);
-    let no = cleo.fails("git", &["push", "-q", "origin", "HEAD:refs/heads/new"]);
-    assert!(no.contains("this has the old history in it"), "{no}");
-    assert_eq!(open_at_the_forge(&w, "old"), "");
 }
 
 /// Two people take something out of the same history at the same time: one folder and another one, or the two names that one folder had. What came in the place of it for the one still
@@ -1182,6 +1201,42 @@ fn two_people_take_something_out_at_the_same_time() {
     }
 }
 
+/// The same, and an old branch at the forge still has the first version of what the second one has taken out. That one is open to everybody, but no later one is.
+#[test]
+fn an_old_branch_has_only_the_versions_that_it_has() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.write("README.md", "open\n");
+    by(&anna, "Ada", "2022-01-01", "first");
+    for (day, place, text) in [
+        ("2022-02-01", "law", "the first words\n"),
+        ("2022-02-02", "tax", "a number\n"),
+        ("2022-02-03", "law", "later words\n"),
+    ] {
+        anna.write(&format!("{place}/a.txt"), text);
+        by(&anna, "Ada", day, place);
+    }
+    let first = anna.run("git", &["rev-parse", "HEAD~2"]);
+    anna.run("git", &["push", "-q", "-u", "origin", "HEAD:main"]);
+    anna.run("cflk", &["lock", "law", "tax"]);
+    by(&anna, "Anna", "2024-01-01", "locked");
+    anna.run("git", &["push", "-q"]);
+    let ben = w.person("ben");
+    ben.run("cflk", &["open"]);
+    anna.run("cflk", &["lock", "--older", "tax", "--yes"]);
+    let said = older(&ben, &["--yes"]);
+    push(&ben, &said);
+    let set = ["update-ref", "refs/heads/draft", first.trim()];
+    w.git(&[&["-C", "forge.git"], &set[..]].concat());
+    let open = open_at_the_forge(&w, "law");
+    assert_eq!(open.lines().count(), 1);
+    let to = ["push", "-q", "origin", "main:refs/heads/new"];
+    let o = anna.command("git", &to).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(open_at_the_forge(&w, "law"), open, "{said}");
+    assert!(!o.status.success(), "{said}");
+}
+
 /// The only locked folder is an ordinary one again, and nobody has fetched here since it was locked. So git knows of no branch of something locked; only `cflk` remembers what was taken
 /// out of the history.
 #[test]
@@ -1205,6 +1260,18 @@ fn what_was_taken_out_stays_out_where_nobody_has_fetched() {
     anna.write("law/more.txt", "open to everybody\n");
     by(&anna, "Anna", "2024-03-02", "goes on in it");
     anna.run("git", &["push", "-q"]);
+    // the forge gets another name here, and there is a second one: which of them has something locked is seen as always
+    anna.run("git", &["remote", "rename", "origin", "upstream"]);
+    w.git(&["init", "-q", "--bare", "copy.git"]);
+    let copy = w.dir.path().join("copy.git");
+    let copy = ["remote", "add", "copy", copy.to_str().unwrap()];
+    anna.run("git", &copy);
+    anna.run("git", &["fetch", "-q", "upstream"]);
+    anna.write("law/more.txt", "open to everybody, and more\n");
+    by(&anna, "Anna", "2024-03-03", "and on");
+    anna.run("git", &["push", "-q", "upstream", "HEAD:main"]);
+    let no = anna.fails("git", &["push", "-q", "upstream", &again]);
+    assert!(no.contains("this has the old history in it"), "{no}");
 }
 
 /// Older versions stand openly at the forge, and nobody has taken them out. Then every branch may go on from them, and everybody else has pushed in the meantime.

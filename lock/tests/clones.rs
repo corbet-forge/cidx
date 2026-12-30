@@ -584,6 +584,27 @@ fn a_login_that_has_run_out_while_the_first_folder_is_on_its_way() {
     });
 }
 
+/// The same with a server that has too much to do just when it is asked whether it was the login: that is no answer.
+#[test]
+fn a_key_server_that_has_too_much_to_do_says_nothing_about_a_right() {
+    let w = World::new();
+    let (anna, ben) = (w.person("anna"), w.person("ben"));
+    anna.begin();
+    ben.run("git", &["pull", "-q", "origin", "main"]);
+    ben.write("own/a.txt", "mine\n");
+    ben.run("cflk", &["lock", "own"]);
+    anna.write("law/a.txt", "one\n");
+    anna.run("cflk", &["lock", "law"]);
+    commit(&ben, "law/new.txt", "words of mine\n");
+    w.keys.lock().unwrap().next = vec![403, 429, 403];
+    let to = ["push", "-q", "origin", "HEAD:refs/heads/new"];
+    let no = ben.fails("git", &to);
+    assert!(no.contains("it cannot be read here at this moment"), "{no}");
+    w.keys.lock().unwrap().next.clear();
+    let no = ben.fails("git", &to);
+    assert!(no.contains("law/new.txt lies in law,"), "{no}");
+}
+
 /// With another way to the forge than https nobody says that it does not answer. So `ssh` is told how long to wait for it, whatever else somebody has set for that.
 #[test]
 fn a_forge_that_says_nothing_is_not_waited_for_for_ever() {

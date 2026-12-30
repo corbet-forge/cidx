@@ -373,6 +373,29 @@ fn one_in_a_locked_folder_goes_into_that() {
         .contains("which is not open here"));
 }
 
+/// Somebody is on a branch of his own in the folder around it, and that follows none. Which one he will join cannot be known, so any branch that has it there counts.
+#[test]
+fn one_in_a_locked_folder_comes_by_any_branch_of_that() {
+    let w = World::new();
+    let (anna, ben) = world(&w);
+    ben.run("cflk", &["git", "law", "switch", "-q", "-c", "own"]);
+    anna.run("cflk", &["unlock", "law/court"]);
+    // it is said there, but no branch has the files yet
+    let said = ben.run("cflk", &["open"]);
+    assert!(
+        ben.has("law/court/.git") && ben.has("law/court/b.txt"),
+        "{said}"
+    );
+    anna.run("cflk", &["save"]);
+    let said = ben.run("cflk", &["open"]);
+    assert!(
+        !ben.has("law/court/.git") && !ben.has("law/court/b.txt"),
+        "{said}"
+    );
+    ben.run("cflk", &["git", "law", "merge", "-q", "origin/main"]);
+    assert_eq!(ben.read("law/court/b.txt"), "deep\n");
+}
+
 #[test]
 fn what_was_unlocked_in_one_working_copy_is_free_there() {
     let w = World::new();
@@ -464,7 +487,7 @@ fn what_is_written_while_the_forge_is_asked_stays() {
     send(&anna);
     let file = ben.repo.join("law/a.txt");
     let write = format!("REAL \"$@\"; echo mine >> '{}'; exit 0", file.display());
-    let dir = bad_git(&ben, "--no-tags origin +refs/heads/main:", &write);
+    let dir = bad_git(&ben, "--no-prune origin +refs/heads/main:", &write);
     let (_, said) = with_bad_git(&ben, &dir, &["open"]);
     assert_eq!(ben.read("law/a.txt"), "one\nmine\n", "{said}");
     assert!(ben.has("law/run.sh") && ben.has("law/.git"), "{said}");
@@ -895,6 +918,43 @@ fn a_change_that_git_was_told_not_to_see_stays() {
     }
 }
 
+/// Git knows a saved file again by its size and its time, and where somebody has set it so by nothing else. What a program has changed that gives the file its old time back is not seen by
+/// that. So each of them is read once more before it goes.
+#[test]
+fn a_change_that_git_does_not_see_by_itself_stays() {
+    let w = World::new();
+    let (anna, ben) = world(&w);
+    for (name, value) in [("core.trustctime", "false"), ("core.checkStat", "minimal")] {
+        ben.run("git", &["config", "--global", name, value]);
+    }
+    let look = || ben.run("cflk", &["git", "law", "status", "--porcelain"]);
+    // a while ago: git reads a file once more by itself when it is no older than its own list
+    let time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let long_ago = || {
+        let mut how = std::fs::File::options();
+        let f = how.write(true).open(ben.repo.join("law/a.txt")).unwrap();
+        f.set_modified(time).unwrap();
+    };
+    long_ago();
+    assert_eq!(look(), "");
+    ben.write("law/a.txt", "two\n");
+    long_ago();
+    assert_eq!(look(), "", "this does not show anything any more");
+    anna.run("cflk", &["unlock", "law"]);
+    send(&anna);
+    // git would not tell him, so it is said here
+    let said = ben.fails("cflk", &["open"]);
+    assert!(
+        said.contains("law: somebody has made an ordinary one"),
+        "{said}"
+    );
+    assert_eq!(ben.read("law/a.txt"), "two\n");
+    assert!(ben.has("law/.git") && ben.has("law/run.sh"));
+    // as it says
+    ben.run("cflk", &["unlock", "law"]);
+    assert_eq!(ben.run("git", &["show", ":law/a.txt"]), "two\n");
+}
+
 /// The same the other way round: a clone that leaves out files, and a change that somebody keeps to himself.
 #[test]
 fn what_git_was_told_not_to_see_is_said_before_locking() {
@@ -955,8 +1015,13 @@ fn what_was_there_before_the_locking_brings_nothing() {
     commit(&anna, "README.md", "law is locked\n");
     // one is on a branch that follows none, the other one has not pulled yet
     let own = ["switch", "-q", "--no-track", "-c", "own", "origin/main"];
+    // nor of this one: the forge does not have it any more by then, only who has fetched it before
+    ben.run("git", &["switch", "-qc", "gone"]);
+    commit(&ben, "law/a.txt", "another draft\n");
+    ben.run("git", &["switch", "-q", "main"]);
     cleo.run("git", &["fetch", "-q"]);
     cleo.run("git", &own);
+    w.git(&["-C", "forge.git", "update-ref", "-d", "refs/heads/gone"]);
     for p in [&ben, &cleo] {
         p.run("cflk", &["open"]);
     }
@@ -971,12 +1036,42 @@ fn what_was_there_before_the_locking_brings_nothing() {
         );
     }
     send(&anna);
+    // with this git clears away by itself what the forge does not have any more
+    cleo.run("git", &["config", "fetch.prune", "true"]);
     for p in [&ben, &cleo] {
         let said = p.run("cflk", &["open"]);
         assert!(said.contains("its files come with the next"), "{said}");
         p.run("git", &["merge", "-q", "--ff-only", "origin/main"]);
         assert_eq!(p.read("law/a.txt"), "one\n");
     }
+}
+
+/// Nobody has sent the repository around it yet, so the forge has only what is locked, and no branch that could bring the ordinary folder.
+#[test]
+fn a_forge_that_has_only_what_is_locked_brings_nothing() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.write("law/a.txt", "one\n");
+    anna.write("README.md", "open to everybody\n");
+    anna.run("git", &["add", "README.md"]);
+    anna.run("git", &["commit", "-qm", "first"]);
+    anna.run("cflk", &["lock", "law"]);
+    let ben = w.person("ben");
+    ben.run("cflk", &["open"]);
+    // he is on a branch that follows none
+    ben.run("git", &["config", "--remove-section", "branch.main"]);
+    anna.run("cflk", &["unlock", "law"]);
+    let said = ben.run("cflk", &["open"]);
+    assert!(
+        said.contains("as soon as the ordinary one is at the forge"),
+        "{said}"
+    );
+    assert_eq!(ben.read("law/a.txt"), "one\n");
+    send(&anna);
+    let said = ben.run("cflk", &["open"]);
+    assert!(!ben.has("law/a.txt") && !ben.has("law/.git"), "{said}");
+    ben.run("git", &["pull", "-q", "origin", "main"]);
+    assert_eq!(ben.read("law/a.txt"), "one\n");
 }
 
 /// It was unlocked and locked anew, and somebody has pulled both before he says `cflk open`. The ordinary one came and went for him without a file of it ever lying here.

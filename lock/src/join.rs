@@ -529,12 +529,12 @@ impl Unit {
     }
 }
 
-fn own_list(g: &Repo) -> PathBuf {
+pub fn own_list(g: &Repo) -> PathBuf {
     g.dir.join("cflk-index")
 }
 
 /// The same repository with an empty list of files, for work on the side. Nobody else uses that one, so what lies there, also a lock, is left from a death.
-fn with_own_list(g: &Repo) -> Result<Repo> {
+pub fn with_own_list(g: &Repo) -> Result<Repo> {
     for left in ["cflk-index", "cflk-index.lock", "cflk-index~pid.lock"] {
         away(&g.dir.join(left))?;
     }

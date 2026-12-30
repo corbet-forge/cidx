@@ -14,6 +14,7 @@ use crate::{
     exchange::Journal,
     git::{self, Repo},
     guard::pointed_at,
+    join::{own_list, with_own_list},
     keys::KeyServer,
     lfs,
     memo::Memo,
@@ -202,25 +203,29 @@ impl Outer {
                 }
                 // Also when another working copy of this repository has let go of it already, and has perhaps committed the ordinary one: that may go away again there, and until the
                 // forge has it, the files here are the only open ones.
-                let forge = match &around.unit {
-                    Some(_) => "origin", // its name in every locked folder, and `cflk` has brought the newest state already
-                    None => self.store.remote()?,
-                };
-                // Not by what was known before: that may be over at the forge. The line was there a moment ago, so mostly it is a lock that a killed `git fetch` has left behind,
-                // or another one is at work; git says which. The next `cflk open` asks again.
-                if around.unit.is_none() {
-                    let asked = asked.get_or_insert_with(|| around.fetch(forge));
-                    if let Err(e) = asked {
-                        waiting.push(format!("{}: somebody has unlocked it, but whether the ordinary one is at the forge could not be asked, so it stays as it is until the next `cflk open`: {e:#}", u.place));
-                        continue;
+                let newest = match &around.unit {
+                    Some(_) => around.newest_known()?,
+                    None => {
+                        let forge = self.store.remote()?;
+                        match asked.get_or_insert_with(|| around.fetch(forge)) {
+                            Ok(all) => all.clone(),
+                            // The line was there a moment ago, so mostly it is a lock that a killed `git fetch` has left behind, or another one is at work; git says which. The next
+                            // `cflk open` asks again.
+                            Err(e) => {
+                                waiting.push(format!("{}: somebody has unlocked it, but whether the ordinary one is at the forge could not be asked, so it stays as it is until the next `cflk open`: {e:#}", u.place));
+                                continue;
+                            }
+                        }
                     }
-                }
-                if !around.comes(forge, &memo.head.before)? {
+                };
+                if !around.comes(&newest, &memo.head.before)? {
                     continue;
                 }
                 // Also in a locked folder, which `cflk` itself joins: as new files on both sides, all that has changed since would have to be decided by hand.
                 if !u.clear()? {
-                    continue; // somebody has gone on writing while the forge was asked
+                    // somebody has gone on writing while the forge was asked, or git does not see by itself that something was changed
+                    waiting.push(format!("{}: {ENDED}", u.place));
+                    continue;
                 }
                 if around.unit.is_none() {
                     more = "; its files come with the next `git pull`".into();
@@ -333,6 +338,18 @@ impl Unit {
         Ok(true)
     }
 
+    /// Whether every file that lies here is what was saved last. Each of them is read once more for that, by a list of its own that knows none of them yet. The one of this folder knows a file
+    /// again by its size and its time, and a program may give it its old time back after it was changed; and of some git may have been told to say nothing at all.
+    fn all_saved(&self) -> Result<bool> {
+        let g = self.open()?;
+        let by = with_own_list(&g)?;
+        by.out(&["read-tree", "HEAD"])?;
+        // what does not lie here is no loss
+        let saved = self.look_by(&by)?.written.is_empty();
+        git::away(&own_list(&g))?;
+        Ok(saved)
+    }
+
     /// Takes away all of its files that lie here as they were saved last. What somebody writes meanwhile stays. False: something in here is not saved, and nothing has happened.
     fn clear(&self) -> Result<bool> {
         let _work = self.work(true)?;
@@ -342,7 +359,7 @@ impl Unit {
         for n in names(&self.open()?.bytes(&["ls-files", "-z"], None)?) {
             here.extend(self.lies_here(&n)?.map(|m| (n, m)));
         }
-        if !self.may_go(&self.look()?)? {
+        if !self.may_go(&self.look()?)? || !self.all_saved()? {
             return Ok(false);
         }
         let mut j = Journal::default();

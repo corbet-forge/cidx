@@ -3,7 +3,7 @@
 
 mod world;
 use serde_json::json;
-use world::{Person, World, ALL_THE_SAME};
+use world::{bad_git, with_bad_git, Person, World, ALL_THE_SAME};
 
 /// A commit made by hand from tree lines, as no honest program would make it, on the open branch of a folder.
 fn forge_commit(p: &Person, folder: &str, tree: &str) {
@@ -308,6 +308,41 @@ fn two_folders_that_claim_one_place_are_both_left_closed() {
         .fails("cflk", &["open"])
         .contains("two locked folders claim this place"));
     assert!(!me.has("law"));
+}
+
+/// Locking breaks off when the forge has the folder already and the repository around it still holds it openly. Then somebody notes a version there and writes on, and git was told not to look
+/// at that file. The command that ends the locking must not take the noted one away without a word: it is nowhere else.
+#[test]
+fn what_was_noted_around_it_while_locking_had_broken_off() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    anna.write("law/a.txt", "one\n");
+    anna.run("git", &["add", "law"]);
+    anna.run("git", &["commit", "-qm", "open"]);
+    let dir = bad_git(&anna, "rm -r -q --cached -- law", "exit 128");
+    let (done, said) = with_bad_git(&anna, &dir, &["lock", "law"]);
+    assert!(!done && said.contains("still holds it open"), "{said}");
+    anna.write("law/a.txt", "two\n");
+    anna.run("git", &["update-index", "law/a.txt"]);
+    let mark = ["update-index", "--assume-unchanged", "law/a.txt"];
+    anna.run("git", &mark);
+    anna.write("law/a.txt", "three\n");
+    let said = anna.fails("cflk", &["lock", "law"]);
+    assert!(
+        said.contains("git was told to say nothing about law/a.txt"),
+        "{said}"
+    );
+    assert_eq!(anna.run("git", &["show", ":law/a.txt"]), "two\n");
+    // as it says, and then git itself sees that this version would be gone
+    let see = ["update-index", "--no-assume-unchanged", "law/a.txt"];
+    anna.run("git", &see);
+    let said = anna.fails("cflk", &["lock", "law"]);
+    assert!(said.contains("was noted for the next commit"), "{said}");
+    anna.run("git", &["update-index", "law/a.txt"]);
+    anna.run("cflk", &["lock", "law"]);
+    assert_eq!(anna.run("git", &["ls-files", "law"]), "");
+    assert_eq!(anna.read("law/a.txt"), "three\n");
 }
 
 #[test]

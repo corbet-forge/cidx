@@ -344,12 +344,6 @@ impl To<'_> {
         if self.outer.from.is_some() {
             return Ok(false); // in a locked folder all of it is known
         }
-        // What was open here and is an ordinary folder again. Its versions from before that were taken out of the history stay out, and `git` need not have heard anything of all that.
-        for u in self.outer.ended()? {
-            if !u.memo()?.head.older.is_none() {
-                return Ok(true);
-            }
-        }
         let remotes = store.remotes()?;
         // Whoever works with a fork has the forge under another name, and `origin` may know of nothing. So the one that has something locked is the forge, and first of all the one
         // that this goes to. Unless somebody has said which one it is (`git config cflk.remote`): then no other counts.
@@ -385,6 +379,13 @@ impl To<'_> {
             let id = |name: &String| name.strip_prefix("refs/heads/cflk/").is_some_and(is_number);
             if said.is_ok_and(|all| all.keys().any(id)) {
                 store.take(forge)?;
+                return Ok(true);
+            }
+        }
+        // What was open here and is an ordinary folder again. Its versions from before that were taken out of the history stay out, and `git` need not have heard anything of all that. The
+        // last question, because it does not tell which of several remotes is the forge.
+        for u in self.outer.ended()? {
+            if !u.memo()?.head.older.is_none() {
                 return Ok(true);
             }
         }

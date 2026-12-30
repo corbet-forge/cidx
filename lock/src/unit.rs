@@ -353,12 +353,18 @@ impl Unit {
 
     /// The state of the folder, see `Look`.
     pub fn look(&self) -> Result<Look> {
-        let mut look = Look::default();
         if !self.tree().is_dir() {
-            look.gone = true;
-            return Ok(look);
+            return Ok(Look {
+                gone: true,
+                ..Look::default()
+            });
         }
-        let g = self.open()?;
+        self.look_by(&self.open()?)
+    }
+
+    /// The same by this list of its files. Its folder is there.
+    pub fn look_by(&self, g: &Repo) -> Result<Look> {
+        let mut look = Look::default();
         let mut ask = vec![
             "status",
             "--porcelain=v2",
@@ -425,7 +431,7 @@ impl Unit {
         if self.file
             && look.staged.is_empty()
             && !look.written.is_empty()
-            && self.as_committed(&g)?
+            && self.as_committed(g)?
         {
             look.written.clear();
             look.changed = 0;
@@ -458,7 +464,7 @@ impl Unit {
                 look.apart = Some((ahead.parse()?, behind.parse()?));
             }
         }
-        look.notes = lfs::notes_lie(self, &g)?;
+        look.notes = lfs::notes_lie(self, g)?;
         Ok(look)
     }
 

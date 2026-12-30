@@ -1,6 +1,6 @@
 [package]
 name = "cflk"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 rust-version = "1.89"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"

@@ -215,7 +215,7 @@ git commit -m "contracts is an ordinary folder again" && git push
 
 It saves what is new, joins it with what others did, and fetches the big files. Then the folder lies open: nothing is moved, its files are only noted for the next commit of the repository around it, or of the locked folder that it lies in. With big files in it the repository needs git-lfs (`git lfs install`).
 
-- **Everybody else** says `cflk open` and then `git pull`. The first one hears that it was unlocked and takes the files away, the second one brings them as ordinary ones. That happens only when all of them are saved and the ordinary folder is at the forge; until then nothing changes there.
+- **Everybody else** says `cflk open` and then `git pull`. The first one hears that it was unlocked and takes the files away, the second one brings them as ordinary ones. That happens only when the ordinary folder is at the forge and all of them are saved: each is read once more and compared before it goes; until then nothing changes there.
 - **Who has something in it that is not saved** is told so by every `cflk` command: `cflk unlock contracts` there too, then `git commit` and `git pull`. So git joins both, and what both have changed is for a person to decide, as always.
 - Folders locked inside it stay locked.
 - Its older versions stay locked at the forge. `cflk git cflk/<number> log` reads them, `cflk git cflk/<number> show <commit>:<file>` prints one, and `git push origin :refs/heads/cflk/<number>` lets the forge forget them, once everybody has gone over.

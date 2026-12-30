@@ -14,11 +14,13 @@ use zeroize::Zeroizing;
 
 pub type SmallKey = Zeroizing<[u8; 16]>;
 
-/// Why a key could not be had. The three cases call for different acts of the person, so they stay apart.
+/// Why a key could not be had. These cases call for different acts of the person, so they stay apart.
 #[derive(Debug)]
 pub enum KeyError {
     NoRight(String),
     Unreachable(String),
+    /// The server has looked at what it was given, and it does not fit. So this person may ask it for that.
+    Wrong(String),
     Other(String),
 }
 
@@ -27,7 +29,9 @@ impl fmt::Display for KeyError {
         match self {
             KeyError::NoRight(what) => write!(f, "no right to {what}"),
             KeyError::Unreachable(why) => write!(f, "the key server does not answer: {why}"),
-            KeyError::Other(why) => write!(f, "the key server refused: {why}"),
+            KeyError::Wrong(why) | KeyError::Other(why) => {
+                write!(f, "the key server refused: {why}")
+            }
         }
     }
 }
@@ -49,13 +53,17 @@ pub trait KeyServer: Sync {
 }
 
 /// Whether the key server lets this person open something with the key of this folder. It is given something that no key opens, and what it says to that is another thing than what it says
-/// to somebody who may not ask. So it can also be asked about a folder that is still on its way, of which the forge has nothing that could be opened.
+/// to somebody who may not ask. So it can also be asked about a folder that is still on its way, of which the forge has nothing that could be opened. Every other answer is an error: with
+/// it the guard would let a push go that nobody has looked at.
 pub fn lets_open(keys: &dyn KeyServer, unit: &str) -> Result<bool> {
     let nothing = format!("vault:v1:{}", B64.encode([0; 44]));
-    match keys.unwrap(unit, "", &nothing).map_err(|e| e.downcast()) {
-        Err(Ok(KeyError::NoRight(_))) => Ok(false),
-        Err(Ok(e @ KeyError::Unreachable(_))) => Err(e.into()),
-        _ => Ok(true),
+    let Err(e) = keys.unwrap(unit, "", &nothing) else {
+        return Ok(true);
+    };
+    match e.downcast_ref() {
+        Some(KeyError::NoRight(_)) => Ok(false),
+        Some(KeyError::Wrong(_)) => Ok(true),
+        _ => Err(e),
     }
 }
 
@@ -276,7 +284,7 @@ impl Bao {
             )))),
             500..=599 => Err(anyhow!(KeyError::Unreachable(format!("{status}")))), // sealed, starting, or a proxy without a server behind it
             // `min_decryption_version`, see rekey.rs
-            _ if text.contains("disallowed by policy (too old)") => Err(anyhow!(KeyError::Other(
+            _ if text.contains("disallowed by policy (too old)") => Err(anyhow!(KeyError::Wrong(
                 "this was locked before the folder got its new key, and the server accepts nothing so old any more (`min_decryption_version`). `cflk open` brings the newest state; an old copy opens with the emergency key alone; and when the forge itself has nothing newer, an operator has to lower that number again".into()
             ))),
             _ => {
@@ -284,7 +292,11 @@ impl Bao {
                     .ok()
                     .map(|v| v["errors"].to_string())
                     .unwrap_or_default();
-                Err(anyhow!(KeyError::Other(format!("{status} {why}"))))
+                let why = format!("{status} {why}");
+                Err(anyhow!(match status {
+                    400 => KeyError::Wrong(why),
+                    _ => KeyError::Other(why),
+                }))
             }
         }
     }
@@ -413,13 +425,19 @@ mod tests {
     #[test]
     fn what_no_key_opens_tells_whether_somebody_may_open() {
         let says = |answer| lets_open(&Says(answer), "u").ok();
-        let no = || Err(KeyError::NoRight("open u".into()).into());
-        let silent = || Err(KeyError::Unreachable("503".into()).into());
-        assert_eq!(says(no), Some(false));
-        assert_eq!(says(silent), None);
-        // it was not asked for nothing: this one may open what fits
-        let nonsense = || Err(KeyError::Other("400: invalid ciphertext".into()).into());
-        assert_eq!(says(nonsense), Some(true));
+        assert_eq!(
+            says(|| Err(KeyError::NoRight("".into()).into())),
+            Some(false)
+        );
+        // it does not fit, so it was looked at
+        assert_eq!(says(|| Err(KeyError::Wrong("".into()).into())), Some(true));
+        // everything else says nothing: a server that is closed, one that has too much to do, a program that was to give a new token and cannot
+        assert_eq!(
+            says(|| Err(KeyError::Unreachable("503".into()).into())),
+            None
+        );
+        assert_eq!(says(|| Err(KeyError::Other("429".into()).into())), None);
+        assert_eq!(says(|| bail!("cflk.tokenCommand: exit status: 1")), None);
     }
 
     /// There is no server here and no way to get a token: whoever asks for one gets an error.

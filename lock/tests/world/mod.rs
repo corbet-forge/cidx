@@ -31,8 +31,8 @@ pub struct Keys {
     pub asked: usize,
     /// How long (in milliseconds) a token holds that says when it was made: `anna@<since 1970>`.
     pub holds: Option<u128>,
-    /// So many of the next questions are refused: a login that has run out, and is renewed right after that.
-    pub late: usize,
+    /// What it says to the next questions, whatever they are: 403 for a login that has run out and is renewed right after that, 429 when it has too much to do.
+    pub next: Vec<u16>,
 }
 
 pub struct World {
@@ -62,9 +62,8 @@ fn answer(keys: &Mutex<Keys>, person: &str, path: &str, body: &Value) -> (u16, V
     if k.holds.is_some_and(old) {
         return (403, json!({"errors": ["permission denied"]}));
     }
-    if k.late > 0 {
-        k.late -= 1;
-        return (403, json!({"errors": ["permission denied"]}));
+    if !k.next.is_empty() {
+        return (k.next.remove(0), json!({"errors": ["not now"]}));
     }
     let mut w = path.trim_start_matches("/v1/transit/").split('/');
     let (what, name) = (w.next().unwrap().to_string(), w.next().unwrap().to_string());
@@ -560,7 +559,7 @@ pub fn next() -> usize {
 }
 
 /// Everything once more, as it is at this moment: the forge, and these people with their computers.
-pub fn twins<'a>(w: &'a World, people: [&Person; 2]) -> [Person<'a>; 2] {
+pub fn twins<'a, const N: usize>(w: &'a World, people: [&Person; N]) -> [Person<'a>; N] {
     let dir = w.dir.path().join(format!("twin-{}", next()));
     std::fs::create_dir(&dir).unwrap();
     let mut c = Command::new("cp");

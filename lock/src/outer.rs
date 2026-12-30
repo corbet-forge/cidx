@@ -92,18 +92,38 @@ impl Around {
         Some(ask("merge")?.strip_prefix("refs/heads/")?.into())
     }
 
-    /// Fetches the branch that this one follows, or else all branches of the forge.
-    pub fn fetch(&self, forge: &str) -> Result<()> {
+    /// Fetches the branch that this one follows, or else all branches of the forge, and gives their newest commits. What git still has of other branches (`refs/remotes`) may be gone there long
+    /// since, so it says nothing about the forge.
+    pub fn fetch(&self, forge: &str) -> Result<Vec<String>> {
         self.fetch_only(forge, &self.follows(forge).unwrap_or("*".into()))
     }
 
     /// One branch of the forge, or all of them (`*`). Never the locked ones: with an archive in them that would take hours.
-    pub fn fetch_only(&self, forge: &str, one: &str) -> Result<()> {
+    pub fn fetch_only(&self, forge: &str, one: &str) -> Result<Vec<String>> {
         let one = format!("+refs/heads/{one}:refs/remotes/{forge}/{one}");
         let locked = "^refs/heads/cflk/*";
-        self.git
-            .out(&["fetch", "-q", "--no-tags", forge, &one, locked])
-            .map(drop)
+        // `--verbose`: also those in which nothing is new. `--no-prune`: a person may have set that, but then lines come too that name no commit
+        let how = [
+            "fetch",
+            "--porcelain",
+            "--verbose",
+            "--no-tags",
+            "--no-prune",
+        ];
+        let all = self.git.out(&[&how[..], &[forge, &one, locked]].concat())?;
+        // "<what> <commit before> <commit> <its name here>", and the first of these may be a space
+        let new = all.lines().filter_map(|l| l.rsplit(' ').nth(1));
+        Ok(new.map(String::from).collect())
+    }
+
+    /// The same in a locked folder, without asking: `cflk` has brought its newest state already.
+    pub fn newest_known(&self) -> Result<Vec<String>> {
+        let at = match self.follows("origin") {
+            Some(one) => format!("refs/remotes/origin/{one}"),
+            None => "refs/remotes/origin".into(),
+        };
+        let ask = ["for-each-ref", "--format=%(objectname)", &at];
+        Ok(self.git.out(&ask)?.lines().map(String::from).collect())
     }
 
     /// Whether the forge has the commit that brings the ordinary one there. Also when that one is gone from there again by now, renamed or locked anew, and also when it is joined here
@@ -111,27 +131,14 @@ impl Around {
     ///
     /// Before that commit there was nothing at that place, and it is none of those that were known when the folder was unlocked (`before`, see `stands`). Many a branch has brought
     /// something there before it was locked: a draft that nobody has joined, or the one that somebody has not pulled yet. With these alone the files would go here long before the
-    /// others come.
-    pub fn comes(&self, forge: &str, before: &BTreeSet<String>) -> Result<bool> {
-        let git = &self.git;
-        let mut from = match self.follows(forge) {
-            Some(one) => {
-                let up = format!("refs/remotes/{forge}/{one}");
-                if !git.there(&up)? {
-                    return Ok(false);
-                }
-                vec![up]
-            }
-            // which one he will join cannot be known
-            None => vec![
-                format!("--exclude=refs/remotes/{forge}/cflk/*"),
-                format!("--glob=refs/remotes/{forge}"),
-            ],
-        };
+    /// others come. `newest`: what the forge has at this moment, see `fetch`. Of all its branches when this one follows none, because which one he will join cannot be known.
+    pub fn comes(&self, newest: &[String], before: &BTreeSet<String>) -> Result<bool> {
         // as far as they are here: one that was never sent only the one has who made it
-        let known = git.objects(&before.iter().map(String::as_str).collect())?;
-        from.extend(known.keys().map(|id| format!("^{id}")));
-        Ok(!self.bring(&from)?.is_empty())
+        let before = before.iter().map(String::as_str).collect();
+        let known = self.git.objects(&before)?;
+        let known = known.keys().map(|id| format!("^{id}"));
+        let from: Vec<String> = newest.iter().cloned().chain(known).collect();
+        Ok(!newest.is_empty() && !self.bring(&from)?.is_empty())
     }
 
     /// What this repository has when something in it becomes an ordinary folder again, for `comes` on the computers of the others: all those that have brought something to its place
@@ -177,9 +184,10 @@ impl Around {
     }
 
     /// Takes that place out of its list; the files stay. `ask`: only whether it can be done. Not when what was noted for the next commit is neither in the last one
-    /// nor in the file, for then it would be nowhere any more.
+    /// nor in the file, for then it would be nowhere any more. And not while git was told to say nothing about some of it, for then it would not say that either.
     fn let_go(&self, ask: bool) -> Result<()> {
         let (_, git) = self.called();
+        all_seen(&self.git, &[&self.inside], &git)?;
         let lost = |what: &str| {
             anyhow!("something in it was noted for the next commit and has changed since then; `{git} add` it once more, then the same command again: {what}")
         };
@@ -697,8 +705,6 @@ impl Outer {
         let id = begun.map_or_else(|| self.new_number(&place), |u| u.id);
         let around = self.around(&place, &id)?;
         // now, and not after hours of sending
-        let (_, git) = around.called();
-        all_seen(&around.git, &[&around.inside], &git).with_context(|| place.clone())?;
         if around.holds()? {
             around.let_go(true).with_context(|| place.clone())?;
         }

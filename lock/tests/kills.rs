@@ -80,9 +80,11 @@ fn dies(p: &Person, how: Death, n: usize, args: &[&str]) -> bool {
     came && the_forge_starts_again(p)
 }
 
-/// It is another computer, and clears away by itself what a death has left there.
+/// It is another computer, and clears away by itself what a death has left there. A twin has one of its own.
 fn the_forge_starts_again(p: &Person) -> bool {
-    for f in world::files(&p.world.forge()) {
+    let its_own = p.home.parent().unwrap().join("forge.git");
+    let forge = Some(its_own).filter(|f| f.exists());
+    for f in world::files(&forge.unwrap_or(p.world.forge())) {
         if f.extension().is_some_and(|e| e == "lock") {
             let _ = fs::remove_file(f);
         }
@@ -194,9 +196,13 @@ type Files = BTreeMap<PathBuf, Vec<u8>>;
 fn lying(p: &Person, folder: &str) -> Files {
     let top = p.repo.join(folder);
     let all = world::files(&top).into_iter();
+    // What cflk writes beside a file before it changes places with it. A death between the two leaves the one beside `.git` there for good, some forty bytes; the ignore list of the folder
+    // names all of these, so nothing of them is ever saved.
     let ours = |f: &PathBuf| {
-        f.components()
-            .any(|c| c.as_os_str().to_string_lossy().starts_with(".cflk-new-"))
+        f.components().any(|c| {
+            let name = c.as_os_str().to_string_lossy();
+            name.starts_with(".cflk-new-") || name.starts_with(".git.cflk-")
+        })
     };
     let all = all.filter(|f| !ours(f) && !f.ends_with(".git"));
     all.map(|f| (f.strip_prefix(&top).unwrap().into(), fs::read(&f).unwrap()))
@@ -291,33 +297,45 @@ fn opening() {
     });
 }
 
+/// Each death in a world of its own, here and wherever something is locked: with one more folder for each of them every command would have more to do than the one before, and the last
+/// moment would never come.
 #[test]
 fn locking() {
+    let w = World::new();
+    let (anna, ben) = (w.person("anna"), w.person("ben"));
+    anna.begin();
+    anna.write("law/a.txt", "tracked\n");
+    anna.run("git", &["add", "law"]);
+    anna.run("git", &["commit", "-qm", "open so far"]);
+    let mut all = vec![
+        ("a.txt", b"tracked\n".to_vec()),
+        ("sub/b.txt", b"new\n".to_vec()),
+        ("in/i.txt", b"inner\n".to_vec()),
+    ];
+    if lfs_is_here() {
+        all.push(("film.mkv", film(7)));
+    }
+    for (name, what) in &all {
+        anna.write(&format!("law/{name}"), what);
+    }
+    anna.run("cflk", &["lock", "law/in"]);
     every_moment(|how, first, step| {
-        let w = World::new();
-        let anna = w.person("anna");
-        anna.begin();
         let mut came = 0;
         for n in (first..).step_by(step) {
-            let (when, f) = (format!("{how:?} {n}"), format!("f{n}"));
-            anna.write(&format!("{f}/a.txt"), format!("tracked {n}\n"));
-            anna.run("git", &["add", &f]);
-            anna.run("git", &["commit", "-qm", "open so far"]);
-            anna.write(&format!("{f}/sub/b.txt"), "new\n");
-            anna.write(&format!("{f}/in/i.txt"), "inner\n");
-            anna.run("cflk", &["lock", &format!("{f}/in")]);
-            let died = dies(&anna, how, n, &["lock", &f]);
+            let when = format!("{how:?} {n}");
+            let [anna, ben] = twins(&w, [&anna, &ben]);
+            let died = dies(&anna, how, n, &["lock", "law"]);
             if died {
                 came += 1;
                 // it may have come to its end but for the last word
-                let o = go_on(&anna, &["lock", &f]);
+                let o = go_on(&anna, &["lock", "law"]);
                 let said = String::from_utf8_lossy(&o.stderr).into_owned();
                 assert!(
                     o.status.success() || said.contains("is locked already"),
                     "{when}: {said}"
                 );
             }
-            assert_eq!(anna.run("git", &["ls-files", &f]), "", "{when}");
+            assert_eq!(anna.run("git", &["ls-files", "law"]), "", "{when}");
             assert_eq!(
                 anna.run("git", &["ls-files", "-o", "--exclude-standard"]),
                 "",
@@ -327,25 +345,22 @@ fn locking() {
             // at most the word that the inner one hangs on it now was still to be sent
             goes_on(&anna, &["save"], &when);
             let said = anna.run("cflk", &["save"]);
-            assert!(
-                said.contains(&format!("{f}: nothing new")),
-                "{when}: {said}"
-            );
+            assert!(said.contains("law: nothing new"), "{when}: {said}");
             tidy_up(&anna);
+            // everything that belongs to it is at the forge, and nothing else
+            ben.run("cflk", &["open"]);
+            for p in [&anna, &ben] {
+                for (name, what) in &all {
+                    let is = fs::read(p.repo.join("law").join(name)).unwrap();
+                    assert!(is == *what, "{when}, {}: {name}", p.name);
+                }
+            }
+            assert_eq!(ben.run("cflk", &["status"]), anna.run("cflk", &["status"]));
+            fs::remove_dir_all(anna.home.parent().unwrap()).unwrap();
             if !died {
                 break;
             }
         }
-        // everything that belongs to one of the numbers is at the forge, and nothing else
-        let ben = w.person("ben");
-        ben.run("cflk", &["open"]);
-        for n in (first..).step_by(step).take(came) {
-            let read = |f: &str| ben.read(&format!("f{n}/{f}"));
-            let all = (read("a.txt"), read("sub/b.txt"), read("in/i.txt"));
-            let right = (format!("tracked {n}\n"), "new\n".into(), "inner\n".into());
-            assert_eq!(all, right, "{how:?} {n}");
-        }
-        assert_eq!(ben.run("cflk", &["status"]), anna.run("cflk", &["status"]));
         came
     });
 }
@@ -505,24 +520,25 @@ fn renaming() {
 /// Two working copies of one repository. In the further one git has to keep its hands off (`git worktree remove`) before anything there is hidden from it.
 #[test]
 fn in_a_further_working_copy() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
     every_moment(|how, first, step| {
-        let w = World::new();
-        let anna = w.person("anna");
-        anna.begin();
-        let repo = anna.home.join("second");
-        anna.run("git", &["worktree", "add", "-q", repo.to_str().unwrap()]);
-        let there = Person {
-            world: &w,
-            name: anna.name.clone(),
-            home: anna.home.clone(),
-            repo,
-            more: anna.more.clone(),
-        };
-        let told = anna.repo.join(".git/worktrees/second/locked");
-        let list = anna.repo.join(".git/info/exclude");
         let mut came = 0;
         for n in (first..).step_by(step) {
             let when = format!("{how:?} {n}");
+            let [anna] = twins(&w, [&anna]);
+            let repo = anna.home.join("second");
+            anna.run("git", &["worktree", "add", "-q", repo.to_str().unwrap()]);
+            let there = Person {
+                world: &w,
+                name: anna.name.clone(),
+                home: anna.home.clone(),
+                repo,
+                more: anna.more.clone(),
+            };
+            let told = anna.repo.join(".git/worktrees/second/locked");
+            let list = anna.repo.join(".git/info/exclude");
             let kept = |f: &str| {
                 let hidden = fs::read_to_string(&list).unwrap();
                 let hidden = hidden.lines().any(|l| l == format!("/{f}"));
@@ -535,20 +551,17 @@ fn in_a_further_working_copy() {
             };
             // locked in the further one, then opened in the first one; and the other way round
             let mut died = false;
-            for (f, p, q) in [
-                (format!("f{n}"), &there, &anna),
-                (format!("g{n}"), &anna, &there),
-            ] {
+            for (f, p, q) in [("one", &there, &anna), ("two", &anna, &there)] {
                 p.write(&format!("{f}/a.txt"), format!("text {n}\n"));
                 p.write(&format!("{f}/in/i.txt"), "inner\n");
                 p.run("cflk", &["lock", &format!("{f}/in")]);
                 lift();
-                let first = dies(p, how, n, &["lock", &f]);
+                let first = dies(p, how, n, &["lock", f]);
                 if p.repo == there.repo {
-                    kept(&f);
+                    kept(f);
                 }
                 if first {
-                    let o = go_on(p, &["lock", &f]);
+                    let o = go_on(p, &["lock", f]);
                     let said = String::from_utf8_lossy(&o.stderr).into_owned();
                     assert!(
                         o.status.success() || said.contains("is locked already"),
@@ -560,8 +573,8 @@ fn in_a_further_working_copy() {
                 tidy_up(p);
                 lift();
                 let second = dies(q, how, n, &["open"]);
-                if q.repo == there.repo && q.repo.join(&f).exists() {
-                    kept(&f);
+                if q.repo == there.repo && q.repo.join(f).exists() {
+                    kept(f);
                 }
                 goes_on(q, &["open"], &when);
                 tidy_up(q);
@@ -578,6 +591,7 @@ fn in_a_further_working_copy() {
                 died |= first || second;
             }
             came += usize::from(died);
+            fs::remove_dir_all(anna.home.parent().unwrap()).unwrap();
             if !died {
                 break;
             }
@@ -589,42 +603,43 @@ fn in_a_further_working_copy() {
 /// An ordinary folder again: for whoever unlocks it, and then for somebody else.
 #[test]
 fn unlocking() {
+    let w = World::new();
+    let (anna, ben) = (w.person("anna"), w.person("ben"));
+    anna.begin();
+    for (name, text) in [
+        ("a.txt", "old\n"),
+        ("sub/b.txt", "deep\n"),
+        ("in/i.txt", "inner\n"),
+    ] {
+        anna.write(&format!("law/{name}"), text);
+    }
+    if lfs_is_here() {
+        anna.write("law/film.mkv", film(7));
+    }
+    anna.run("cflk", &["lock", "law/in", "law"]);
+    ben.run("cflk", &["open"]);
+    anna.write("law/a.txt", "newer\n");
+    let right = |p: &Person, when: &str| {
+        assert_eq!(p.read("law/a.txt"), "newer\n", "{when}");
+        assert_eq!(p.read("law/sub/b.txt"), "deep\n", "{when}");
+        assert_eq!(p.read("law/in/i.txt"), "inner\n", "{when}");
+        if lfs_is_here() {
+            let there = fs::read(p.repo.join("law/film.mkv")).unwrap();
+            assert!(there == film(7), "{when}: {} bytes", there.len());
+        }
+    };
     every_moment(|how, first, step| {
-        let w = World::new();
-        let (anna, ben) = (w.person("anna"), w.person("ben"));
-        anna.begin();
         let mut came = 0;
         for n in (first..).step_by(step) {
-            let (when, f) = (format!("{how:?} {n}"), format!("f{n}"));
-            for (name, text) in [
-                ("a.txt", "old\n"),
-                ("sub/b.txt", "deep\n"),
-                ("in/i.txt", "inner\n"),
-            ] {
-                anna.write(&format!("{f}/{name}"), text);
-            }
-            if lfs_is_here() {
-                anna.write(&format!("{f}/film.mkv"), film(n as u8));
-            }
-            anna.run("cflk", &["lock", &format!("{f}/in"), &f]);
-            ben.run("cflk", &["open"]);
-            anna.write(&format!("{f}/a.txt"), format!("newer {n}\n"));
-            let right = |p: &Person, when: &str| {
-                let read = |name: &str| p.read(&format!("{f}/{name}"));
-                assert_eq!(read("a.txt"), format!("newer {n}\n"), "{when}");
-                assert_eq!(read("sub/b.txt"), "deep\n", "{when}");
-                assert_eq!(read("in/i.txt"), "inner\n", "{when}");
-                if lfs_is_here() {
-                    let there = fs::read(p.repo.join(&f).join("film.mkv")).unwrap();
-                    assert!(there == film(n as u8), "{when}: {} bytes", there.len());
-                }
-            };
-            let died = dies(&anna, how, n, &["unlock", &f]);
+            let when = format!("{how:?} {n}");
+            let [anna, ben] = twins(&w, [&anna, &ben]);
+            let its_own = anna.home.parent().unwrap().to_path_buf();
+            let died = dies(&anna, how, n, &["unlock", "law"]);
             right(&anna, &when);
             if died {
                 came += 1;
                 // it may have come to its end but for the last word
-                let o = go_on(&anna, &["unlock", &f]);
+                let o = go_on(&anna, &["unlock", "law"]);
                 let said = String::from_utf8_lossy(&o.stderr).into_owned();
                 assert!(
                     o.status.success() || said.contains("is not locked, or not open here"),
@@ -634,7 +649,7 @@ fn unlocking() {
             }
             // all of it goes into the repository around it, and nothing of the one that stays locked
             let noted = anna.run("git", &["status", "--porcelain", "-uall"]);
-            let has = |name: &str| noted.contains(&format!("A  {f}/{name}\n"));
+            let has = |name: &str| noted.contains(&format!("A  law/{name}\n"));
             assert!(has("a.txt") && has("sub/b.txt"), "{when}: {noted}");
             assert!(!lfs_is_here() || has("film.mkv"), "{when}: {noted}");
             assert!(
@@ -665,6 +680,7 @@ fn unlocking() {
                     "{when}: {status}"
                 );
             }
+            fs::remove_dir_all(its_own).unwrap();
             if !died && !killed {
                 break;
             }
@@ -717,11 +733,6 @@ fn older_versions() {
             let died = dies(&p, how, n, &args);
             if died {
                 came += 1;
-                for f in world::files(&its_own.join("forge.git")) {
-                    if f.extension().is_some_and(|e| e == "lock") {
-                        let _ = fs::remove_file(f);
-                    }
-                }
                 goes_on(&p, &args, &when);
             }
             let is = end(&p);
