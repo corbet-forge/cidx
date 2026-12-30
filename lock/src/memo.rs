@@ -3,7 +3,10 @@
 //! Not in git's settings, for two reasons. Every question to git starts a program, and ten folders cost two seconds that way on a busy machine. And
 //! a file that is replaced as a whole changes several things in one step: a kill leaves the old or the new, never a half of it.
 
-use crate::{git, store::Head};
+use crate::{
+    git,
+    store::{Head, Older},
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File, path::Path};
@@ -122,6 +125,9 @@ pub struct Memo {
     /// It is one again here. Only its history still lies in its repository, and its number is known.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub over: bool,
+    /// The same as in its head, and not at the forge yet; the next push says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older: Option<Older>,
 }
 
 const NAME: &str = "memo.json";
@@ -146,6 +152,7 @@ impl Memo {
             head,
             ending: false,
             over: false,
+            older: None,
         }
     }
 

@@ -805,7 +805,10 @@ impl Unit {
         // before this commit, would take what is saved here for something that lies open out there.
         self.point()?;
         // commits made by hand and a branch that is new are news for the forge too
-        let new = self.commit(outer, &look, message, &[])? || look.unsent() || memo.renamed;
+        let new = self.commit(outer, &look, message, &[])?
+            || look.unsent()
+            || memo.renamed
+            || memo.older.is_some();
         guard::save(outer, self)?;
         let want = Want {
             from: Some(format!("refs/heads/{b}")),

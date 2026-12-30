@@ -120,8 +120,8 @@ fn left(g: &Repo, since: &[String]) -> Option<BTreeSet<String>> {
         }
         // what a merge joins may have been laid out here too, when both sides had changed it
         out.extend(versions.split(' ').skip(2).map(String::from));
-        // a commit touches no file
-        if !what.starts_with("commit") {
+        // a commit touches no file, and neither does `cflk lock --older` when it gives the branches another history
+        if !what.starts_with("commit") && !what.starts_with("cflk: ") {
             out.extend(from.split(' ').next().map(String::from));
         }
     }

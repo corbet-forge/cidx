@@ -235,27 +235,7 @@ impl Repo {
     }
 
     pub fn bytes(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
-        let mut c = self.cmd(args);
-        c.stdout(Stdio::piped()).stderr(Stdio::piped());
-        if input.is_some() {
-            c.stdin(Stdio::piped());
-        }
-        let mut child = c.spawn().context("git cannot be started")?;
-        // fed from a thread of its own: git may answer before it has read everything
-        let o = std::thread::scope(|s| {
-            if let (Some(mut i), Some(data)) = (child.stdin.take(), input) {
-                s.spawn(move || i.write_all(data).ok());
-            }
-            child.wait_with_output()
-        })?;
-        if !o.status.success() {
-            bail!(
-                "git {}: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&o.stderr).trim()
-            );
-        }
-        Ok(o.stdout)
+        answer(self.cmd(args), args, input)
     }
 
     /// For what changes something here, and reads what. All of that lies ready before git starts: from a pipe it would take the end of a killed `cflk` for the
@@ -414,6 +394,30 @@ impl Repo {
     pub fn has(&self, object: &str) -> Result<bool> {
         self.yes(&["cat-file", "-e", object])
     }
+}
+
+/// What such a git says. `args`: to name it when it fails.
+pub fn answer(mut c: Command, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        c.stdin(Stdio::piped());
+    }
+    let mut child = c.spawn().context("git cannot be started")?;
+    // fed from a thread of its own: git may answer before it has read everything
+    let o = std::thread::scope(|s| {
+        if let (Some(mut i), Some(data)) = (child.stdin.take(), input) {
+            s.spawn(move || i.write_all(data).ok());
+        }
+        child.wait_with_output()
+    })?;
+    if !o.status.success() {
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+    }
+    Ok(o.stdout)
 }
 
 /// A file for a list, gone when nobody has it open any more: its name goes before anything is written into it.

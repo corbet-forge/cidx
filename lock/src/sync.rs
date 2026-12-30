@@ -252,6 +252,7 @@ impl Unit {
             if own {
                 // unless it was renamed once more meanwhile
                 m.renamed &= m.at.differs(&head.at, true);
+                m.older = m.older.take().filter(|o| *o != head.older);
             } else if head.at.differs(&m.head.at, around) {
                 // Somebody gave it another place, and whoever is first at the forge is right: a name given here in the same moment is dropped.
                 m.renamed = false;
@@ -424,7 +425,10 @@ impl Unit {
             head.at = memo.at.clone();
             head.at.place = self.place.clone();
         }
-        let news = head.refs != before || (memo.renamed && head.at != memo.head.at);
+        let older = memo.older.filter(|o| *o != head.older);
+        let news =
+            head.refs != before || (memo.renamed && head.at != memo.head.at) || older.is_some();
+        head.older = older.unwrap_or(head.older);
         if !news && !anew && (old.is_some() || before.is_empty()) {
             if memo.renamed {
                 self.change(|m| m.renamed = false)?; // the forge has that name already

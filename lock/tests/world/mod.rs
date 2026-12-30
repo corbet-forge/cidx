@@ -471,7 +471,9 @@ impl Person<'_> {
         let at = self.repo.join(".git/cflk").join(self.id(place));
         let at = at.join("memo.json");
         let mut memo: Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
-        assert!(!memo[key].is_null(), "{key} is not in {memo}");
+        // a mark that is not set does not stand in it
+        let known = !memo[key].is_null() || value == true;
+        assert!(known, "{key} is not in {memo}");
         memo[key] = value;
         std::fs::write(at, memo.to_string()).unwrap();
     }

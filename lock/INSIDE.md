@@ -13,6 +13,7 @@ For whoever changes the code. What it does for people stands in the [README](REA
 | `src/join.rs`, `src/exchange.rs` | joining what others have saved; many files change places, and a death in the middle is put right |
 | `src/moving.rs` | another name or place |
 | `src/ending.rs` | a locked folder becomes an ordinary one again |
+| `src/older.rs`, `src/pack.rs` | older versions: out of the history of the ordinary repository, into that of the folder; many new commits in one file for git |
 | `src/sync.rs`, `src/store.rs` | blocks to and from the forge; how a state lies there |
 | `src/seal.rs`, `src/keys.rs` | the lock on one block (`age`); the key server |
 | `src/lfs.rs` | big files |
@@ -86,6 +87,13 @@ Every git that is started under `work` or `lock` holds that lock too (`Repo::hol
 
 **Unlock** (`ending.rs`): save and join, all big files here → the last state is sent, and its head says that it is the last one (`Head::ended`) → what is locked in it hangs on what lies around it → pointer and ignore lines away → its files into the list around it → over (`Memo::over`; the repository of the folder stays, with its older versions). `Memo::ending` stands during all of it: the guard lets these files through, and after a death the next command goes on. For everybody else the ended folder stays as it is, hidden and open, until the repository around it brings the ordinary one: git would write over hidden files, so `cflk open` takes them away just before, and only when each of them is saved. A head that has ended has the form 2, because 0.2 would not see the word and go on saving.
 
+**Older versions** (`older.rs`): one way through all old commits, the ones before first. Each folder that lay at the top is cut once (`Cut`): that gives it without the place, and what lay there. From that come two lines of new commits, by one rule (`Left`): a commit that changes nothing of what counts goes, unless it joins two lines that are both still there. Both are written as packs that nobody knows yet (`pack.rs`; one process for each of 50,000 commits would take an hour). Then: the locked part goes into the repository of the folder, and a merge that changes no file joins it → to the forge, in one push with what everybody's guard has to know (`Head::older`) → the open part, and git itself is asked whether it is right (`Plan::check`) → second names for the old and the new (`refs/cflk/before/…`, `refs/cflk/after/…`) → all branches in one step of git, each only if it still stands where it was seen. After a death before that step the same command begins anew; from the same old commits come the same new ones.
+
+- The merge names the old versions first and the locked state last: `git blame` goes along the first one that has the line, and so it names who wrote it and not who locked it.
+- A branch that only the forge has gets no branch here: its new history waits under `refs/cflk/after/…/forge/` for the push.
+- The guard goes by commits, not by files: `Older::first` are the first old ones that held the place, and every later one has one of them before it. `Older::instead`, what came in the place of those at the forge, ends the search, so that a push costs the same in a large repository. It also says that everything before it was open at the forge already; otherwise the push of the new history would be refused for every file that lies in the locked folder too. As long as the forge has the old history itself, everybody goes on with it.
+- An interrupted run leaves a folder `tmp-…` with packs behind, and names under `refs/cflk/`; the next one clears both away.
+
 **A new key** (`rekey.rs`): the key server makes a new version of the folder's key → `begun.json`, with a new name key → big files, locked anew under the new names → a push like every other, with everything in one fresh pack and only if the branch still stands where it was seen → `rekey/` goes. Four things hold it together:
 
 - The old versions of the key still open. So the forge has something at every moment that everybody can open, and a death anywhere costs at most one more version of the key.
@@ -122,6 +130,8 @@ Inside, a big file is what git-lfs makes of it: a note in git, the content besid
 | `git add` with a list of names compares each of them with every file | `update-index --stdin`, or an archive of 100,000 mails takes minutes longer |
 | `cat-file --batch-check` looks twice for each object that is not there | with many names the guard lists all that there is instead (`--batch-all-objects`) |
 | An object file that a power cut left empty counts as there, and is never written again | the README says how to get a folder anew |
+| `git diff-tree --stdin` prints each pair it was given, leaves out the last one when its line does not end, and takes no pattern while `GIT_LITERAL_PATHSPECS` is set | `Plan::check` compares the whole answer with the whole question |
+| `git pack-objects` and `git index-pack` wait for each other when nobody reads | one thread writes the list, then both are waited for |
 | Settings of a person change what commands print | plumbing commands, and `tests/settings/odd` |
 | Hooks go on after one has refused, and git-lfs then sends big files openly | a refusal ends the `git push` itself |
 | `git lfs push` names only the first big file that is missing of each hundred it asks for | the rest is asked for once more, one by one, until nothing is missing (`lfs::lacking`); or `cflk tidy` clears away the last copy |
@@ -136,6 +146,8 @@ Inside, a big file is what git-lfs makes of it: a note in git, the content besid
 | `CFLK_MOMENT="…"` | one of these alone, by the name that a failure prints |
 | `CFLK_DAYS=200 cargo test --test everyday` | days of ordinary work by chance; `CFLK_DAY=<number>` repeats one |
 | `CFLK_STORMS=50 cargo test --test storm` | several programs at once, killed now and then; `CFLK_STORM=<number>`, `CFLK_STEPS` |
+| `CFLK_FROM=<number> cargo test --test older every` | other histories by chance, from this number on; a failure names its own |
+| `cargo test --release --test older -- --ignored --nocapture` | how long older versions take, `CFLK_COMMITS=100000` |
 | `CFLK_SETTINGS=tests/settings/odd cargo test` | everything with strange settings of git |
 | `CFLK_LANGUAGE=de cargo test` | everything with a git that speaks another language |
 

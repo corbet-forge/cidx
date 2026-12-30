@@ -290,7 +290,7 @@ fn lock_one(
         let locked = object_path(way.store.repo.dir.clone(), &locked);
         if damaged.get() {
             // only now it was seen that it is not the right one any more; all others were fetched before
-            fetch_locked(way.store, &[(name.into(), id.clone())])?;
+            fetch_named(way.store, &[(name.into(), id.clone())])?;
         }
         let from = BufReader::with_capacity(1 << 20, File::open(&locked)?);
         let done = seal::open(keys, &unit.id, name, from).and_then(|mut open| lock(&mut open));
@@ -572,7 +572,7 @@ pub fn hand_over(
         let far = sources.locked(&far)?;
         if !far.is_empty() {
             // one that is missing after this is named by `lock_one`
-            if let Err(e) = fetch_locked(way.store, &far) {
+            if let Err(e) = fetch_named(way.store, &far) {
                 eprintln!("cflk: not every big file could be fetched: {e:#}");
             }
         }
@@ -605,8 +605,8 @@ pub fn hand_over(
     Ok(notes)
 }
 
-/// Fetches the locked forms of big files, as they lie at the forge, into this store.
-fn fetch_locked(store: &Store, notes: &[(String, String)]) -> Result<()> {
+/// Fetches the big files that these notes name, as they lie at the forge, into this store.
+fn fetch_named(store: &Store, notes: &[(String, String)]) -> Result<()> {
     with_notes(store, notes, |c| {
         // only these, also where git-lfs is set to bring whatever is new anywhere
         let only = ["-c", "lfs.fetchrecentalways=false"];
@@ -1064,6 +1064,82 @@ fn cloned(from: &Path, oid: &str, to: &Path) -> bool {
     good
 }
 
+/// The big files of older versions, on their way from the repository around a folder into its own: they go where git-lfs keeps the folder's copies, and `send` locks
+/// them from there. `files`: their size, and a name. What this computer does not have comes from the forge, where it is still an open big file of that repository. One
+/// that cannot be had stops everything, because without it nobody could ever open that version.
+pub fn take_over(
+    unit: &Unit,
+    around: &Repo,
+    files: &BTreeMap<String, (u64, String)>,
+) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    unit.store.make()?;
+    let there = match unit.last()? {
+        Some((commit, head)) => Some((notes_in(unit, &commit)?, head)),
+        None => None,
+    };
+    let place = |oid: &str| object_path(unit.git.dir.clone(), oid);
+    let mut wanted = Vec::new();
+    for (oid, (size, name)) in files {
+        // the forge has it locked: a version from after the locking names it too
+        let known = match &there {
+            Some((notes, head)) => notes.contains_key(&note_name(head, oid)?),
+            None => false,
+        };
+        if !known && !place(oid).exists() {
+            wanted.push((oid, *size, name));
+        }
+    }
+    let said = around.out(&["lfs", "env"])?;
+    let media = said.lines().find_map(|l| l.strip_prefix("LocalMediaDir="));
+    let media = Path::new(media.context("git-lfs does not say where it keeps its copies")?);
+    let aside = unit.git.dir.join("lfs/tmp");
+    std::fs::create_dir_all(&aside)?;
+    // a file has its name only when all of it is there: a death in the middle must not leave half a film behind as the whole one
+    let into = |made: &Path, oid: &str| -> Result<()> {
+        let to = place(oid);
+        std::fs::create_dir_all(to.parent().context("no folder")?)?;
+        std::fs::rename(made, to)?;
+        Ok(())
+    };
+    let copied = side_by_side(&wanted, |(oid, ..)| {
+        let from = media.join(&oid[..2]).join(&oid[2..4]).join(oid);
+        let made = aside.join(format!("cflk-{}", crate::store::random_hex(8)));
+        let good = cloned(&from, oid, &made);
+        if good {
+            into(&made, oid)?;
+        }
+        anyhow::Ok(good)
+    });
+    let mut missing = Vec::new();
+    for (one, copied) in wanted.into_iter().zip(copied) {
+        if !copied? {
+            missing.push(one);
+        }
+    }
+    let r = &unit.store.repo;
+    for some in portions(missing, 100, |(_, size, _)| *size) {
+        let mut notes = Vec::new();
+        for (oid, size, _) in &some {
+            let note = note_text(oid, *size);
+            let id = r.out_in(&["hash-object", "-w", "--stdin"], note.as_bytes())?;
+            notes.push((oid.to_string(), id));
+        }
+        let got = fetch_named(&unit.store, &notes);
+        for (oid, size, name) in some {
+            let from = object_path(r.dir.clone(), oid);
+            if !is_whole(&from, oid, size) {
+                let why = got.err().map_or(String::new(), |e| format!(" ({e:#})"));
+                bail!("{name}, a big file of {size} bytes in an older version, is not on this computer, and the forge does not give it{why}. Nothing was changed. Without it that version could never be opened again; `git lfs fetch --all` in another clone may still have it");
+            }
+            into(&from, oid)?;
+        }
+    }
+    Ok(())
+}
+
 /// Opens one locked big file.
 fn unlock(
     unit: &Unit,
@@ -1118,7 +1194,7 @@ pub fn bring(unit: &Unit, keys: &dyn KeyServer, files: &[Tracked]) -> Result<()>
     }
     let r = &unit.store.repo;
     if !notes.is_empty() {
-        if let Err(e) = fetch_locked(&unit.store, &notes) {
+        if let Err(e) = fetch_named(&unit.store, &notes) {
             eprintln!("cflk: not every big file could be fetched: {e:#}");
         }
     }

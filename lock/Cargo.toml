@@ -27,6 +27,8 @@ rand = "0.10"
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# only for the names that git gives to contents, see src/pack.rs
+sha1 = "0.11"
 sha2 = "0.11"
 # The encryption of the connection comes from graviola: it needs no C compiler, so the program is one static file like its neighbours, and it has
 # the key exchange that a quantum computer does not open either.

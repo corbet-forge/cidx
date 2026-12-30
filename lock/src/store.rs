@@ -64,6 +64,26 @@ pub struct Head {
     /// and go on saving, and then there would be two folders at one place.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ended: bool,
+    /// Its older versions stood openly in the history of the repository around it, and were taken out of there.
+    #[serde(default, skip_serializing_if = "Older::is_none")]
+    pub older: Older,
+}
+
+/// What must not come back into the history of the repository around it, see older.rs and guard.rs. It travels with the folder, because the old history still lies on the
+/// computers of all others, and one `git pull` there is enough.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Older {
+    /// The first commits that held the place openly. Every later one of the old history has one of them before it.
+    pub first: BTreeSet<String>,
+    /// What came in the place of the commits that the forge had at that time, without those that lie before another one. It holds nothing of the place, and nothing that
+    /// was not open at the forge already.
+    pub instead: BTreeSet<String>,
+}
+
+impl Older {
+    pub fn is_none(&self) -> bool {
+        self.first.is_empty()
+    }
 }
 
 impl Head {
@@ -83,6 +103,7 @@ impl Head {
             name_key: random_hex(32),
             emergency,
             ended: false,
+            older: Older::default(),
         }
     }
 }

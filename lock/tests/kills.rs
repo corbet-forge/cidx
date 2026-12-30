@@ -10,7 +10,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::PathBuf,
 };
-use world::{lfs_is_here, program, Person, World, ODD};
+use world::{lfs_is_here, program, twins, Person, World, ODD};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Death {
@@ -668,6 +668,70 @@ fn unlocking() {
                 );
             }
             if !died && !killed {
+                break;
+            }
+        }
+        came
+    });
+}
+
+/// The branches of the repository go over to another history (`cflk lock --older`). Whatever dies, each of them stands on the old one or on the new one, and the same
+/// command brings all of it to the same end.
+#[test]
+fn older_versions() {
+    let w = World::new();
+    let (anna, ben) = (w.person("anna"), w.person("ben"));
+    let git = |args: &[&str]| anna.run("git", args);
+    for n in 0..4 {
+        anna.write("a.txt", format!("open {n}\n"));
+        anna.write(&format!("law/{n}/a.txt"), format!("text {n}\n"));
+        anna.write("law/same.txt", format!("again {n}\n"));
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", &format!("version {n}")]);
+        git(&["branch", &format!("b{n}")]);
+        git(&["tag", "-a", "-m", "a tag", &format!("t{n}")]);
+    }
+    let all = ["main", "b0", "b1", "b2", "t0", "t1", "HEAD:refs/heads/far"];
+    git(&[&["push", "-q", "origin"], &all[..]].concat());
+    let args = ["lock", "--older", "law", "--yes"];
+    // from the same old commits come the same new ones, so there is only one right end
+    let end = |p: &Person| {
+        let refs = p.run("git", &["for-each-ref"]);
+        let refs = refs
+            .lines()
+            .filter(|l| !l.contains("refs/remotes/origin/cflk/"));
+        let mut refs: Vec<String> = refs.map(String::from).collect();
+        let id = p.id("law");
+        refs.iter_mut().for_each(|l| *l = l.replace(&id, "ID"));
+        let older = ["git", "law", "log", "--format=%H %s", "--grep=^version"];
+        (refs, p.run("cflk", &older), lying(p, "law"))
+    };
+    let [right, _] = twins(&w, [&anna, &ben]);
+    right.run("cflk", &args);
+    let right = end(&right);
+    assert!(right.0.len() > 20 && right.1.lines().count() == 4);
+    every_moment(|how, first, step| {
+        let mut came = 0;
+        for n in (first..).step_by(step) {
+            let when = format!("{how:?} {n}");
+            let [p, _] = twins(&w, [&anna, &ben]);
+            let its_own = p.home.parent().unwrap();
+            let died = dies(&p, how, n, &args);
+            if died {
+                came += 1;
+                for f in world::files(&its_own.join("forge.git")) {
+                    if f.extension().is_some_and(|e| e == "lock") {
+                        let _ = fs::remove_file(f);
+                    }
+                }
+                goes_on(&p, &args, &when);
+            }
+            let is = end(&p);
+            assert!(is.0 == right.0, "{when}: {:#?}, not {:#?}", is.0, right.0);
+            assert!(is.1 == right.1 && is.2 == right.2, "{when}: {is:?}");
+            quiet(&p, &when);
+            fs::remove_dir_all(its_own).unwrap();
+            if !died {
                 break;
             }
         }

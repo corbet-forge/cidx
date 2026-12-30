@@ -4,6 +4,7 @@ Locks single folders, and single files, inside an ordinary Git repository. Each 
 
 ```sh
 cflk lock contracts                 # a folder; or a single file; or a folder inside a locked folder
+cflk lock --older contracts         # its versions from before the locking too: says what that means, `--yes` does it
 cflk open                           # on another computer: opens everything this person has the right to
 cflk open contracts/scan.pdf        # where big files are left out until they are wanted: fetches this one
 cflk play films/summer.mkv          # watches a film that was left out, without fetching it as a whole
@@ -62,12 +63,13 @@ A right that is taken away opens nothing any more from that moment. What the per
 
 ## The guard
 
-The ignore list keeps a locked folder out of the repository around it. But a locked file that is copied or moved out by hand, or `git add -f`, would go past it. So git asks `cflk` before each commit and each push in a repository that has something locked in it (hooks in the settings of this one repository; others stay as they are). It refuses four things:
+The ignore list keeps a locked folder out of the repository around it. But a locked file that is copied or moved out by hand, or `git add -f`, would go past it. So git asks `cflk` before each commit and each push in a repository that has something locked in it (hooks in the settings of this one repository; others stay as they are). It refuses five things:
 
 1. something new at the place of what is locked,
 2. the same in a locked folder that was moved or copied by hand; it is known by its `.git` file, whatever was changed in it since,
 3. the same content as a file in a locked folder, any version of it, saved there or not, under whatever name and, for a text, with whatever line ends, unless the repository holds it openly already, in whatever form,
-4. a new file with the ending of a single locked file that is missing from its place: it may be that one, renamed and changed.
+4. a new file with the ending of a single locked file that is missing from its place: it may be that one, renamed and changed,
+5. the old history of a folder whose [older versions](#older-versions) were locked.
 
 Whoever means it says `--no-verify`. Without `cflk` in the `PATH` git refuses every commit there.
 
@@ -124,12 +126,35 @@ A change adds a small block. Blocks grow like the digits of a number: a new one 
 
 ## Before you lock
 
-- **Older versions.** Locking a folder that was committed openly before does not change the past: its old versions stay readable in the repository's history until that history is rewritten. The program says so. Lock a folder before the first content goes in.
+- **Older versions.** Locking a folder that was committed openly before does not change the past: its old versions stay readable in the repository's history. The program says so. Lock a folder before the first content goes in, or lock [its older versions](#older-versions) too.
 - What an ignore list of the repository names in the folder stays out of it, and so on this computer only; `cflk lock` says what that is. When the list names the folder itself, everything in it is locked.
 - An archive takes its time over a slow line. From the first moment on the folder is hidden from the repository around it and guarded, and `cflk status` shows that it is not locked completely yet. When the way breaks off, the same command goes on from there. Until the end git-lfs needs room for a second copy of every big file; opening needs none.
 - Only branches and tags are kept, and only what is on a branch is saved.
 - What was noted for the next commit (`git add`) would be lost when the repository around it lets go of the folder, if the file has changed since then or is gone. `cflk lock` begins nothing then and names the file.
 - Beside a single locked file, the names under which editors keep copies of it (`report.bak`, `report~`, `.report.*` and the like) are hidden from the repository around it too, also when something else has such a name.
+
+## Older versions
+
+What was committed openly before a folder was locked can still be read in the history of the repository. This locks it too:
+
+```sh
+cflk lock --older contracts          # says what it would do, and changes nothing
+cflk lock --older contracts --yes
+```
+
+1. What the history holds of the folder becomes the older part of its own, locked history, with the same files, authors, dates and messages; `cflk git contracts log` and `blame` show it. Big files go along; `cflk git contracts restore --source=<commit> <file>` brings an old one. All of that is at the forge, locked, before anything else is changed.
+2. The repository gets a history in which the folder never was, in all branches and tags, also those that only the forge has. Commits in which nothing else was changed go. All others keep author, date, message and order. What lies before the first version of the folder keeps its number too; everything after that gets a new one, and loses its signature if it had one.
+3. The forge hears nothing of the second step by itself. `cflk` prints the `git push` for that, because it takes the old history away from everybody. The forge refuses it when somebody has pushed something meanwhile. A branch that is protected against such a push has to be opened for it.
+
+So first everybody pushes what only he has. Then one person does this. Then all others go over, in each clone and on each branch: `git fetch`, `git reset --keep origin/<branch>`; or a new clone. A `git pull` would join the old history with the new one again; the guard refuses to push that, on every computer that has the folder open.
+
+- `--back` goes back here, before the push and after it. `--clear` lets go of the old history, once the forge has the new one, and some weeks later git clears it away. Until then `git log --all` still shows it.
+- What was open once stays known to everybody who has read or cloned it. A forge keeps old versions for a while as well: under their number, in its caches, in forks and in pull requests, and in its store the big files that lay there openly. Some clear them away only when they are asked; GitHub's support does.
+- It refuses, and says why: something that is not committed, an unfinished merge or rebase, a clone without the whole history, another working copy that has one of these branches open, something at the forge that is not here yet.
+- When the folder had another name in those days: `--was <old path>`. One name at a time, each with its push and `--clear`. What lies in it with a lock of its own goes first, by the same command.
+- It leaves as they are: numbers of old commits that somebody has written into a message, `git notes`, `git stash`, and remotes other than the one that `cflk` uses. A place where something of another kind once lay, a file that became a folder, it refuses.
+
+A history of 50,000 commits takes some ten seconds.
 
 ## Every day
 

@@ -207,20 +207,30 @@ pub fn push(outer: &Outer, remote: &str) -> Result<()> {
     if here.nothing() {
         return Ok(());
     }
-    // "<name here> <commit> <name there> <commit there>"; only zeros: nothing
-    let mut revs = String::new();
+    let mut sent = Vec::new();
     for l in std::io::stdin().lock().lines() {
+        // "<name here> <commit> <name there> <commit there>"; only zeros: nothing
         let l = l?;
         let w: Vec<&str> = l.split(' ').collect();
-        let there = |id: &&&str| id.bytes().any(|b| b != b'0');
-        if let Some(id) = w.get(1).filter(there) {
-            revs += &format!("{id}\n");
+        let one = |k: usize| w.get(k).filter(|id| id.bytes().any(|b| b != b'0'));
+        let there = match one(3) {
+            Some(id) if here.git.has(id)? => Some(id.to_string()),
+            _ => None,
+        };
+        if let Some(id) = one(1) {
+            sent.push(Sent {
+                id: id.to_string(),
+                to: w.get(2).unwrap_or(&"").to_string(),
+                there,
+            });
         }
-        if let Some(id) = w.get(3).filter(there) {
-            if here.git.has(id)? {
-                revs += &format!("^{id}\n");
-            }
-        }
+    }
+    let clean = not_again(outer, &here, &sent, remote)?;
+    let there = |s: &Sent| s.there.as_ref().map(|t| format!("^{t}\n"));
+    let mut revs: String = sent.iter().map(|s| format!("{}\n", s.id)).collect();
+    revs.extend(sent.iter().filter_map(there));
+    if !sent.is_empty() && outer.store.remote().is_ok_and(|forge| forge == remote) {
+        revs += &clean;
     }
     going_out(&here, &revs, remote)?;
     if here.over.is_empty() {
@@ -238,6 +248,71 @@ pub fn push(outer: &Outer, remote: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A branch or tag that is pushed.
+struct Sent {
+    id: String,
+    /// Its name at the forge, and what that has under it now, if that is known here.
+    to: String,
+    there: Option<String>,
+}
+
+/// Older versions that were taken out of the history (`cflk lock --older`) must not come back into it. One `git pull` is enough for that, as long as anybody still has
+/// the old history: it joins both. What `judge` looks at does not show it: those files are at the forge already as far as anybody here knows, or were not there in the
+/// newest state. As long as the forge has the old history itself, everybody can go on with it.
+///
+/// Gives what came in the place of commits that the forge has, as "^<commit>": all of that was open there already under the same names, so nothing in it is new. Without
+/// this the push of the new history would be refused for every file that is in the locked folder too, and always was in both.
+fn not_again(outer: &Outer, here: &Here, sent: &[Sent], remote: &str) -> Result<String> {
+    let mut clean = String::new();
+    if !here.over.is_empty() {
+        return Ok(clean); // in the history of a locked folder they are right
+    }
+    let known = format!("--remotes={remote}");
+    for u in here.units.iter().chain(&here.others) {
+        let memo = u.memo()?;
+        let older = memo.older.unwrap_or(memo.head.older);
+        if older.is_none() || memo.ending {
+            continue;
+        }
+        // what git has cleared away by now, nothing here can hold any more
+        let all = older.first.iter().chain(&older.instead);
+        let there = here.git.objects(&all.map(String::as_str).collect())?;
+        let there = |ids: BTreeSet<String>| -> BTreeSet<String> {
+            let ids = ids.into_iter();
+            ids.filter(|id| there.contains_key(id)).collect()
+        };
+        let (first, instead) = (there(older.first), there(older.instead));
+        let new: String = instead.iter().map(|id| format!("^{id}\n")).collect();
+        let has = |ask: String, but: &[&str], what: &[&BTreeSet<String>]| -> Result<bool> {
+            let ask_for = [&["rev-list", "--stdin"], but].concat();
+            let all = here.git.out_in(&ask_for, ask.as_bytes())?;
+            Ok(all.lines().any(|l| what.iter().any(|w| w.contains(l))))
+        };
+        // Only what is new since then, so that this costs nothing in a repository with a hundred thousand commits.
+        let tips: String = sent.iter().map(|s| format!("{}\n", s.id)).collect();
+        if !sent.is_empty() && !first.is_empty() && has(tips + &new, &[], &[&first])? {
+            for s in sent {
+                let id = &s.id;
+                let more = match &s.there {
+                    Some(t) => has(format!("{id}\n^{t}\n"), &[], &[&first, &instead])?,
+                    None => has(format!("{id}\n"), &["--not", &known], &[&first, &instead])?,
+                };
+                // the forge has it itself, and this only goes on from there; or it is another one of them
+                if !more || !has(format!("{id}\n{new}"), &[], &[&first])? {
+                    continue;
+                }
+                let place = &u.place;
+                if let Some(own) = outer.older_waits(u, &s.to)? {
+                    bail!("nothing was pushed: the forge still has the history in which {place} stands openly, and a `git pull` has joined that with the new one here. Take that back (`git reset --keep {own}`, and `git cherry-pick` for what is new since then), and then the push that `cflk lock --older {place}` shows");
+                }
+                bail!("nothing was pushed: this has the old history in it, in which {place} stands openly, and `cflk lock --older` has taken that out of here. Each branch has to go over to the new one: `git fetch`, then `git reset --keep {remote}/<branch>`, and what was new here once more on top of that (`git cherry-pick <commit>`). To push it all the same: `git push --no-verify`");
+            }
+        }
+        clean += &new;
+    }
+    Ok(clean)
 }
 
 /// `cflk save` sends a folder without `git push`; if others are locked in it, it asks here.

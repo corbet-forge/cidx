@@ -781,10 +781,7 @@ impl Outer {
         if !old.unwrap_or_default().is_empty() {
             let whose = match &around.unit {
                 Some((_, it)) => format!("in the history of {it}, for everybody who may open that"),
-                None => {
-                    "open in the repository's history, at the forge too, until that is rewritten"
-                        .into()
-                }
+                None => format!("open in the repository's history, at the forge too; `cflk lock --older {place}` shows how these are locked as well"),
             };
             eprintln!(
                 "cflk: {place} is locked from now on. Its older versions still stand {whose}."

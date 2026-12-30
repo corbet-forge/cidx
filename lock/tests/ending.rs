@@ -457,6 +457,31 @@ fn others_are_faster_or_the_line_breaks() {
         .contains("is not locked, or not open here"));
 }
 
+/// Killed when this computer had only noted that it begins: the forge has heard nothing, so it is locked as before. The locked folder around it has to know that too,
+/// or it would take in what only those may read who have the right to the inner one.
+#[test]
+fn one_that_only_began_is_locked_as_before() {
+    let w = World::new();
+    let (anna, _) = world(&w);
+    anna.write(
+        "law/court/c.txt",
+        "what only the court may read, and nobody else\n",
+    );
+    anna.run("cflk", &["save"]);
+    anna.remembers("law/court", "ending", true.into());
+    std::fs::copy(
+        anna.repo.join("law/court/c.txt"),
+        anna.repo.join("law/copy.txt"),
+    )
+    .unwrap();
+    let said = anna.fails("cflk", &["save"]);
+    assert!(said.contains("has the same content as a file in"), "{said}");
+    std::fs::remove_file(anna.repo.join("law/copy.txt")).unwrap();
+    anna.run("cflk", &["save"]);
+    anna.run("cflk", &["unlock", "law/court"]);
+    assert!(!anna.has("law/court/.git") && anna.has("law/.git"));
+}
+
 #[test]
 fn a_locking_that_broke_off_goes_back_too() {
     let w = World::new();

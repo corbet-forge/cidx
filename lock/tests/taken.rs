@@ -160,6 +160,15 @@ fn what_a_merge_has_laid_out_and_taken_away_comes_back() {
     assert!(anna.run("cflk", &["save"]).contains("nothing new"));
 }
 
+/// `cflk lock --older` gives the branches a history without the folder. In the old one it stood openly to the last, but nothing that lies here is touched by that.
+#[test]
+fn another_history_takes_nothing_away() {
+    let w = World::new();
+    let anna = once_ordinary(&w);
+    anna.run("cflk", &["lock", "--older", "law", "--yes"]);
+    not_asked(&anna);
+}
+
 /// Somebody has switched the diary off: then everything counts that ever stood openly there.
 #[test]
 fn without_the_diary_somebody_is_asked_once_too_often() {

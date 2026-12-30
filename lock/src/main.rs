@@ -4,6 +4,7 @@ use cflk::{
     keys::{self, key_name},
     lfs,
     memo::Laying,
+    older::How,
     outer::Outer,
     side_by_side,
     store::is_number,
@@ -15,6 +16,9 @@ const HELP: &str = "\
 cflk - locks folders and files in a Git repository; the forge only ever holds locked blocks
 
   cflk lock <path>...            lock a folder or a file, with a key of its own (also inside a locked folder)
+  cflk lock --older <path>       lock its older versions too, which still stand openly in the history: shows what that means here;
+                                 --yes does it, --back goes back, --clear lets go of the old history here;
+                                 --was <old path>: the versions from when it had another name
   cflk open                      open everything you have the right to, and bring open folders up to date
   cflk open <path>...            fetch the big files there, on a computer where git-lfs is set to leave them out
   cflk save [-m <text>] [<path>] commit what changed and push it, joined with what others did (without a path: all)
@@ -111,6 +115,7 @@ fn run(args: &[String]) -> Result<()> {
     match word {
         "help" | "--help" | "-h" => print!("{HELP}"),
         "version" | "--version" => println!("cflk {}", env!("CARGO_PKG_VERSION")),
+        "lock" if rest.iter().any(|a| a == "--older") => lock_older(rest)?,
         "lock" => {
             ensure!(!rest.is_empty(), "which folder or file?");
             let keys = keys::from_environment()?;
@@ -285,6 +290,34 @@ fn run(args: &[String]) -> Result<()> {
         other => bail!("unknown: {other} (see `cflk help`)"),
     }
     Ok(())
+}
+
+/// `cflk lock --older <path>`, see older.rs.
+fn lock_older(args: &[String]) -> Result<()> {
+    let (mut how, mut yes, mut was, mut paths) = (Vec::new(), false, None, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--older" => {}
+            "--yes" => yes = true,
+            "--back" => how.push(How::Back),
+            "--clear" => how.push(How::Clear),
+            "--was" => was = Some(std::path::absolute(it.next().context("--was <old path>")?)?),
+            a if a.starts_with('-') => bail!("unknown: {a} (see `cflk help`)"),
+            _ => paths.push(std::path::absolute(a)?),
+        }
+    }
+    let how = match how[..] {
+        [] if yes => How::Do,
+        [] => How::Show,
+        [one] => one,
+        _ => bail!("either `--back` or `--clear`"),
+    };
+    let [p] = &paths[..] else {
+        bail!("`cflk lock --older <folder or file>`, one at a time");
+    };
+    let outer = ready(p.parent().context("the root cannot be locked")?)?;
+    outer.lock_older(keys::from_environment, p, was.as_deref(), how)
 }
 
 fn save(here: &Path, args: &[String]) -> Result<()> {
