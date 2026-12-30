@@ -130,8 +130,14 @@ impl age::Identity for Opener<'_> {
     }
 }
 
-/// Opens one thing with the folder's key (or the emergency key); the reader fails at the first piece that was changed.
-pub fn open<R: Read>(keys: &dyn KeyServer, unit: &str, name: &str, input: R) -> Result<impl Read> {
+/// Opens one thing with the folder's key (or the emergency key); the reader fails at the first piece that was changed. Where the input can be read from any
+/// place, so can this.
+pub fn open<R: Read>(
+    keys: &dyn KeyServer,
+    unit: &str,
+    name: &str,
+    input: R,
+) -> Result<age::stream::StreamReader<R>> {
     let id = Opener {
         keys,
         unit,

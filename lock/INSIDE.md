@@ -14,6 +14,7 @@ For whoever changes the code. What it does for people stands in the [README](REA
 | `src/sync.rs`, `src/store.rs` | blocks to and from the forge; how a state lies there |
 | `src/seal.rs`, `src/keys.rs` | the lock on one block (`age`); the key server |
 | `src/lfs.rs` | big files |
+| `src/play.rs` | playing a film that is only at the forge |
 | `src/guard.rs` | refuses commits and pushes that would carry something locked openly |
 | `src/memo.rs`, `src/place.rs`, `src/git.rs` | what this computer remembers; files on the disk; calling git |
 
@@ -81,6 +82,13 @@ Inside, a big file is what git-lfs makes of it: a note in git, the content besid
 - Notes are replaced by the files afterwards, all at once (`lfs::bring`); one by one each would cost a journey, and git would hold a film in memory.
 - A note counts only when it is to the letter what git-lfs writes. Everything else is somebody's text.
 - A rule for a new kind of big file changes the form of all files of that ending. Five places have to know that: `stage` (renormalises, also what somebody has noted by hand before), `join` (joins once more by all rules), `guard` (a note and its file are the same content), `lfs::merge` (git must not put its marks into notes), and `look`: the rule for a single file lies beside its repository and holds as soon as somebody else's first big version arrives, before the two are joined.
+
+**Playing** (`play.rs`): `age` locks 64 KiB at a time, so any part of a film can be opened without the ones before it. A player only knows files and web addresses; so `cflk` is a web server for this one player, on 127.0.0.1 and with a way in the address that nobody can guess. Three things lie one behind the other: `Film` answers the player, `age` opens what it reads, and `Pieces` looks to it like a file but fetches 2 MiB at a time from the forge, a little ahead.
+
+- Git-lfs fetches whole files only, and it does not lend its address and login to somebody else (a transfer agent named `basic` is ignored). So `Forge` asks in its words, with the address from `git lfs env` and the login from `git credential`.
+- The login goes to the forge and never to another place that the forge names, nor along when it sends us on.
+- The end is looked at before the player starts: `age` marks the last piece, so a film that was cut off does not begin.
+- A piece that could not be had is asked for again when somebody wants it the next time.
 
 ## What surprises in git
 

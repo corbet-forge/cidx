@@ -11,6 +11,7 @@ pub mod memo;
 pub mod moving;
 pub mod outer;
 pub mod place;
+pub mod play;
 pub mod seal;
 pub mod store;
 pub mod sync;

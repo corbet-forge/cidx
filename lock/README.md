@@ -6,6 +6,7 @@ Locks single folders, and single files, inside an ordinary Git repository. Each 
 cflk lock contracts                 # a folder; or a single file; or a folder inside a locked folder
 cflk open                           # on another computer: opens everything this person has the right to
 cflk open contracts/scan.pdf        # where big files are left out until they are wanted: fetches this one
+cflk play films/summer.mkv          # watches a film that was left out, without fetching it as a whole
 cflk save -m "new draft"            # commit and push, joined with what others did; or git itself: cd contracts && git commit … && git push
 cflk status
 cflk move contracts papers/old      # another name or place, here and for everybody
@@ -48,6 +49,7 @@ Whoever copies the blocks today must not be able to open them in twenty years. T
 | `BAO_NAMESPACE` | `cflk.namespace` | the namespace in the key server, if the keys lie in one |
 | `CFLK_MOUNT` | `cflk.mount` | the name of the `transit` engine, if it is another |
 | | `cflk.remote` | in the settings of the repository: which remote is the forge, when there are several and none is called `origin` |
+| | `cflk.player` | the command that `cflk play` starts, else mpv, vlc or the browser, whichever is there |
 | | `cflk.emergency` | public emergency key (`age1pq…`, from `age-keygen -pq`), one line for each; without one nothing is locked |
 
 Rights are given in the key server, with the lines `cflk rule` prints: `decrypt` to read, `encrypt` as well to change. Who locks new folders also needs `create` and `update` on `transit/keys/+` and `update` on `transit/encrypt/cflk-*`, because the new key's number is not known before. That opens nothing, but it lets them change: whoever has it and may push to the repository can write into every locked folder. So give it to few, and to everybody else `encrypt` for single folders. Never write a star into a `decrypt` rule for somebody else, it would open every folder. Never raise `min_decryption_version` of a key: the older blocks would open only with the emergency key.
@@ -121,6 +123,7 @@ A change adds a small block. Blocks grow like the digits of a number: a new one 
 - The same rule of git inside a locked folder: a file there that is on an ignore list is on this computer only. When somebody else saves one of the same name, `cflk` joins nothing until yours is moved away; `git pull` in there would write over it.
 - `git clean -fdx` leaves a locked folder alone, but deletes a single locked file, as it does with all ignored files. `cflk open` brings back what was saved.
 - Where git-lfs is told to leave big files out until they are wanted (`git lfs install --skip-smudge`, or `GIT_LFS_SKIP_SMUDGE=1`), `cflk open` leaves them out as well: only their notes lie there, some hundred bytes each. `cflk open <file or folder>` fetches the ones you name. A newer version of one comes as a note again. Git's own commands inside a locked folder go by the variable only. A note that somebody moves in from another repository, or from one locked folder into another, is not saved, and `cflk` names it: fetch the big file first, then move that.
+- A film that was left out can be watched all the same: `cflk play <file>`. It asks the forge only for the parts that are watched, opens them in memory and gives them to a player on this computer; nothing of the film comes onto the disk, and jumping to another place takes about a second. It goes as well for music and for all else that the player can show. The forge needs an `https://` address for its big files and has to give single parts of them, as Forgejo does.
 - In a locked folder lies a small `.git` file, and with big files in there a `.gitattributes`, which says what is kept as one. Both are needed; whoever deletes them has them back after the next `cflk save`.
 - When both sides changed a file, `cflk save` stops until somebody has decided and said so with `cflk git <folder> add <file>`, also for films and scans. Those cannot be joined: yours stays in its place, and `cflk git <folder> checkout --theirs <file>` takes the other one. Of the `.gitattributes` in a locked folder the lines of both stay, and git goes by the last one that fits.
 - A program that has a file open while a newer one arrives goes on writing into the old one. `cflk` looks at the old ones once more at the end and keeps beside it what was written until then; what comes later is gone. So close a document before you fetch, as with git.

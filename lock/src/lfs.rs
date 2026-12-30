@@ -548,9 +548,14 @@ fn small(file: &Path) -> Option<Vec<u8>> {
     small.then(|| std::fs::read(file).ok()).flatten()
 }
 
+/// The note that lies at this place instead of its big file: hash and size of that one.
+pub fn note_at(file: &Path) -> Option<(String, u64)> {
+    small(file).and_then(|text| read_note(&text))
+}
+
 /// Whether in the place of a big file lies not that one but the small note that names it.
 pub fn is_only_a_note(tree: &Path, f: &Tracked) -> bool {
-    let note = small(&tree.join(&f.name)).and_then(|text| read_note(&text));
+    let note = note_at(&tree.join(&f.name));
     note.is_some_and(|(oid, size)| oid == f.oid && size == f.size)
 }
 
@@ -624,19 +629,9 @@ fn lacking(unit: &Unit, notes: &[(String, String)]) -> Result<BTreeSet<String>> 
         return Ok(BTreeSet::new());
     }
     let (r, remote) = (&unit.store.repo, unit.store.remote()?);
-    let url = r.out(&["ls-remote", "--get-url", remote])?;
-    let folder = Path::new(url.strip_prefix("file://").unwrap_or(&url));
-    if folder.is_absolute() && folder.is_dir() {
-        // a forge that is only a folder: git-lfs does not ask there, it copies
-        let dir =
-            Repo::bare(folder).out(&["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-        let dir = PathBuf::from(dir.or_else(|_| {
-            Repo::bare(folder.join(".git")).out(&[
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-common-dir",
-            ])
-        })?);
+    let url = address(unit)?;
+    if let Some(dir) = on_this_disk(&url)? {
+        // git-lfs does not ask there, it copies
         let mut gone = BTreeSet::new();
         for (name, id) in notes {
             let note = r.bytes(&["cat-file", "blob", id], None)?;
@@ -683,6 +678,74 @@ fn lacking(unit: &Unit, notes: &[(String, String)]) -> Result<BTreeSet<String>> 
         );
         Ok(gone)
     })
+}
+
+/// Where git-lfs asks for the big files of this repository: beside the repository itself, or where the settings say (`lfs.url`, `remote.<name>.lfsurl`).
+fn address(unit: &Unit) -> Result<String> {
+    let remote = unit.store.remote()?;
+    let said = unit.store.repo.out(&["lfs", "env"])?;
+    // "Endpoint=<address> (auth=…)" for `origin`, "Endpoint (<name>)=…" for another one
+    let of = |l: &str| {
+        let (name, rest) = l.strip_prefix("Endpoint")?.split_once('=')?;
+        let ours = match name.trim() {
+            "" => remote == "origin",
+            n => n == format!("({remote})"),
+        };
+        let url = rest.rsplit_once(" (auth=").map_or(rest, |(url, _)| url);
+        (ours && !url.is_empty()).then(|| url.to_string())
+    };
+    let one = said.lines().find_map(of);
+    one.with_context(|| format!("git-lfs does not say where the big files of {remote} are"))
+}
+
+/// The repository of a forge that is only a folder on this computer or on a drive.
+fn on_this_disk(url: &str) -> Result<Option<PathBuf>> {
+    let folder = Path::new(url.strip_prefix("file://").unwrap_or(url));
+    if !folder.is_absolute() || !folder.is_dir() {
+        return Ok(None);
+    }
+    let ask = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let dir = Repo::bare(folder).out(&ask);
+    let dir = dir.or_else(|_| Repo::bare(folder.join(".git")).out(&ask))?;
+    Ok(Some(dir.into()))
+}
+
+/// Where the locked form of a big file can be read.
+pub enum At {
+    Disk(File),
+    /// Where the forge is asked for big files, and by which hash and size it knows this one.
+    Forge {
+        url: String,
+        oid: String,
+        size: u64,
+    },
+}
+
+/// The locked form of a big file, and the name it was locked under.
+pub fn locked_form(unit: &Unit, oid: &str) -> Result<(String, At)> {
+    let memo = unit.memo()?;
+    let (r, name) = (&unit.store.repo, note_name(&memo.head, oid)?);
+    ensure!(
+        !memo.commit.is_empty(),
+        "the forge has nothing of this folder"
+    );
+    if !r.has(&memo.commit)? {
+        unit.store.fetch(&unit.id)?; // somebody has cleared the store away
+    }
+    let note = r.bytes(
+        &["cat-file", "blob", &format!("{}:{name}", memo.commit)],
+        None,
+    );
+    let note = note.context("the forge does not have this big file")?;
+    let locked = read_note(&note).filter(|(_, size)| *size > 0);
+    let (oid, size) = locked.context("the note of a big file cannot be read")?;
+    let url = address(unit)?;
+    let Some(dir) = on_this_disk(&url)? else {
+        return Ok((name, At::Forge { url, oid, size }));
+    };
+    let file = File::open(object_path(dir, &oid));
+    let file = file.context("the forge does not have this big file")?;
+    Ok((name, At::Disk(file)))
 }
 
 fn is_whole(file: &Path, oid: &str, size: u64) -> bool {

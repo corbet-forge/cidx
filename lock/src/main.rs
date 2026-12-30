@@ -18,6 +18,7 @@ cflk - locks folders and files in a Git repository; the forge only ever holds lo
   cflk open <path>...            fetch the big files there, on a computer where git-lfs is set to leave them out
   cflk save [-m <text>] [<path>] commit what changed and push it, joined with what others did (without a path: all)
   cflk status                    what is locked here, and what is not saved yet
+  cflk play <file>               play a film that is not on this computer, without fetching it as a whole
   cflk move <path> <new path>    give a locked folder another name or place, here and for everybody
   cflk git <path> <args>...      git in a locked file's own history, e.g. `cflk git passport.pdf log`
   cflk tidy <path>               pack a folder's blocks anew into one; versions that no branch holds any more go,
@@ -34,6 +35,7 @@ On this computer (environment, or `git config --global`), never from a repositor
   BAO_CACERT, cflk.ca            its certificate, when the system does not know it
   cflk.classicTls true           also talk to a server that cannot do the key exchange that withstands quantum computers
   cflk.emergency                 the public emergency keys (age1pq...); needed to lock and to save
+  cflk.player                    what `cflk play` starts (else mpv, vlc or the browser)
   CFLK_EMERGENCY_FILE            the secret ones: opens everything without the key server
 ";
 
@@ -212,6 +214,11 @@ fn run(args: &[String]) -> Result<()> {
                 }
             }
             std::process::exit(c.status()?.code().unwrap_or(1));
+        }
+        "play" => {
+            let [p] = rest else { bail!("which file?") };
+            let p = std::path::absolute(p)?;
+            ready(p.parent().context("no folder")?)?.play(keys::from_environment, &p)?;
         }
         "tidy" => {
             let p = std::path::absolute(rest.first().context("which locked folder?")?)?;
