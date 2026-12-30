@@ -1,19 +1,20 @@
 //! The ordinary repository around all locked folders: which of them are here, where they lie, and how they are locked and opened.
 
 use crate::{
+    copies,
     git::{self, Repo},
     guard,
     keys::{key_name, KeyError, KeyServer},
-    memo::{places, Laying, Memo, Where},
+    memo::{Laying, Memo, Where},
     place::no_link_on,
     side_by_side,
-    store::{check_place, is_number, random_hex, Head, Store},
+    store::{check_place, random_hex, Head, Store},
     sync::Want,
     unit::{about, beneath, names, os, shown, split, Look, Unit},
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     ffi::OsString,
     fs::File,
     path::{Path, PathBuf},
@@ -24,6 +25,8 @@ use std::{
 pub struct Outer {
     /// `.git`, the same for all working copies of a repository.
     pub common: PathBuf,
+    /// Where everything lies that belongs to the locked folders of this working copy, see copies.rs.
+    pub home: PathBuf,
     /// The working copy we are in.
     pub top: PathBuf,
     /// The repository as this working copy sees it: with its own list of files.
@@ -177,19 +180,36 @@ impl Outer {
             );
         };
         // from inside a locked folder: up to the repository that holds them all
-        if let Some((id, up)) = unit_of(Path::new(common)) {
-            let memo =
-                Memo::read(&up.join("cflk").join(&id))?.context("the locked folder has no memo")?;
-            let mut outer = Outer::here(&up.join(memo.top))?;
-            outer.from = Some(id);
+        if let Some(spot) = copies::spot(Path::new(common)) {
+            let mut outer = Outer::here(&spot.top()?)?;
+            outer.from = Some(spot.id);
             return Ok(outer);
         }
+        let (common, git) = (PathBuf::from(common), PathBuf::from(git));
+        // of a further working copy it is `.git/worktrees/<name>`
+        let further = (git != common).then(|| git.file_name()).flatten();
+        let home = copies::home(&common, further);
         Ok(Outer {
-            common: common.into(),
             top: top.into(),
             git: Repo::bare(git).on(top),
-            store: Arc::new(Store::at(Path::new(common))),
+            store: Arc::new(Store::at(&common, &home)),
             from: None,
+            common,
+            home,
+        })
+    }
+
+    /// For a call by git from inside a locked folder: every fetch and push there comes by here, so nothing is asked, only looked up. Of the repository around it
+    /// just its place on the disk is needed.
+    pub fn around_this(spot: copies::Spot) -> Result<Outer> {
+        let home = spot.home();
+        Ok(Outer {
+            top: spot.top()?,
+            git: Repo::bare(&spot.common),
+            store: Arc::new(Store::at(&spot.common, &home)),
+            from: Some(spot.id),
+            common: spot.common,
+            home,
         })
     }
 
@@ -206,10 +226,11 @@ impl Outer {
         Ok(f)
     }
 
-    /// One `cflk open` or `cflk move` at a time.
+    /// One `cflk open` or `cflk move` at a time in a working copy.
     pub fn opening(&self) -> Result<File> {
         private(&self.common.join("cflk"))?;
-        let f = File::create(self.common.join("cflk/open.lock"))?;
+        std::fs::create_dir_all(&self.home)?;
+        let f = File::create(self.home.join("open.lock"))?;
         ensure!(
             f.try_lock().is_ok(),
             "another `cflk open` or `cflk move` is at work here"
@@ -217,47 +238,14 @@ impl Outer {
         Ok(f)
     }
 
-    /// Every locked folder that was begun on this computer, in the order of their places: so one comes after those around it.
+    /// Every locked folder that was begun in this working copy, in the order of their places: so one comes after those around it.
     pub fn all(&self) -> Result<Vec<Unit>> {
         Ok(self.read()?.into_iter().map(|(u, _)| u).collect())
     }
 
-    /// Reads all memos. With each, whether the forge has something of it.
+    /// With each, whether the forge has something of it.
     fn read(&self) -> Result<Vec<(Unit, bool)>> {
-        let mut memos = BTreeMap::new();
-        for e in std::fs::read_dir(self.common.join("cflk"))
-            .into_iter()
-            .flatten()
-        {
-            let at = e?.path();
-            let id = at.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            if is_number(id) {
-                // one without a memo was never made to its end, see `open_new`
-                if let Some(m) = Memo::read(&at)? {
-                    memos.insert(id.to_string(), (at.clone(), m));
-                }
-            }
-        }
-        let at = memos.iter().map(|(id, (_, m))| (id.clone(), m.at.clone()));
-        let mut places = places(&at.collect());
-        let mut out: Vec<(Unit, bool)> = memos
-            .into_iter()
-            .map(|(id, (at, m))| {
-                let (top, sent) = (self.common.join(&m.top), m.head.turn > 0);
-                let unit = Unit {
-                    place: places.remove(&id).unwrap_or(m.at.place),
-                    file: m.file,
-                    top: top.canonicalize().unwrap_or(top),
-                    git: Repo::bare(at.join("git")),
-                    store: self.store.clone(),
-                    id,
-                    at,
-                };
-                (unit, sent)
-            })
-            .collect();
-        out.sort_by(|(a, _), (b, _)| a.place.cmp(&b.place));
-        Ok(out)
+        copies::read(&self.common, &self.home, &self.store, |_| self.top.clone())
     }
 
     /// The locked folders that are open here: without those whose first push never came to its end.
@@ -292,17 +280,6 @@ impl Outer {
         let mut all = self.units()?;
         all.retain(|i| !u.file && beneath(&i.place, &u.place));
         Ok(all)
-    }
-
-    /// A locked folder is open in one working copy of a repository. In another one it is not there, and what lies at its place is something else.
-    pub fn mine(&self, u: &Unit) -> Result<()> {
-        ensure!(
-            u.top == self.top.canonicalize()?,
-            "{} is open in another working copy of this repository: {}",
-            u.place,
-            u.top.display()
-        );
-        Ok(())
     }
 
     /// The way of a path from the top of the repository; the top itself is an empty text.
@@ -501,8 +478,23 @@ impl Outer {
         // looked for once, and judged only when nobody else is locking it
         let begun = self.all()?.into_iter().find(|u| u.place == place);
         let making = begun.as_ref().map(Unit::making).transpose()?;
+        if begun.is_none() {
+            // Locked once more from here it would have two numbers, and with two of them for one place nobody could open either.
+            let there = self.elsewhere()?.into_iter();
+            let mut there = there.filter(|(u, sent)| u.place == place && (*sent || u.top.is_dir()));
+            if let Some((u, sent)) = there.next() {
+                let next = if sent {
+                    "`cflk open` opens it here too"
+                } else {
+                    "`cflk lock` there finishes that"
+                };
+                bail!(
+                    "{place} is locked in another working copy of this repository, {}; {next}",
+                    u.top.display()
+                );
+            }
+        }
         if let Some(u) = &begun {
-            self.mine(u)?;
             let memo = u.memo()?;
             if memo.head.turn > 0 {
                 drop(one);
@@ -561,9 +553,7 @@ impl Outer {
                 self,
                 Memo {
                     file: kind.is_file(),
-                    top: git::relative(&self.common, &self.top)
-                        .to_string_lossy()
-                        .into(),
+                    top: self.way_here(),
                     at: at.clone(),
                     renamed: false,
                     wanted: None,
@@ -710,6 +700,7 @@ impl Outer {
         u.change(|m| m.locking = false)?;
         // what is locked in it hangs on it from now on
         self.anchor(true)?;
+        self.keep()?;
         drop(one);
         let old = around
             .git
@@ -769,12 +760,6 @@ impl Outer {
         let mut opened = 0;
         let mut here = self.units()?;
         here.retain(|u| !stay.contains(&u.id));
-        here.retain(|u| {
-            // that is no fault, and nothing can be done about it here
-            let there = self.mine(u).err();
-            there.iter().for_each(|e| eprintln!("{e:#}"));
-            there.is_none()
-        });
         let looks = side_by_side(&here, Unit::look);
         for (u, look) in here.iter().zip(looks) {
             match look.and_then(|l| self.refresh(keys, u, l)) {
@@ -863,8 +848,10 @@ impl Outer {
             let _alone = self.alone()?;
             self.anchor(false)?;
             self.watch()?;
+            self.keep()?;
         }
         self.strays()?;
+        self.clear_gone()?;
         ensure!(failed.is_empty(), "{}", failed.join("\n"));
         Ok((opened, closed))
     }
@@ -886,14 +873,7 @@ impl Outer {
                 || (!u.file && beneath(&place, &u.place))
         });
         ensure!(!all.is_empty(), "{called} is not in a locked folder that is open here; `cflk open` without a path opens everything you have the right to");
-        if let [one] = &all[..] {
-            self.mine(one)?;
-        }
         for u in all {
-            if let Err(e) = self.mine(&u) {
-                eprintln!("{e:#}"); // no fault, and the others go on
-                continue;
-            }
             let asked = place
                 .strip_prefix(&u.place)
                 .map_or("", |rest| rest.trim_start_matches('/'));
@@ -956,7 +936,7 @@ impl Outer {
             "another locked folder has the same place"
         );
         // left behind by a run that was killed before anything lay open here, or after its push had arrived: either way all of it is at the forge
-        let old = self.common.join("cflk").join(&h.unit);
+        let old = self.home.join(&h.unit);
         let begun = self.all()?.into_iter().find(|u| u.id == h.unit);
         let around = self.around(place, &h.unit)?;
         if around.holds()? {
@@ -992,9 +972,7 @@ impl Outer {
             self,
             Memo {
                 file: h.file,
-                top: git::relative(&self.common, &self.top)
-                    .to_string_lossy()
-                    .into(),
+                top: self.way_here(),
                 at: h.at.clone(),
                 renamed: false,
                 wanted: None,
@@ -1011,6 +989,7 @@ impl Outer {
         )?;
         let unit = self.all()?.into_iter().find(|u| u.id == h.unit);
         let unit = unit.context("the new folder is gone")?;
+        copies::from_next_door(&unit);
         let done = (|| {
             let head = unit.bring(keys, Some((commit.into(), Some(h.clone()))))?;
             let head = head.context("the forge no longer has it")?;
@@ -1038,14 +1017,6 @@ fn private(dir: &Path) -> Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
-}
-
-/// The number of the locked folder whose repository this is, and the `.git` of the one around it.
-pub fn unit_of(git: &Path) -> Option<(String, PathBuf)> {
-    let at = git.parent().filter(|_| git.ends_with("git"))?;
-    let id = at.file_name()?.to_str().filter(|n| is_number(n))?;
-    let up = at.parent().filter(|p| p.ends_with("cflk"))?.parent()?;
-    Some((id.into(), up.into()))
 }
 
 /// What the repository around it holds of a folder, as names in the folder. It goes along, also when an ignore list names it.

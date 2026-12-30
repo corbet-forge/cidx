@@ -1,5 +1,6 @@
 //! Locks single folders and files inside a Git repository, each with a key of its own. See README.md.
 
+pub mod copies;
 pub mod exchange;
 pub mod git;
 pub mod guard;

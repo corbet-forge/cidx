@@ -9,6 +9,7 @@
 //! program that still knows the old name may save a file there again, and that must not be committed openly by accident.
 
 use crate::{
+    copies::spot,
     git::{self, lies},
     keys::KeyServer,
     memo::{Laying, Moving, Where},
@@ -27,7 +28,6 @@ impl Outer {
         let (from, mut to) = (self.place_of(from)?, self.place_of(to)?);
         let u = self.units()?.into_iter().find(|u| u.place == from);
         let u = u.with_context(|| format!("{from} is not locked, or not open here"))?;
-        self.mine(&u)?;
         // into a folder that is there already, as `mv` does it; unless that is the locked folder itself, moved by hand before
         if self.top.join(&to).is_dir() && !points_to(&self.top.join(&to), &u) {
             to = format!("{to}/{}", u.name());
@@ -141,7 +141,7 @@ impl Outer {
                 failed.push(format!("{0}: somebody has put it into {in_it}, which lies in it here. `cflk move {in_it} <another place>` parts the two; then `cflk open` again", u.place));
                 continue;
             } else {
-                let done = self.mine(&u).and_then(|()| self.carry(&u, &to, at, false));
+                let done = self.carry(&u, &to, at, false);
                 done.map(|()| eprintln!("{}: somebody has renamed it, it is {to} now", u.place))
             };
             if let Err(e) = done {
@@ -308,16 +308,26 @@ impl Outer {
         if u.way().is_dir() {
             u.point()?;
         }
-        self.fit(u)
+        self.fit(u)?;
+        u.change(|m| m.top = self.way_here())
     }
 
-    /// Finishes what was killed in the middle of a renaming. It is asked at the start of every command, so it costs nothing when there is nothing to do,
+    /// The way from `.git` to this working copy, as the memo has it.
+    pub fn way_here(&self) -> String {
+        let way = git::relative(&self.common, &self.top);
+        way.to_string_lossy().into()
+    }
+
+    /// Finishes what was killed in the middle of a renaming, and makes the pointers in the folders fit again when the whole working copy lies elsewhere since
+    /// (`git worktree move`): until then git does not work in there. It is asked at the start of every command, so it costs nothing when there is nothing to do,
     /// and what cannot be finished is told but stops only what concerns that folder.
     pub fn settle(&self) -> Result<()> {
+        let top = self.way_here();
         let open = |u: &Unit| -> Result<(bool, bool)> {
             let m = u.memo()?;
             let laid = m.head.turn > 0 && m.laying == Laying::Over && !m.locking;
-            Ok((m.moving.is_some(), laid && m.fitted != u.place))
+            let fits = m.fitted == u.place && m.top == top;
+            Ok((m.moving.is_some(), laid && !fits))
         };
         let mut any = false;
         for u in self.all()? {
@@ -347,7 +357,7 @@ impl Outer {
     /// Says when something lies at a former place.
     pub fn strays(&self) -> Result<()> {
         let units = self.units()?;
-        for u in units.iter().filter(|u| self.mine(u).is_ok()) {
+        for u in &units {
             for f in u.memo()?.former {
                 if !lies(&self.top.join(&f))? || units.iter().any(|u| u.place == f) {
                     continue;
@@ -390,10 +400,11 @@ fn is_file(p: &Path) -> Result<bool> {
     Ok(git::what_lies(p)?.is_some_and(|m| m.is_file()))
 }
 
-/// Whether this folder is the locked one: its pointer names the number, also when it was moved by hand and the way in it no longer fits.
+/// Whether this folder is the locked one: its pointer names the number, also when it was moved by hand and the way in it no longer fits. And the working copy: the
+/// same folder out of another one may be older or newer, and would be taken for somebody's changes here.
 fn points_to(folder: &Path, u: &Unit) -> bool {
     let text = std::fs::read_to_string(folder.join(".git")).unwrap_or_default();
-    !u.file
-        && text.starts_with("gitdir: ")
-        && text.trim_end().ends_with(&format!("cflk/{}/git", u.id))
+    let named = |way: &Path| spot(way).map(|s| (s.id, s.of));
+    let there = text.strip_prefix("gitdir: ").map(|t| t.trim_end().as_ref());
+    !u.file && there.is_some_and(|t| named(t).is_some_and(|n| Some(n) == named(&u.git.dir)))
 }

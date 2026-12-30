@@ -16,6 +16,7 @@ For whoever changes the code. What it does for people stands in the [README](REA
 | `src/lfs.rs` | big files |
 | `src/play.rs` | playing a film that is only at the forge |
 | `src/guard.rs` | refuses commits and pushes that would carry something locked openly |
+| `src/copies.rs` | several working copies of one repository (`git worktree`) |
 | `src/memo.rs`, `src/place.rs`, `src/git.rs` | what this computer remembers; files on the disk; calling git |
 
 ## What lies where on a computer
@@ -34,6 +35,8 @@ In the `.git` of the ordinary repository:
 | `info/exclude`, `config` | the lines that hide each locked place; two hooks (`cflk-commit`, `cflk-push`) |
 
 And in the folder itself, only while files are written: `.cflk-new-<number>/`.
+
+A further working copy of the repository (`git worktree`) has all of this once more for itself, in `cflk/worktrees/<name>/`, and is treated like another computer. Only the ignore list, the settings and `cflk/lock` are common to all, because git has the first two once for all of them. The way of a repository alone says which one it belongs to (`copies::spot`).
 
 A folder locked inside another one lies beside that in `cflk/`, not in it. It hangs on the number of the outer one and the way from there (`memo::Where`), so whoever renames the outer one changes nothing in it and needs no right to it.
 

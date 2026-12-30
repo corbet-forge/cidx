@@ -1,10 +1,10 @@
 use anyhow::{bail, ensure, Context, Result};
 use cflk::{
-    git, guard, helper,
+    copies, git, guard, helper,
     keys::{self, key_name},
     lfs,
     memo::Laying,
-    outer::{unit_of, Outer},
+    outer::Outer,
     side_by_side,
     unit::{about, Unit},
 };
@@ -64,17 +64,10 @@ fn main() {
 }
 
 fn called_by_git(as_helper: bool) -> Result<()> {
-    let git = git_dir()?;
-    let (id, common) = unit_of(&git).context("not in a locked folder")?;
-    // for the repository around it only its place on the disk is needed here; whichever working copy it is does not matter
-    let outer = Outer {
-        git: git::Repo::bare(&common),
-        store: std::sync::Arc::new(cflk::store::Store::at(&common)),
-        top: common.clone(),
-        from: Some(id.clone()),
-        common,
-    };
-    let unit = outer.all()?.into_iter().find(|u| u.id == id);
+    let spot = copies::spot(&git_dir()?).context("not in a locked folder")?;
+    let id = spot.id.clone();
+    let unit = Outer::around_this(spot)?.all()?;
+    let unit = unit.into_iter().find(|u| u.id == id);
     let unit = unit.context("this locked folder is not known here")?;
     if as_helper {
         helper::run(&unit)
@@ -146,11 +139,9 @@ fn run(args: &[String]) -> Result<()> {
             let outer = ready(&here)?;
             let keys = keys::from_environment()?;
             let (opened, closed) = outer.open(keys.as_ref())?;
-            let mut here = outer.units()?;
-            here.retain(|u| outer.mine(u).is_ok());
+            let here = outer.units()?.len();
             println!(
-                "{opened} newly opened, {} open here, {closed} stay locked (no right to them)",
-                here.len()
+                "{opened} newly opened, {here} open here, {closed} stay locked (no right to them)"
             );
         }
         "save" => save(&here, rest)?,
@@ -297,9 +288,10 @@ fn save(here: &Path, args: &[String]) -> Result<()> {
         !units.is_empty() || !begun.is_empty(),
         "nothing is locked here"
     );
-    let mut failed = Vec::new();
+    let (mut failed, mut all_there) = (Vec::new(), paths.is_empty());
     for (said, at_work) in begun {
         if at_work {
+            all_there = false;
             eprintln!("cflk: {said}");
         } else {
             failed.push(said);
@@ -307,11 +299,6 @@ fn save(here: &Path, args: &[String]) -> Result<()> {
     }
     outer.strays()?;
     if paths.is_empty() {
-        units.retain(|u| {
-            let there = outer.mine(u).err();
-            there.iter().for_each(|e| eprintln!("{e:#}"));
-            there.is_none()
-        });
         // only folders with something to save: the others need no journey to the forge, and no key
         let open = outer.also_open(&units)?;
         let news = side_by_side(&units, |u| -> Result<bool> {
@@ -344,16 +331,16 @@ fn save(here: &Path, args: &[String]) -> Result<()> {
         let keys = keys::from_environment()?;
         for u in units {
             // one that cannot be saved does not keep the others from it
-            match outer
-                .mine(&u)
-                .and_then(|()| u.save(keys.as_ref(), &outer, &message))
-            {
+            match u.save(keys.as_ref(), &outer, &message) {
                 Ok(new) => println!("{}: {}", u.place, if new { "saved" } else { "nothing new" }),
                 Err(e) => failed.push(format!("{e:#}")),
             }
         }
     }
     ensure!(failed.is_empty(), "{}", failed.join("\n"));
+    if all_there {
+        outer.need_not_keep();
+    }
     Ok(())
 }
 
@@ -361,12 +348,6 @@ fn save(here: &Path, args: &[String]) -> Result<()> {
 fn state(outer: &Outer, u: &Unit, also_open: bool) -> Result<String> {
     let kind = if u.file { "file" } else { "folder" };
     let line = |state: &str| format!("{kind:<8}{}  {}  {state}", key_name(&u.id), u.place);
-    if outer.mine(u).is_err() {
-        return Ok(line(&format!(
-            "open in another working copy: {}",
-            u.top.display()
-        )));
-    }
     let memo = u.memo()?;
     if memo.locking {
         return Ok(line(

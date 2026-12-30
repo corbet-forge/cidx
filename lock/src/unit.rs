@@ -37,13 +37,13 @@ pub const HUGE: u64 = 64 << 20;
 
 pub struct Unit {
     pub id: String,
-    /// `.git/cflk/<number>`
+    /// `.git/cflk/<number>`, or below that of a further working copy (`git worktree`), see copies.rs
     pub at: PathBuf,
     /// Where it lies, from the top of the repository.
     pub place: String,
     /// A single file instead of a folder.
     pub file: bool,
-    /// The working copy of the repository around it that it is open in; there may be several (`git worktree`).
+    /// The working copy of the repository around it that it is open in.
     pub top: PathBuf,
     pub git: Repo,
     pub store: Arc<Store>,
@@ -246,7 +246,7 @@ impl Unit {
     /// Creates the repository of a new or newly opened folder. The memo comes last: without one it was never made to its end.
     pub fn create(outer: &Outer, memo: Memo) -> Result<()> {
         let id = &memo.head.unit;
-        let at = outer.common.join("cflk").join(id);
+        let at = outer.home.join(id);
         std::fs::create_dir_all(&at)?;
         let dir = at.join("git");
         git::init(&outer.common, &dir)?;

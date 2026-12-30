@@ -2,6 +2,7 @@
 //! the forge's own store, limits and copies apply. The note under `l/` leads from one to the other.
 
 use crate::{
+    copies,
     exchange::Journal,
     git::{self, plain, Repo, SECRET},
     keys::KeyServer,
@@ -823,6 +824,37 @@ fn write_checked(mut from: impl Read, oid: &str, to: &Path) -> Result<()> {
     done
 }
 
+/// Where the big files of a folder lie in the other working copies of the repository (`git worktree`), by their hash. Whoever is at work there may be changing one,
+/// so each is checked. When these cannot be read, all of it comes from the forge, as on another computer.
+fn next_door(unit: &Unit) -> BTreeMap<String, Vec<PathBuf>> {
+    let mut out: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for n in copies::near(unit).unwrap_or_default() {
+        let tree = n.tree();
+        let there = n.ask().and_then(|g| tracked(&g)).unwrap_or_default();
+        for f in there.iter().filter(|f| !is_only_a_note(&tree, f)) {
+            out.entry(f.oid.clone())
+                .or_default()
+                .extend([tree.join(&f.name), object_path(n.git.dir.clone(), &f.oid)]);
+        }
+    }
+    out
+}
+
+/// Copies a file from this disk, if it is the right one. The system does it: on a disk that can give two files the same blocks (btrfs, XFS, ZFS) it takes no room.
+fn cloned(from: &Path, oid: &str, to: &Path) -> bool {
+    let copy = || -> std::io::Result<bool> {
+        std::io::copy(&mut File::open(from)?, &mut File::create(to)?)?;
+        let mut sum = Hashing::new(std::io::sink());
+        std::io::copy(&mut File::open(to)?, &mut sum)?;
+        Ok(sum.oid() == oid)
+    };
+    let good = copy().unwrap_or(false);
+    if !good {
+        let _ = std::fs::remove_file(to);
+    }
+    good
+}
+
 /// Opens one locked big file.
 fn unlock(
     unit: &Unit,
@@ -853,10 +885,19 @@ pub fn bring(unit: &Unit, keys: &dyn KeyServer, files: &[Tracked]) -> Result<()>
     std::fs::create_dir_all(&new)?;
     let all: Vec<(&str, Vec<&Tracked>)> = places.into_iter().collect();
     // git-lfs may have a copy here from before. It is hashed too: one that is damaged would lie there as the right file, and nobody would notice.
-    let copied = side_by_side(&all, |(oid, _)| {
+    let mut copied = side_by_side(&all, |(oid, _)| {
         let copy = File::open(object_path(unit.git.dir.clone(), oid));
         copy.is_ok_and(|c| write_checked(c, oid, &new.join(oid)).is_ok())
     });
+    // Another working copy on this computer may have it: that costs the disk only, and no journey.
+    if copied.contains(&false) {
+        let near = next_door(unit);
+        let one = |((oid, _), copied): &(&(&str, Vec<&Tracked>), bool)| {
+            let from = near.get(*oid).into_iter().flatten();
+            *copied || from.into_iter().any(|f| cloned(f, oid, &new.join(oid)))
+        };
+        copied = side_by_side(&all.iter().zip(copied).collect::<Vec<_>>(), one);
+    }
     let (mut list, mut notes) = (Vec::new(), Vec::new());
     for ((oid, places), copied) in all.into_iter().zip(copied) {
         let name = note_name(&memo.head, oid)?;

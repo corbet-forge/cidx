@@ -581,25 +581,6 @@ fn a_renaming_does_not_reach_into_another_working_copy() {
     std::fs::create_dir_all(second.join("law")).unwrap();
     std::fs::write(second.join("law/other.txt"), "an ordinary one\n").unwrap();
     anna.run("cflk", &["move", "law", "court"]);
-    let there = |args: &[&str]| {
-        let o = ben.command("cflk", args).current_dir(&second).output();
-        let o = o.unwrap();
-        let said = String::from_utf8_lossy(&o.stderr).into_owned();
-        (o.status.success(), said)
-    };
-    for args in [&["open"][..], &["save"]] {
-        let (_, said) = there(args);
-        assert!(
-            said.contains("is open in another working copy of this repository"),
-            "{said}"
-        );
-    }
-    let (good, _) = there(&["move", "law", "trial"]);
-    assert!(!good);
-    assert_eq!(
-        std::fs::read_to_string(second.join("law/other.txt")).unwrap(),
-        "an ordinary one\n"
-    );
     ben.run("cflk", &["open"]);
     assert_eq!(ben.read("court/a.txt"), "one\n");
     assert!(second.join("law/other.txt").exists());

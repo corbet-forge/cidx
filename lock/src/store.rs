@@ -88,8 +88,9 @@ const SMALL: &str = "blob:limit=64k";
 const MOST: u64 = 16 << 20;
 const ALL: &str = "+refs/heads/cflk/*:refs/heads/cflk/*";
 
-/// The place on this computer for what the forge holds: one bare repository for all locked folders of a repository, `.git/cflk/store`. It is only a
-/// copy, it can be deleted at any time.
+/// The place on this computer for what the forge holds: one bare repository for all locked folders of a working copy, `.git/cflk/store`. It is only a
+/// copy, it can be deleted at any time. A further working copy (`git worktree`) has one of its own: with a common one a slow fetch of the one could put back
+/// what a push of the other has just noted, and one of the two would believe that the forge shows it an old state.
 pub struct Store {
     pub repo: Repo,
     common: PathBuf,
@@ -97,9 +98,9 @@ pub struct Store {
 }
 
 impl Store {
-    /// `common`: the folder with the outer repository's settings; address and credentials are taken from there.
-    pub fn at(common: &Path) -> Store {
-        Store::in_folder(common, common.join("cflk/store"))
+    /// `common`: the folder with the outer repository's settings; address and credentials are taken from there. `home`: see copies.rs.
+    pub fn at(common: &Path, home: &Path) -> Store {
+        Store::in_folder(common, home.join("store"))
     }
 
     fn in_folder(common: &Path, dir: PathBuf) -> Store {
@@ -156,11 +157,13 @@ impl Store {
         // Below what git wrote itself, so ours counts. Locked bytes do not get smaller, so git need not try. No tidying by git: the own states name
         // blocks that were never kept here, which git takes for damage; `fetch_all` replaces the whole store instead.
         // `lfs.storage`: a store for big files that this computer shares among its repositories may be readable to others.
+        let settings = git::relative(dir, &self.common.join("config"));
         let mut text = std::fs::read(dir.join("config"))?;
         text.extend(
             format!(
-                "[include]\n\tpath = ../../config\n[core]\n\trepositoryformatversion = 1\n\tbare = true\n\tcompression = 0\n[pack]\n\tcompression = 0\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[lfs]\n\tstorage = lfs\n\tlocksverify = false\n\trepositoryformatversion = 0\n[extensions]\n\tpartialClone = {0}\n[remote {0}]\n\tpromisor = true\n\tpartialCloneFilter = {SMALL}{made}",
+                "[include]\n\tpath = {1}\n[core]\n\trepositoryformatversion = 1\n\tbare = true\n\tcompression = 0\n[pack]\n\tcompression = 0\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[lfs]\n\tstorage = lfs\n\tlocksverify = false\n\trepositoryformatversion = 0\n[extensions]\n\tpartialClone = {0}\n[remote {0}]\n\tpromisor = true\n\tpartialCloneFilter = {SMALL}{made}",
                 git::quoted(remote),
+                git::quoted(&settings.to_string_lossy()),
             )
             .bytes(),
         );
@@ -223,7 +226,7 @@ impl Store {
         let packs = std::fs::read_dir(self.repo.dir.join("objects/pack")).map_or(0, |d| d.count());
         let alone = File::create(self.repo.dir.with_extension("lock"))?;
         if packs > 300 && alone.try_lock().is_ok() {
-            let new = self.common.join("cflk/store.new");
+            let new = self.repo.dir.with_extension("new");
             let _ = std::fs::remove_dir_all(&new);
             let there = Store::in_folder(&self.common, new.clone());
             there.make()?;

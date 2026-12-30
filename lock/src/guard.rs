@@ -15,9 +15,10 @@
 //! It only looks, and leaves everything as it lies. What it cannot look at stops the commit.
 
 use crate::{
+    copies::spot,
     git::{self, what_lies, Repo},
     lfs,
-    outer::{unit_of, Outer},
+    outer::Outer,
     side_by_side,
     unit::{beneath, names, shown, split, Unit, HUGE},
 };
@@ -86,6 +87,21 @@ struct Here {
     over: String,
     /// What is locked in it.
     units: Vec<Unit>,
+    /// The same in the other working copies of the repository (`git worktree`): what is open there lies on this computer too, and is as soon copied over by hand.
+    others: Vec<Unit>,
+}
+
+impl Here {
+    /// Each of them once. Of one that is open here only its place here counts: when it has got another one, the old place is free, also when another working copy
+    /// has not heard of that yet.
+    fn places(&self) -> impl Iterator<Item = &Unit> {
+        let here = |u: &&Unit| !self.units.iter().any(|o| o.id == u.id);
+        self.units.iter().chain(self.others.iter().filter(here))
+    }
+
+    fn nothing(&self) -> bool {
+        self.units.is_empty() && self.others.is_empty()
+    }
 }
 
 /// Something that would go in.
@@ -101,15 +117,19 @@ struct New {
 fn here(outer: &Outer, from: Option<&String>) -> Result<Here> {
     // also those that are still on their way to the forge for the first time, which takes hours for an archive
     let mut units = outer.all()?;
+    let mut others: Vec<Unit> = outer.elsewhere()?.into_iter().map(|(u, _)| u).collect();
     if let Some(id) = from {
         let me = units.iter().position(|u| u.id == *id);
         let me = units.swap_remove(me.context("this locked folder is not known here")?);
-        units.retain(|u| beneath(&u.place, &me.place));
+        for all in [&mut units, &mut others] {
+            all.retain(|u| beneath(&u.place, &me.place));
+        }
         return Ok(Here {
             git: me.open()?,
             top: outer.top.clone(),
             over: format!("{}/", me.place),
             units,
+            others,
         });
     }
     Ok(Here {
@@ -117,13 +137,14 @@ fn here(outer: &Outer, from: Option<&String>) -> Result<Here> {
         top: outer.top.clone(),
         over: String::new(),
         units,
+        others,
     })
 }
 
 /// Before a commit.
 pub fn commit(outer: &Outer) -> Result<()> {
     let mut here = here(outer, outer.from.as_ref())?;
-    if here.units.is_empty() {
+    if here.nothing() {
         return Ok(());
     }
     // `git commit <file>` works with a list of its own, and names it to us
@@ -183,7 +204,7 @@ pub fn commit(outer: &Outer) -> Result<()> {
 /// Before a push: the last moment, and the only one for what came in by a way git does not ask at (a rebase, another program).
 pub fn push(outer: &Outer, remote: &str) -> Result<()> {
     let here = here(outer, outer.from.as_ref())?;
-    if here.units.is_empty() {
+    if here.nothing() {
         return Ok(());
     }
     // "<name here> <commit> <name there> <commit there>"; only zeros: nothing
@@ -207,8 +228,7 @@ pub fn push(outer: &Outer, remote: &str) -> Result<()> {
             eprintln!("cflk: {said}");
         }
         let open = outer.units()?;
-        let open: Vec<&Unit> = open.iter().filter(|u| outer.mine(u).is_ok()).collect();
-        for (u, look) in open.iter().zip(side_by_side(&open, |u| u.look())) {
+        for (u, look) in open.iter().zip(side_by_side(&open, Unit::look)) {
             if look.is_ok_and(|l| l.news()) {
                 eprintln!(
                     "cflk: {} has changes that `git push` does not send; `cflk save` does",
@@ -223,7 +243,7 @@ pub fn push(outer: &Outer, remote: &str) -> Result<()> {
 /// `cflk save` sends a folder without `git push`; if others are locked in it, it asks here.
 pub fn save(outer: &Outer, u: &Unit) -> Result<()> {
     let here = here(outer, Some(&u.id))?;
-    if here.units.is_empty() || !here.git.there("HEAD")? {
+    if here.nothing() || !here.git.there("HEAD")? {
         return Ok(());
     }
     going_out(&here, "HEAD\n", "origin")
@@ -285,8 +305,7 @@ fn judge(
     for n in &files {
         let place = format!("{}{}", here.over, n.name);
         let at = here
-            .units
-            .iter()
+            .places()
             .find(|u| u.place == place || (!u.file && beneath(&place, &u.place)));
         if let Some(u) = at {
             bad.insert(&n.name, format!("lies in {}, which is locked", u.place));
@@ -310,7 +329,7 @@ fn judge(
             let Some(id) = &seen[dir] else {
                 continue;
             };
-            let u = here.units.iter().find(|u| u.id == *id);
+            let u = here.places().find(|u| u.id == *id);
             let was = u.map_or("a locked folder".into(), |u| {
                 format!("the locked folder {}", u.place)
             });
@@ -336,8 +355,9 @@ fn judge(
     let mut open = BTreeMap::new(); // object -> where the same content is locked
     if !ids.is_empty() {
         let new = Wanted::new(&here.git, ids, &sizes)?;
-        let found = side_by_side(&here.units, |u| same_content(here, u, &new));
-        for (u, found) in here.units.iter().zip(found) {
+        let all: Vec<&Unit> = here.units.iter().chain(&here.others).collect();
+        let found = side_by_side(&all, |u| same_content(here, u, &new));
+        for (u, found) in all.iter().zip(found) {
             for id in found.with_context(|| u.place.clone())? {
                 open.entry(id).or_insert(&u.place);
             }
@@ -393,7 +413,7 @@ pub fn pointed_at(folder: &Path) -> Result<Option<String>> {
     let text = text.with_context(|| at.display().to_string())?;
     let text = String::from_utf8_lossy(&text);
     let git = text.strip_prefix("gitdir: ").map(str::trim_end);
-    Ok(git.and_then(|g| unit_of(Path::new(g))).map(|(id, _)| id))
+    Ok(git.and_then(|g| spot(Path::new(g))).map(|s| s.id))
 }
 
 /// What would go in, for a comparison by content.
