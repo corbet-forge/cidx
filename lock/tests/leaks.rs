@@ -774,7 +774,8 @@ fn while_it_is_being_locked_nobody_commits_it_by_accident() {
     assert_eq!(seen(), "?? law/\n");
     // the number is not lost, and with it the key that may be at the server by now
     let unused = anna.repo.join(".git/cflk/unused");
-    let number = fs::read_to_string(&unused).unwrap();
+    let noted = fs::read_to_string(&unused).unwrap();
+    let number = noted.split(' ').next().unwrap();
     // a person had hidden it before: that line stays
     let own = fs::read_to_string(&list).unwrap_or_default() + "/law\n";
     fs::write(&list, &own).unwrap();
@@ -792,7 +793,7 @@ fn while_it_is_being_locked_nobody_commits_it_by_accident() {
     assert_eq!(seen(), "");
     let said = anna.run("cflk", &["status"]);
     assert!(said.contains("law is not locked completely"), "{said}");
-    assert!(said.contains(&number) && !unused.exists(), "{said}");
+    assert!(said.contains(number) && !unused.exists(), "{said}");
     w.refuse(false);
     let _ = add_all_and_push(&anna, &w);
     // and the guard counts it already, for its own place and for copies
@@ -1118,9 +1119,9 @@ fn what_a_power_cut_left_does_not_stop_the_work_around_it() {
     assert!(said.contains("copy.txt has the same content"), "{said}");
 }
 
-/// Its key is at the server already, and who may lock cannot delete it.
+/// Its key is at the server already, and who may lock cannot delete it. But somebody may have got the right to that key by now, and it was for this folder.
 #[test]
-fn the_number_of_a_refused_locking_is_used_again() {
+fn the_number_of_a_refused_locking_is_used_again_for_the_same_place() {
     let w = World::new();
     let anna = w.person("anna");
     anna.begin();
@@ -1130,12 +1131,63 @@ fn the_number_of_a_refused_locking_is_used_again() {
     w.refuse(true);
     anna.fails("cflk", &["lock", "law"]);
     w.refuse(false);
-    let number = fs::read_to_string(&unused).unwrap();
+    let noted = fs::read_to_string(&unused).unwrap();
+    let number = noted.split(' ').next().unwrap();
     anna.run("cflk", &["lock", "tax"]);
-    assert_eq!(anna.id("tax"), number);
-    // one that has arrived after all, while nobody looked, belongs to something
-    fs::write(&unused, &number).unwrap();
+    assert_ne!(anna.id("tax"), number);
     anna.run("cflk", &["lock", "law"]);
-    assert_ne!(anna.id("law"), number);
+    assert_eq!(anna.id("law"), number);
     assert!(!unused.exists());
+    // one that has arrived after all, while nobody looked, belongs to something
+    anna.write("more.txt", "three\n");
+    fs::write(&unused, format!("{number} more.txt")).unwrap();
+    anna.run("cflk", &["lock", "more.txt"]);
+    assert_ne!(anna.id("more.txt"), number);
+    assert!(!unused.exists());
+}
+
+/// A bad disk, or somebody who tidies up, has taken away the memo of a folder, and with it where that lies. The guard would let its files out, so nothing goes on until it is
+/// there again.
+#[test]
+fn a_folder_that_has_lost_its_memo_stops_everything() {
+    // the lock of the memo is only the first thing that tells it; without that one the branches do, also where git calls it no repository any more
+    let all = ["memo.json", "memo.lock", "git/HEAD"];
+    for lost in [&all[..1], &all[..2], &all] {
+        without_a_memo(lost);
+    }
+}
+
+fn without_a_memo(lost: &[&str]) {
+    let w = World::new();
+    let anna = two(&w);
+    let at = anna.repo.join(".git/cflk").join(anna.id("law"));
+    anna.run("git", &["-C", "law", "branch", "never-sent"]);
+    for name in lost {
+        fs::remove_file(at.join(name)).unwrap();
+    }
+    for what in ["status", "save", "open"] {
+        let said = anna.fails("cflk", &[what]);
+        assert!(said.contains("memo.json is missing"), "{said}");
+    }
+    fs::copy(anna.repo.join("law/pay.txt"), anna.repo.join("copy.txt")).unwrap();
+    let (done, said) = add_all_and_push(&anna, &w);
+    assert!(!done && said.contains("memo.json is missing"), "{said}");
+    fs::remove_file(anna.repo.join("copy.txt")).unwrap();
+    // as the manual says
+    anna.write("law/more.txt", "not saved yet\n");
+    fs::rename(anna.repo.join("law"), anna.home.join("mine")).unwrap();
+    let aside = anna.home.join("mine.git");
+    fs::rename(&at, &aside).unwrap();
+    anna.run("cflk", &["open"]);
+    let old = aside.join("git");
+    fs::write(old.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let old = ["--git-dir", old.to_str().unwrap(), "log", "never-sent"];
+    assert!(!anna.run("git", &old).is_empty());
+    assert_eq!(anna.read("law/pay.txt"), SECRET);
+    fs::copy(
+        anna.home.join("mine/more.txt"),
+        anna.repo.join("law/more.txt"),
+    )
+    .unwrap();
+    anna.run("cflk", &["save"]);
 }

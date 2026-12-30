@@ -107,6 +107,10 @@ fn diary(g: &Repo, most: Option<usize>) -> Vec<String> {
 }
 
 /// The versions that a repository has left or joined since these lines were the newest of its diary. None: the diary does not say it.
+///
+/// One thing nobody can see here: `git restore --source=<old version> <file>` and the same once more from today's version put a single file there and take it away again
+/// without a line in the diary. To ask for a word whenever that is possible would be to ask at every deleted file, and that is what the diary is for. Whoever does it has named the
+/// file to git, `cflk save` names it again, and the version before still has it.
 fn left(g: &Repo, since: &[String]) -> Option<BTreeSet<String>> {
     let all = diary(g, None);
     let same = |k: &usize| all[*k..].iter().zip(since).all(|(a, b)| a == b);
@@ -118,10 +122,14 @@ fn left(g: &Repo, since: &[String]) -> Option<BTreeSet<String>> {
         if what.starts_with("reset") {
             return None;
         }
+        // `cflk lock --older` gives the branches another history, or the old one back. It touches no file, also when a merge is the last commit of that one
+        if what.starts_with("cflk: ") {
+            continue;
+        }
         // what a merge joins may have been laid out here too, when both sides had changed it
         out.extend(versions.split(' ').skip(2).map(String::from));
-        // a commit touches no file, and neither does `cflk lock --older` when it gives the branches another history
-        if !what.starts_with("commit") && !what.starts_with("cflk: ") {
+        // a commit touches no file
+        if !what.starts_with("commit") {
             out.extend(from.split(' ').next().map(String::from));
         }
     }
@@ -144,8 +152,10 @@ fn ever(around: &Around) -> Result<Vec<OsString>> {
     let g = &around.git;
     // not `git log`, which a person's settings change: it may leave out the first commit, or put words about signatures between the names
     // `--full-history`: otherwise it leaves out a whole side branch when joining it has changed nothing here
+    // Without what `cflk lock --older` keeps for the way back: nobody works in that, and everything of the folder stands openly there until somebody lets go of it.
     let old = [
         "rev-list",
+        "--exclude=refs/cflk/before/*",
         "--all",
         "--reflog",
         "--full-history",

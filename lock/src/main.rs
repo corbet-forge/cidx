@@ -8,6 +8,7 @@ use cflk::{
     outer::Outer,
     side_by_side,
     store::is_number,
+    sync::Again,
     unit::{about, Unit},
 };
 use std::path::{Path, PathBuf};
@@ -238,7 +239,7 @@ fn run(args: &[String]) -> Result<()> {
             let p = std::path::absolute(rest.first().context("which locked folder?")?)?;
             let outer = ready(p.parent().context("no folder")?)?;
             let (unit, keys) = (of(&outer, &p)?, keys::from_environment()?);
-            unit.push(keys.as_ref(), &[], true, None)?;
+            unit.push(keys.as_ref(), &[], Again::All, None)?;
             match unit.make_room()? >> 20 {
                 0 => {}
                 mb => println!("{}: {mb} MB of second copies cleared here", unit.place),
@@ -277,7 +278,9 @@ fn run(args: &[String]) -> Result<()> {
             let event = rest.first().map(String::as_str);
             let done = ready(&here).and_then(|outer| match (event, rest.get(1)) {
                 (Some("pre-commit"), _) => guard::commit(&outer),
-                (Some("pre-push"), Some(remote)) => guard::push(&outer, remote),
+                (Some("pre-push"), Some(remote)) => {
+                    guard::push(&outer, remote, rest.get(2).unwrap_or(remote))
+                }
                 _ => bail!("only git calls this"),
             });
             if let (Err(e), Some("pre-push")) = (&done, event) {
@@ -372,8 +375,10 @@ fn save(here: &Path, args: &[String]) -> Result<()> {
                 return Ok(true); // `Unit::save` says what to do
             }
             // what a death has left aside may be somebody's work too
-            let half = m.renamed || m.locking || m.laying != Laying::Over || u.broke_off()?;
-            let news = half || u.look()?.news();
+            let half = m.locking || m.laying != Laying::Over || u.broke_off()?;
+            // what the forge has not heard of yet, though no file has changed
+            let word = m.renamed || m.older.is_some();
+            let news = half || word || u.look()?.news();
             if !news {
                 u.point()?; // somebody may have deleted it, see `Unit::save`
             }

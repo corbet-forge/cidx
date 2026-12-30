@@ -25,6 +25,8 @@ pub struct Keys {
     pub refused: HashSet<(String, String)>,
     /// The newest version of a key, and the oldest one that still opens; both are 1 when nobody has changed them.
     pub versions: HashMap<String, (u32, u32)>,
+    /// What it answers when somebody wants a new version, and does nothing.
+    pub instead: Option<(u16, &'static str)>,
     pub off: bool,
     pub asked: usize,
     /// How long (in milliseconds) a token holds that says when it was made: `anna@<since 1970>`.
@@ -79,6 +81,9 @@ fn answer(keys: &Mutex<Keys>, person: &str, path: &str, body: &Value) -> (u16, V
             {
                 let no = "1 error occurred:\n\t* permission denied\n\n";
                 return (403, json!({"errors": [no]}));
+            }
+            if let Some((status, why)) = k.instead {
+                return (status, json!({"errors": [why]}));
             }
             k.versions.insert(name, (newest + 1, oldest));
             (200, json!({"data": {"latest_version": newest + 1}}))

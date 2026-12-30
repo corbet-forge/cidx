@@ -437,7 +437,18 @@ impl Day<'_> {
     fn for_a_while(&mut self, who: usize) {
         let place = self.place.clone();
         self.cflk(who, &["unlock", &place]);
-        self.all[who].run("git", &["commit", "-qm", "an ordinary one"]);
+        // By chance one of its files may be the same as one in the folder that stays locked in it. That would be open for everybody then, so the guard asks for a word.
+        let ordinary = ["commit", "-qm", "an ordinary one"];
+        let o = self.all[who].command("git", &ordinary).output().unwrap();
+        if !o.status.success() {
+            let said = String::from_utf8_lossy(&o.stderr);
+            assert!(
+                said.contains("has the same content as a file in"),
+                "{said}\n{}",
+                self.told()
+            );
+            self.all[who].run("git", &[&ordinary[..], &["--no-verify"]].concat());
+        }
         self.around(who);
         for other in (0..3).filter(|o| *o != who) {
             self.cflk(other, &["open"]);

@@ -160,6 +160,26 @@ fn what_a_merge_has_laid_out_and_taken_away_comes_back() {
     assert!(anna.run("cflk", &["save"]).contains("nothing new"));
 }
 
+/// Git also lays out single files, and takes them away again, when a person names them. Its diary says nothing about that, and to ask each time would be to ask for nothing
+/// nearly always. So it is said by name what is deleted, and it can be had back.
+#[test]
+fn what_git_takes_away_by_name_is_said() {
+    let w = World::new();
+    let anna = once_ordinary(&w);
+    commit(&anna);
+    for from in ["HEAD^", "HEAD"] {
+        let from = format!("--source={from}");
+        let how = ["restore", "--staged", "--worktree", &from, "law/a.txt"];
+        anna.run("git", &how);
+    }
+    assert!(!anna.has("law/a.txt"));
+    let said = anna.run("cflk", &["save"]);
+    assert!(said.contains("deleted or renamed:\n  a.txt\n"), "{said}");
+    let back = ["git", "law", "restore", "--source=HEAD^", "a.txt"];
+    anna.run("cflk", &back);
+    assert_eq!(anna.read("law/a.txt"), "a.txt\n");
+}
+
 /// `cflk lock --older` gives the branches a history without the folder. In the old one it stood openly to the last, but nothing that lies here is touched by that.
 #[test]
 fn another_history_takes_nothing_away() {

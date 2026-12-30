@@ -70,6 +70,18 @@ pub fn init(common: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What `git ls-remote` has said, "<commit>\t<name>" in each line, by the names. A line of another form is an error: left out, it would count as a branch that the other
+/// side does not have, and whoever asks wants to know just that.
+pub fn listed(said: &str) -> Result<BTreeMap<String, String>> {
+    let one = |l: &str| {
+        let (id, name) = l.split_once('\t')?;
+        let number = [40, 64].contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit());
+        (number && name.starts_with("refs/")).then(|| (name.to_string(), id.to_string()))
+    };
+    let one = |l| one(l).with_context(|| format!("git ls-remote says \"{l}\""));
+    said.lines().map(one).collect()
+}
+
 /// The settings of the computer and of the person, never those of a repository; read once, because each question starts git.
 fn user_settings() -> Result<&'static BTreeMap<String, Vec<String>>> {
     static ALL: OnceLock<Result<BTreeMap<String, Vec<String>>, String>> = OnceLock::new();
@@ -179,6 +191,12 @@ impl Repo {
             tree: Some(tree.into()),
             ..self.clone()
         }
+    }
+
+    /// The same one, and what is started in it holds the lock that this other one holds (`hold`): for a second repository that takes part in the same work.
+    pub fn held_with(mut self, other: &Repo) -> Repo {
+        self.held = other.held.clone();
+        self
     }
 
     /// From now on every git that is started in here holds this lock too, as long as it lives. When `cflk` is killed, a git that it has started goes on for a
@@ -759,6 +777,27 @@ mod tests {
             ("/r/a", "/r/.git/x", "../.git/x"),
         ] {
             assert_eq!(relative(Path::new(a), Path::new(b)), PathBuf::from(w));
+        }
+    }
+
+    /// Whatever cannot be read there may be the very branch that somebody asks for.
+    #[test]
+    fn a_line_of_another_form_is_no_missing_branch() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let good = format!("{id}\trefs/heads/main\n{id}{0}\trefs/tags/v1\n", &id[..24]);
+        let names: Vec<String> = listed(&good).unwrap().into_keys().collect();
+        assert_eq!(names, ["refs/heads/main", "refs/tags/v1"]);
+        assert!(listed("").unwrap().is_empty());
+        for bad in [
+            format!("{id} refs/heads/main"),
+            format!("{}\trefs/heads/main", &id[1..]),
+            format!("{}g\trefs/heads/main", &id[1..]),
+            format!("{id}\tmain"),
+            "warning: something else".into(),
+            "\n".into(),
+        ] {
+            assert!(listed(&bad).is_err(), "{bad}");
+            assert!(listed(&(good.clone() + &bad)).is_err(), "{bad}");
         }
     }
 

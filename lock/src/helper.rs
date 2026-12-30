@@ -1,7 +1,10 @@
 //! `git-remote-cflk`: git calls it for the address `cflk::<number>`, so that `git push`, `git pull` and `git fetch` work in a locked folder as
 //! everywhere else. The conversation is described in gitremote-helpers(7).
 
-use crate::{sync::Want, unit::Unit};
+use crate::{
+    sync::{Again, Want},
+    unit::Unit,
+};
 use anyhow::{Context, Result};
 use std::io::{BufRead, Write};
 
@@ -55,7 +58,9 @@ pub fn run(unit: &Unit) -> Result<()> {
                 if !push.is_empty() {
                     unit.complete()?;
                     let wants = std::mem::take(&mut push);
-                    for (name, no) in unit.push(keys.as_ref(), &wants, false, seen.clone())? {
+                    for (name, no) in
+                        unit.push(keys.as_ref(), &wants, Again::Nothing, seen.clone())?
+                    {
                         match no {
                             None => writeln!(out, "ok {name}")?,
                             Some(why) => writeln!(out, "error {name} {why}")?,

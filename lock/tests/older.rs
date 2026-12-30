@@ -383,6 +383,26 @@ fn locked(p: &Person) {
     p.run("git", &["push", "-q"]);
 }
 
+/// The same, and `side` beside it, which has nothing to do with it, and two others who have all of this.
+fn locked_for_three(w: &World) -> (Person<'_>, Person<'_>, Person<'_>) {
+    let anna = w.person("anna");
+    locked(&anna);
+    anna.run("git", &["switch", "-q", "--orphan", "side"]);
+    anna.write("side.txt", "beside\n");
+    by(&anna, "Anna", "2024-01-02", "beside");
+    anna.run("git", &["push", "-q", "-u", "origin", "side"]);
+    anna.run("git", &["switch", "-q", "main"]);
+    anna.run("cflk", &["open"]);
+    let others = ["ben", "cleo"].map(|name| {
+        let p = w.person(name);
+        p.run("cflk", &["open"]);
+        p.run("git", &["branch", "-q", "side", "origin/side"]);
+        p
+    });
+    let [ben, cleo] = others;
+    (anna, ben, cleo)
+}
+
 fn older(p: &Person, more: &[&str]) -> String {
     p.run("cflk", &[&["lock", "--older", "law"], more].concat())
 }
@@ -421,7 +441,7 @@ fn another_clone_goes_over_to_the_new_history_and_cannot_bring_the_old_one_back(
     assert!(anna.fails("sh", &["-c", line]).contains("stale info"));
     assert!(no_older(&anna, &[]).contains("`git fetch`, and then this again"));
     anna.run("git", &["fetch", "-q"]);
-    assert!(no_older(&anna, &["--clear"]).contains("does not stand on the new history"));
+    assert!(no_older(&anna, &["--clear"]).contains("something new on top of it"));
     assert!(no_older(&anna, &[]).contains("cflk lock --older law --back"));
     older(&anna, &["--back"]);
     anna.run("git", &["pull", "-q", "--no-rebase"]);
@@ -457,8 +477,26 @@ fn another_clone_goes_over_to_the_new_history_and_cannot_bring_the_old_one_back(
     ben.run("git", &["push", "-q"]);
     assert_eq!(ben.read("more.txt"), "of Ben, more\n");
     assert_eq!(open_at_the_forge(&w, "law"), "");
-    // Anna may let go of the old one now, and has what is new
+    // Anna may let go of the old one now, and has what is new. Not while a branch here still has it: her guard would not know that history any more when that one is pushed.
     anna.run("git", &["pull", "-q", "--ff-only"]);
+    let old = ben.run("git", &["rev-parse", "old"]);
+    let old = [ben.repo.to_str().unwrap(), old.trim()];
+    anna.run("git", &[&["fetch", "-q", "--no-tags"], &old[..]].concat());
+    anna.run("git", &["branch", "left", "FETCH_HEAD"]);
+    assert!(no_older(&anna, &["--clear"]).contains("the old history is still in left"));
+    anna.run("git", &["branch", "-qD", "left"]);
+    // nor when it cannot be told what the forge says
+    let dir = bad_git(
+        &anna,
+        "ls-remote",
+        "echo 'warning: a new version of me'; exit 0",
+    );
+    let (done, said) = with_bad_git(&anna, &dir, &["lock", "--older", "law", "--clear"]);
+    assert!(
+        !done && said.contains("the forge does not say what it has"),
+        "{said}"
+    );
+    assert_ne!(anna.run("git", &["for-each-ref", "refs/cflk/before"]), "");
     older(&anna, &["--clear"]);
     assert_eq!(
         anna.run(
@@ -470,6 +508,314 @@ fn another_clone_goes_over_to_the_new_history_and_cannot_bring_the_old_one_back(
     // it is a warning and no wall
     ben.run("git", &["push", "-q", "--no-verify", "origin", "old"]);
     assert_ne!(open_at_the_forge(&w, "law"), "");
+}
+
+/// How often git asks the forge something when it pushes this, apart from the push itself.
+fn asks(p: &Person, args: &[&str], well: bool) -> (Vec<String>, String) {
+    let trace = p.home.join("trace");
+    let mut c = p.command("git", &[&["push", "-q"], args].concat());
+    let o = c.env("GIT_TRACE", &trace).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.success(), well, "{args:?}: {said}");
+    let all = std::fs::read_to_string(&trace).unwrap();
+    std::fs::remove_file(&trace).unwrap();
+    let of = |l: &str| {
+        Some(
+            l.split_once("built-in: git ")?
+                .1
+                .split(' ')
+                .next()?
+                .to_string(),
+        )
+    };
+    let all = all.lines().filter_map(of);
+    let all = all.filter(|c| ["fetch", "ls-remote"].contains(&&**c));
+    (all.collect(), said)
+}
+
+/// Ben has not fetched since: his computer still remembers the old history at the forge, and by that memory nothing in it is new there. Git asks him nothing either: for a
+/// new branch or tag there is nothing at the forge that it would not go on from.
+#[test]
+fn the_old_history_does_not_come_back_by_a_new_branch_of_somebody_who_has_not_heard() {
+    for heard in [true, false] {
+        let w = World::new();
+        let (anna, ben, cleo) = locked_for_three(&w);
+        let said = older(&anna, &["--yes"]);
+        push(&anna, &said);
+        assert_eq!(open_at_the_forge(&w, "law"), "");
+        let told = |no: String| {
+            assert!(
+                no.contains("the old history") && no.contains("reset --keep"),
+                "{heard}: {no}"
+            );
+            assert_eq!(open_at_the_forge(&w, "law"), "", "{heard}");
+        };
+        if heard {
+            ben.run("cflk", &["open"]); // the folder's newest state, and with it what the old history is; git's branches stay
+        }
+        ben.run("git", &["tag", "of-ben"]);
+        let ways: [&[&str]; 5] = [
+            &["HEAD:refs/heads/new"],
+            &["of-ben"],
+            &["--tags"],
+            &["--force", "HEAD:main"],
+            &["HEAD:refs/heads/one", "side:refs/heads/two"],
+        ];
+        for how in ways {
+            told(ben.fails("git", &[&["push", "-q", "origin"], how].concat()));
+        }
+        // by its address alone, and into a branch that has nothing of that history and is well known here
+        let address = ben.run("git", &["remote", "get-url", "origin"]);
+        let no = ben.fails(
+            "git",
+            &["push", "-q", address.trim(), "HEAD:refs/heads/new"],
+        );
+        assert!(no.contains("old history"), "{no}");
+        ben.run("git", &["switch", "-q", "side"]);
+        ben.run(
+            "git",
+            &[
+                "merge",
+                "-q",
+                "--no-edit",
+                "--allow-unrelated-histories",
+                "main",
+            ],
+        );
+        told(ben.fails("git", &["push", "-q", "origin", "side"]));
+
+        without_keys(&cleo, &["push", "-q", "origin", "HEAD:refs/heads/new"]);
+        assert_eq!(open_at_the_forge(&w, "law"), "");
+
+        // He goes over, as he was told, and everything goes out again.
+        ben.run("git", &["fetch", "-q"]);
+        for b in ["main", "side"] {
+            ben.run("git", &["switch", "-q", b]);
+            ben.run("git", &["reset", "-q", "--keep", &format!("origin/{b}")]);
+        }
+        ben.write("ben.txt", "of Ben\n");
+        by(&ben, "Ben", "2024-05-01", "something of Ben");
+        ben.run(
+            "git",
+            &["push", "-q", "origin", "HEAD:refs/heads/new", "side"],
+        );
+        assert_eq!(open_at_the_forge(&w, "law"), "");
+    }
+}
+
+/// The key server does not answer, and at the forge something locked has a state that was never read here. What is told by that is told in no other way, so nothing goes out.
+fn without_keys(p: &Person, push: &[&str]) {
+    let mut c = p.command("git", push);
+    for name in ["BAO_ADDR", "VAULT_ADDR"] {
+        c.env(name, "http://127.0.0.1:9");
+    }
+    let o = c.output().unwrap();
+    let no = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success() && no.contains("cannot be read here at this moment"),
+        "{push:?}: {no}"
+    );
+}
+
+/// The folder had another name while it stood openly, and what was in it then is in no file any more. Somebody who has not heard of its new history does not know the name either: only
+/// the folder's newest state tells it.
+#[test]
+fn a_name_from_before_does_not_come_back_from_somebody_who_never_knew_it() {
+    let w = World::new();
+    let anna = w.person("anna");
+    let git = |args: &[&str]| anna.run("git", args);
+    anna.write("README.md", "open\n");
+    by(&anna, "Ada", "2022-01-01", "first");
+    anna.write("old/law.txt", "old-name-words\n");
+    by(&anna, "Ada", "2022-02-01", "a law");
+    std::fs::rename(anna.repo.join("old"), anna.repo.join("law")).unwrap();
+    anna.write("law/law.txt", "new-name-words\n");
+    anna.run("cflk", &["lock", "law"]);
+    by(&anna, "Anna", "2024-01-01", "law is locked");
+    git(&["push", "-q", "origin", "HEAD:main"]);
+    git(&["switch", "-q", "--orphan", "side"]);
+    anna.write("side.txt", "beside\n");
+    by(&anna, "Anna", "2024-01-02", "beside");
+    git(&["push", "-q", "origin", "side"]);
+    git(&["switch", "-q", "main"]);
+    anna.run("cflk", &["open"]);
+    let ben = w.person("ben");
+    ben.run("cflk", &["open"]);
+    let said = older(&anna, &["--was", "old", "--yes"]);
+    push(&anna, &said);
+    assert_eq!(open_at_the_forge(&w, "old"), "");
+
+    // By its address alone it is asked too, and into a branch that is well known here: what goes there is only remembered to be at the forge.
+    ben.run("git", &["switch", "-q", "side"]);
+    let join = ["--no-edit", "--allow-unrelated-histories", "main"];
+    ben.run("git", &[&["merge", "-q"], &join[..]].concat());
+    let address = ben.run("git", &["remote", "get-url", "origin"]);
+    let ways: [&[&str]; 4] = [
+        &["origin", "main:refs/heads/new"],
+        &["origin", "side"],
+        &[address.trim(), "main:refs/heads/new"],
+        &[address.trim(), "side"],
+    ];
+    for how in ways {
+        without_keys(&ben, &[&["push", "-q"], how].concat());
+        assert_eq!(open_at_the_forge(&w, "old"), "", "{how:?}");
+    }
+    // Each time as somebody who has not heard: what was read once is known from then on.
+    let at = ben.repo.join(".git/cflk").join(anna.id("law"));
+    let kept = ben.home.join("kept");
+    let copy = |from: &std::path::Path, to: &std::path::Path| {
+        let _ = std::fs::remove_dir_all(to);
+        let (from, to) = (from.to_str().unwrap(), to.to_str().unwrap());
+        ben.run("cp", &["-a", from, to]);
+    };
+    copy(&at, &kept);
+    for how in ways {
+        copy(&kept, &at);
+        let no = ben.fails("git", &[&["push", "-q"], how].concat());
+        assert!(
+            no.contains("this has the old history in it"),
+            "{how:?}: {no}"
+        );
+        assert_eq!(open_at_the_forge(&w, "old"), "", "{how:?}");
+    }
+}
+
+/// Older versions stand openly at the forge, and nobody has taken them out. Then every branch may go on from them, and everybody else has pushed in the meantime.
+#[test]
+fn a_new_branch_goes_on_from_what_the_forge_has() {
+    let w = World::new();
+    let (anna, ben, _) = locked_for_three(&w);
+    anna.write("anna.txt", "of Anna\n");
+    by(&anna, "Anna", "2024-03-01", "something of Anna");
+    anna.run("git", &["push", "-q"]);
+
+    ben.write("ben.txt", "of Ben\n");
+    by(&ben, "Ben", "2024-03-01", "something of Ben");
+    // The forge has more in `main` than Ben knows of, and what he sends is new there but for what that stands on: he is not told that `law` would go out.
+    assert_eq!(
+        asks(&ben, &["origin", "HEAD:refs/heads/topic"], true).0,
+        ["ls-remote", "fetch"]
+    );
+    // what was fetched for it is only looked at
+    assert_eq!(
+        ben.run("git", &["log", "--oneline", "HEAD..origin/main"]),
+        ""
+    );
+    ben.write("ben.txt", "of Ben, more\n");
+    by(&ben, "Ben", "2024-03-02", "more of Ben");
+    // Nothing is asked for a branch that git has just asked for, or the everyday push would take twice as long.
+    assert_eq!(
+        asks(&ben, &["origin", "HEAD:refs/heads/topic"], true).0,
+        [""; 0]
+    );
+    // It is asked when something goes there that is only remembered to be in another branch.
+    ben.run("git", &["fetch", "-q"]);
+    ben.run("git", &["merge", "-q", "--no-edit", "origin/main"]);
+    assert_eq!(
+        asks(&ben, &["origin", "HEAD:refs/heads/topic"], true).0,
+        ["ls-remote"]
+    );
+    ben.run("git", &["tag", "of-ben"]);
+    assert_eq!(asks(&ben, &["origin", "of-ben"], true).0, ["ls-remote"]);
+    // Somebody has pushed something openly on purpose, and Ben has that from another place. It is there, so he is not refused either.
+    anna.run("git", &["switch", "-qc", "open"]);
+    anna.write("copy.txt", anna.read("law/contract.txt"));
+    anna.run("git", &["add", "copy.txt"]);
+    anna.run("git", &["commit", "-qnm", "open on purpose"]);
+    anna.run("git", &["push", "-q", "--no-verify", "origin", "open"]);
+    let from = anna.repo.display().to_string();
+    ben.run(
+        "git",
+        &["pull", "-q", "--no-rebase", "--no-edit", &from, "open"],
+    );
+    assert_eq!(
+        asks(&ben, &["origin", "HEAD:refs/heads/topic"], true).0,
+        ["ls-remote"]
+    );
+    // taking something away there sends nothing
+    assert_eq!(
+        asks(&ben, &["origin", ":refs/heads/topic", ":of-ben"], true).0,
+        [""; 0]
+    );
+
+    // Another forge has nothing yet, so everything goes out there, the older versions too.
+    ben.run("git", &["init", "-q", "--bare", "../second.git"]);
+    ben.run("git", &["remote", "add", "second", "../second.git"]);
+    ben.run("git", &["config", "cflk.remote", "origin"]);
+    let no = asks(&ben, &["second", "HEAD:refs/heads/main"], false).1;
+    assert!(
+        no.contains("law/contract.txt lies in law, which is locked"),
+        "{no}"
+    );
+    ben.run(
+        "git",
+        &[
+            "push",
+            "-q",
+            "--no-verify",
+            "second",
+            "HEAD:refs/heads/main",
+        ],
+    );
+    // and the first one is asked too: the newest word on what is locked lies only there
+    assert_eq!(
+        asks(&ben, &["second", "HEAD:refs/heads/topic"], true).0,
+        ["ls-remote", "ls-remote"]
+    );
+
+    // It does not answer when it is asked: then nothing goes there, for nobody can tell.
+    let mute = "echo 'not now' >&2; false";
+    ben.run("git", &["config", "remote.origin.uploadpack", mute]);
+    let no = ben.fails("git", &["push", "-q", "origin", "HEAD:refs/heads/other"]);
+    assert!(
+        no.contains("does not say what it has") && no.contains("not now"),
+        "{no}"
+    );
+}
+
+/// The older versions lie in the folder now, and before they are sent somebody does something else in it. They have to be at the forge before the open history goes.
+#[test]
+fn somebody_goes_to_another_branch_of_the_folder_in_that_moment() {
+    // "HEAD^2": as it was a moment before
+    for (what, goes_on) in [
+        ("switch -q -c other HEAD^2", true),
+        ("reset -q --hard HEAD^2", false),
+    ] {
+        let w = World::new();
+        let anna = w.person("anna");
+        locked(&anna);
+        let c = anna.command("true", &[]);
+        let set = |name: &str| {
+            let mut all = c.get_envs();
+            let value = all.find(|(k, _)| *k == name).unwrap().1.unwrap();
+            format!("{name}='{}'", value.to_str().unwrap())
+        };
+        // `env -i`: this git is called with the variables of the other one
+        let (home, path) = (set("HOME"), set("PATH"));
+        let law = anna.repo.join("law");
+        let then = format!(
+            "REAL \"$@\"; (cd '{}' && env -i {home} {path} git {what}) >&2; exit 0",
+            law.display()
+        );
+        let dir = bad_git(&anna, "-m cflk: older versions refs/heads/", &then);
+        let was = anna.run("git", &["rev-parse", "main"]);
+        let (done, said) = with_bad_git(&anna, &dir, &["lock", "--older", "law", "--yes"]);
+        assert_eq!(done, goes_on, "{what}: {said}");
+        if !done {
+            assert!(said.contains("have not come to the forge"), "{said}");
+            assert_eq!(anna.run("git", &["rev-parse", "main"]), was);
+            older(&anna, &["--yes"]);
+        }
+        let line = older(&anna, &[]); // the push once more
+        push(&anna, &line);
+        assert_eq!(open_at_the_forge(&w, "law"), "");
+        let carl = w.person("carl");
+        carl.run("cflk", &["open"]);
+        let all = inner(&carl, &["--all"]);
+        for one in ["a contract", "contract and note"] {
+            assert!(all.iter().any(|l| l.ends_with(one)), "{what}: {all:?}");
+        }
+    }
 }
 
 /// Whoever has just written it anew is told by git to pull, when he pushes without force.
@@ -814,7 +1160,20 @@ fn the_way_back() {
     assert!(no_older(&anna, &["--back"]).contains("main has got something new since then"));
     anna.run("git", &["reset", "-q", "--keep", "HEAD~1"]);
     anna.run("git", &["branch", "-D", "draft"]); // deleted: it stays so
-    older(&anna, &["--back"]);
+                                                 // the forge has to hear of it, because everybody's guard looks for the old history now; when it does not, the next save says it
+    w.refuse(true);
+    let o = anna
+        .command("cflk", &["lock", "--older", "law", "--back"])
+        .output()
+        .unwrap();
+    let told = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        o.status.success() && told.contains("the next `cflk save` tells it"),
+        "{told}"
+    );
+    w.refuse(false);
+    assert_eq!(anna.run("cflk", &["save"]), "law: saved\n");
+    assert_eq!(anna.run("cflk", &["save"]), "law: nothing new\n");
     assert_eq!(
         refs(),
         was.lines()
@@ -900,6 +1259,151 @@ fn a_branch_that_stayed_behind_goes_over_the_next_time() {
     assert_eq!(open_at_the_forge(&w, "law"), "");
     git(&["update-ref", "refs/heads/main", new.trim()]);
     older(&anna, &["--clear"]);
+}
+
+/// Git asks nobody before it makes a branch. One that comes up while the history is read is not in the plan, and would keep the old one without anybody hearing of it; and so
+/// would one that somebody else pushes before the new history is at the forge.
+#[test]
+fn a_branch_that_comes_up_meanwhile_is_named() {
+    let w = World::new();
+    let anna = w.person("anna");
+    locked(&anna);
+    anna.run("git", &["push", "-q", "origin", "HEAD:refs/heads/draft"]);
+    let ben = w.person("ben");
+    ben.run("cflk", &["open"]);
+    let at = |branch: &str| w.git(&["-C", "forge.git", "rev-parse", branch]);
+    let old = at("main");
+
+    let make = format!("env -i REAL -C '{}' branch sudden", anna.repo.display());
+    let dir = bad_git(&anna, "push --no-verify", &make);
+    let mut c = anna.command("cflk", &["lock", "--older", "law", "--yes"]);
+    let path = c.get_envs().find(|(k, _)| *k == "PATH").unwrap().1.unwrap();
+    let path = format!("{dir}:{}", path.to_str().unwrap());
+    let o = c.env("PATH", path).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(
+        o.status.success() && said.contains("Done here but for sudden:"),
+        "{said}"
+    );
+    assert_ne!(
+        anna.run("git", &["log", "--oneline", "sudden", "--", "law"]),
+        ""
+    );
+    let said = older(&anna, &["--yes"]);
+    assert!(said.contains("Done here: no version"), "{said}");
+    assert_eq!(
+        anna.run("git", &["log", "--oneline", "sudden", "--", "law"]),
+        ""
+    );
+
+    // Somebody goes on in one of the branches. Then none of them goes over, or the forge would have one half of the old history and one of the new.
+    ben.run("git", &["switch", "-q", "draft"]);
+    ben.write("ben.txt", "of Ben\n");
+    by(&ben, "Ben", "2024-02-01", "something of Ben");
+    ben.run("git", &["push", "-q"]);
+    let line = |said: &str| {
+        let line = &said[said.find("  git push").unwrap()..];
+        line[..line.find("\n\n").unwrap()].to_string()
+    };
+    assert!(anna
+        .fails("sh", &["-c", &line(&said)])
+        .contains("stale info"));
+    assert_eq!(at("main"), old);
+    ben.run("git", &["push", "-q", "-f", "origin", "origin/main:draft"]);
+    // and in one that nobody here knows of
+    ben.run("git", &["push", "-q", "origin", "HEAD:refs/heads/topic"]);
+    push(&anna, &said);
+    assert_ne!(at("main"), old);
+    let no = no_older(&anna, &["--clear"]);
+    assert!(
+        no.contains("something newer of topic") && no.contains("git fetch"),
+        "{no}"
+    );
+    anna.run("git", &["fetch", "-q"]);
+    let no = no_older(&anna, &["--clear"]);
+    assert!(no.contains("still in topic at the forge"), "{no}");
+    let said = older(&anna, &["--yes"]);
+    push(&anna, &said);
+    assert_eq!(open_at_the_forge(&w, "law"), "");
+    older(&anna, &["--clear"]);
+}
+
+/// A note at the forge is not the file. What it has lost of the locked ones is made good as long as the open one is there: afterwards nobody has it any more.
+#[test]
+fn what_the_forge_has_lost_is_made_good_before_the_open_one_goes() {
+    if !lfs_is_here() {
+        return;
+    }
+    // not to be packed smaller, as films are
+    let film = |n: u32| -> Vec<u8> {
+        let byte = |k: u32| (k.wrapping_mul(2_654_435_761).wrapping_add(n) >> 13) as u8;
+        (0..1_100_000).map(byte).collect()
+    };
+    for left in ["openly at the forge", "in the folder", "nowhere"] {
+        let w = World::new();
+        let anna = w.person("anna");
+        anna.run("git", &["lfs", "install", "--local"]);
+        let rule = "*.mkv filter=lfs diff=lfs merge=lfs -text\n";
+        anna.write(".gitattributes", rule);
+        anna.write("law/a.mkv", film(1));
+        by(&anna, "Ada", "2022-01-01", "a film");
+        anna.run("git", &["push", "-q", "origin", "HEAD:main"]);
+        let there = w.forge().join("lfs/objects");
+        let open = files(&there);
+        anna.run("cflk", &["lock", "law"]);
+        by(&anna, "Anna", "2024-01-01", "locked");
+        anna.run("git", &["push", "-q"]);
+        let locked = files(&there).into_iter().find(|f| !open.contains(f));
+        if left != "in the folder" {
+            anna.write("law/a.mkv", film(2));
+            anna.run("cflk", &["save"]);
+        }
+        anna.run("cflk", &["tidy", "law"]);
+        std::fs::remove_file(locked.unwrap()).unwrap();
+        let clear_open_ones = || {
+            for f in files(&there) {
+                if std::fs::read(&f).unwrap() == film(1) {
+                    std::fs::remove_file(f).unwrap();
+                }
+            }
+        };
+        if left != "openly at the forge" {
+            clear_open_ones();
+            for f in files(&anna.repo.join(".git/lfs/objects")) {
+                std::fs::remove_file(f).unwrap();
+            }
+        }
+        if left == "nowhere" {
+            let was = anna.run("git", &["for-each-ref"]);
+            let no = no_older(&anna, &["--yes"]);
+            assert!(
+                no.contains("a.mkv") && no.contains("Nothing was changed"),
+                "{no}"
+            );
+            assert_eq!(anna.run("git", &["for-each-ref"]), was);
+            continue;
+        }
+        let said = older(&anna, &["--yes"]);
+        push(&anna, &said);
+        older(&anna, &["--clear"]);
+        clear_open_ones();
+        let cleo = w.person("cleo");
+        cleo.run("cflk", &["open"]);
+        let ask = [
+            "git",
+            "law",
+            "log",
+            "--format=%H",
+            "--diff-filter=A",
+            "--",
+            "a.mkv",
+        ];
+        let first = cleo.run("cflk", &ask);
+        let from = format!("--source={}", first.trim());
+        cleo.run("cflk", &["git", "law", "restore", &from, "a.mkv"]);
+        let has = std::fs::read(cleo.repo.join("law/a.mkv")).unwrap();
+        assert!(has == film(1), "{left}");
+    }
 }
 
 /// A word that it had another name at some time; and a single file; and one that was not locked before; and one with a strange name.
@@ -1001,6 +1505,140 @@ fn what_is_locked_in_it_goes_first() {
     assert_eq!(open_at_the_forge(&w, "law"), "");
 }
 
+/// As long as the forge does not have them, locked, no branch lets go of them.
+#[test]
+fn nothing_moves_before_the_forge_has_the_older_versions() {
+    let w = World::new();
+    let anna = w.person("anna");
+    locked(&anna);
+    let was = anna.run("git", &["for-each-ref", "refs/heads"]);
+    w.refuse(true);
+    let no = no_older(&anna, &["--yes"]);
+    assert!(no.contains("no room"), "{no}");
+    assert_eq!(anna.run("git", &["for-each-ref", "refs/heads"]), was);
+    assert_eq!(anna.run("git", &["for-each-ref", "refs/cflk"]), "");
+    w.refuse(false);
+    push(&anna, &older(&anna, &["--yes"]));
+    assert_eq!(open_at_the_forge(&w, "law"), "");
+}
+
+/// Two folders, and a branch that only the forge has: the second one would begin with the old history of that branch again.
+#[test]
+fn one_folder_after_the_other() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.write("med/a.txt", "med-words\n");
+    two_years(&anna);
+    let old = anna.run("git", &["rev-parse", "HEAD"]);
+    anna.run(
+        "git",
+        &["push", "-q", "origin", "HEAD:main", "HEAD:refs/heads/far"],
+    );
+    let law = older(&anna, &["--yes"]);
+    let med = ["lock", "--older", "med", "--yes"];
+    let no = anna.fails("cflk", &med);
+    assert!(
+        no.contains("`cflk lock --older law` is not at the forge yet"),
+        "{no}"
+    );
+    push(&anna, &law);
+    let med = anna.run("cflk", &med);
+    push(&anna, &med);
+    let new = anna.run("git", &["rev-parse", "HEAD"]);
+    for place in ["law", "med"] {
+        assert_eq!(open_at_the_forge(&w, place), "");
+        anna.run("cflk", &["lock", "--older", place, "--clear"]);
+        // for the guard the newest history is the clean one, also of the folder that went first
+        let memo = anna
+            .repo
+            .join(".git/cflk")
+            .join(anna.id(place))
+            .join("memo.json");
+        let memo: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(memo).unwrap()).unwrap();
+        let older = memo.get("older").unwrap_or(&memo["head"]["older"]);
+        assert_eq!(
+            older["instead"],
+            serde_json::json!([new.trim()]),
+            "{place}: {memo}"
+        );
+    }
+    anna.run("git", &["branch", "old", old.trim()]);
+    assert!(anna
+        .fails("git", &["push", "-q", "origin", "old"])
+        .contains("the old history"));
+}
+
+/// Has somebody renamed a file, or has git taken it away? Git's diary says it (taken.rs), and that the branches went over and back is no reason to ask: no file was
+/// touched in that. Where there is no diary, the history says it; the old one that is only kept for the way back does not count any more once the forge has the new one.
+#[test]
+fn a_renamed_file_is_saved_without_a_question() {
+    for diary in [true, false] {
+        let w = World::new();
+        let anna = w.person("anna");
+        let git = |args: &[&str]| anna.run("git", args);
+        if !diary {
+            git(&["config", "core.logAllRefUpdates", "false"]);
+        }
+        for n in 0..6 {
+            anna.write(&format!("law/{n}.txt"), format!("paper {n}\n"));
+        }
+        two_years(&anna);
+        // What lies open in the end joins a branch in which the folder still stood openly. Git may lay out the files of both when it joins, but not when it goes back there
+        git(&["switch", "-q", "-c", "draft"]);
+        anna.write("draft.txt", "draft\n");
+        by(&anna, "Cleo", "2023-02-01", "a draft");
+        git(&["switch", "-q", "main"]);
+        git(&["push", "-q", "origin", "main", "draft"]);
+        anna.run("cflk", &["lock", "law"]);
+        by(&anna, "Anna", "2024-01-01", "law is locked");
+        git(&["merge", "-q", "--no-edit", "draft"]);
+        assert!(git(&["log", "-1", "--format=%P"]).trim().contains(' '));
+        git(&["push", "-q"]);
+        // a save sees all of it, and notes how far the diary has come
+        anna.write("law/more.txt", "more\n");
+        anna.run("cflk", &["save"]);
+        assert_eq!(anna.has(".git/logs/HEAD"), diary);
+        let rename = |n: usize, when: &str| {
+            let of = |end: &str| anna.repo.join(format!("law/{n}{end}"));
+            std::fs::rename(of(".txt"), of("-renamed.txt")).unwrap();
+            let o = anna.command("cflk", &["save"]).output().unwrap();
+            let said = String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.success(), "{when}, diary: {diary}: {said}");
+        };
+        if diary {
+            rename(0, "locked");
+            older(&anna, &["--yes"]);
+            rename(1, "gone over");
+            older(&anna, &["--back"]);
+            rename(2, "gone back");
+        }
+        let said = older(&anna, &["--yes"]);
+        push(&anna, &said);
+        rename(3, "at the forge");
+        older(&anna, &["--clear"]);
+        rename(4, "nothing is kept");
+        rename(5, "an ordinary day");
+        if diary {
+            // It still asks when there is a reason: git lays the open files of an old version over the locked ones, and takes them away with it on the way back.
+            let old = git(&[
+                "log",
+                "-g",
+                "--format=%H",
+                "--grep=^contract and note",
+                "HEAD",
+            ]);
+            git(&["switch", "-q", "--detach", old.lines().next().unwrap()]);
+            git(&["switch", "-q", "main"]);
+            assert!(!anna.has("law/contract.txt"));
+            let no = anna.fails("cflk", &["save"]);
+            assert!(no.contains("contract.txt is missing here"), "{no}");
+            anna.run("cflk", &["open"]);
+            assert!(anna.has("law/contract.txt"));
+        }
+    }
+}
+
 /// Something else once stood at this place. That is no older version of a folder.
 #[test]
 fn a_place_that_was_of_another_kind() {
@@ -1029,7 +1667,17 @@ fn unlocked_again() {
     locked(&anna);
     push(&anna, &older(&anna, &["--yes"]));
     let id = anna.id("law");
+    let ben = w.person("ben");
+    ben.run("cflk", &["open"]);
     anna.run("cflk", &["unlock", "law"]);
+    // where somebody has something in it that is not saved it waits, and has no newer state any more
+    ben.write("law/ben.txt", "not saved\n");
+    ben.run("cflk", &["open"]);
+    let no = no_older(&ben, &["--yes"]);
+    assert!(
+        no.contains("somebody has made an ordinary one of it again"),
+        "{no}"
+    );
     // a last word about the history that is kept here is still possible
     older(&anna, &["--clear"]);
     by(&anna, "Anna", "2024-02-01", "an ordinary one again");

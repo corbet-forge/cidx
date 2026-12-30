@@ -23,6 +23,7 @@ use crate::{
     place::between,
     seal::{self, version_in, version_now},
     store::{random_hex, Head},
+    sync::Again,
     unit::{shown, Unit},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -136,8 +137,14 @@ impl Unit {
                     store: &self.store.another(at.join("store"))?,
                     aside: at.clone(),
                     old: Some((&commit, &old)),
+                    same: &|| {
+                        let _one = self.alone()?; // two that fetch the same branch at once are in each other's way
+                        self.same_keys(keys, Some(&commit), &old)
+                    },
                 };
-                there.extend(lfs::hand_over(self, keys, &head, left, &way)?);
+                // none: somebody else was faster, and what that means is said above
+                let sent = lfs::hand_over(self, keys, &head, left, &way)?;
+                there.extend(sent.unwrap_or_default());
                 (begun, again) = (Some(b), true);
                 continue; // and look once more what the forge has by now
             }
@@ -147,7 +154,7 @@ impl Unit {
                 lfs::note_down(&ready, name, note)?;
             }
             between();
-            if self.send(keys, head, Some(&commit), &[], true)? {
+            if self.send(keys, head, Some(&commit), &[], Again::All)? {
                 between();
                 return self.over(&at, &b, &old, false);
             }

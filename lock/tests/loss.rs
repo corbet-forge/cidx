@@ -782,7 +782,8 @@ fn a_damaged_settings_file_is_not_an_empty_folder() {
     std::fs::remove_file(&memo).unwrap();
     let said = anna.fails("cflk", &["open"]);
     assert!(
-        said.contains("may hold work that is nowhere else"),
+        said.contains("memo.json is missing")
+            && said.contains("may hold work that is nowhere else"),
         "{said}"
     );
     std::fs::write(&memo, right).unwrap();

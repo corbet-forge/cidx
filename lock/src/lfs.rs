@@ -191,6 +191,8 @@ pub struct Way<'a> {
     pub aside: PathBuf,
     /// A state at the forge that has all of them: from there comes what is not on this computer. Without one that is an error.
     pub old: Option<(&'a str, &'a Head)>,
+    /// Asked before each group of them goes out, see `Unit::same_keys`.
+    pub same: &'a (dyn Fn() -> Result<bool> + Sync),
 }
 
 /// Where a big file can be had.
@@ -407,17 +409,18 @@ pub fn without_content(unit: &Unit, notes: &BTreeMap<&OsStr, String>) -> Result<
 }
 
 /// Locks the big files that the forge does not have yet and hands them to it. Returns the notes for the next commit. `sure`: also asks whether
-/// it really has those it should have, and sends them again if not. `commits`: the states whose notes count, mostly the one of the last time.
+/// it really has those it should have, and sends them again if not. `at`: what the forge had when this push began. `commits`: the states whose notes count, mostly that one.
 pub fn send(
     unit: &Unit,
     keys: &dyn KeyServer,
     head: &Head,
+    at: Option<&str>,
     commits: &[&str],
     files: &BTreeMap<String, u64>,
     sure: bool,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<Option<BTreeMap<String, String>>> {
     if files.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(Some(BTreeMap::new()));
     }
     let mut there = BTreeMap::new();
     for c in commits {
@@ -445,11 +448,14 @@ pub fn send(
         store: &unit.store,
         aside: unit.at.clone(),
         old: None,
+        same: &|| unit.same_keys(keys, at, head),
     };
     let mut notes = arrived(unit, head, &left, &way.kept)?;
     let wanted = lacking_in(head, &left, &notes)?;
-    notes.extend(hand_over(unit, keys, head, wanted, &way)?);
-    Ok(notes)
+    Ok(hand_over(unit, keys, head, wanted, &way)?.map(|new| {
+        notes.extend(new);
+        notes
+    }))
 }
 
 /// Those of these big files that an earlier push has sent which did not come to its end: their notes. An archive takes hours over a home line; what has arrived is not
@@ -544,14 +550,14 @@ pub fn lacking_in(
     Ok(out)
 }
 
-/// Locks these big files and hands them to the forge. Gives their notes.
+/// Locks these big files and hands them to the forge. Gives their notes. None: somebody has given the folder other keys meanwhile, and from then on nothing went out.
 pub fn hand_over(
     unit: &Unit,
     keys: &dyn KeyServer,
     head: &Head,
     wanted: Vec<Wanted>,
     way: &Way,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<Option<BTreeMap<String, String>>> {
     let old = way
         .old
         .map(|(commit, head)| Ok::<_, anyhow::Error>((head, notes_in(unit, commit)?)));
@@ -563,6 +569,9 @@ pub fn hand_over(
     let mut notes = BTreeMap::new();
     // in groups, so that a long list does not lie on the disk a second time as a whole
     for group in portions(wanted, 100, |(_, size, _)| *size) {
+        if !(way.same)()? {
+            return Ok(None);
+        }
         let mut far = Vec::new();
         for (oid, ..) in &group {
             if !sources.copy(oid).exists() && sources.lying(oid)?.is_empty() {
@@ -602,7 +611,7 @@ pub fn hand_over(
         sent?;
         notes.extend(ready.into_iter().map(|l| (l.name, l.note)));
     }
-    Ok(notes)
+    Ok(Some(notes))
 }
 
 /// Fetches the big files that these notes name, as they lie at the forge, into this store.
@@ -1081,17 +1090,22 @@ pub fn take_over(
         None => None,
     };
     let place = |oid: &str| object_path(unit.git.dir.clone(), oid);
-    let mut wanted = Vec::new();
-    for (oid, (size, name)) in files {
-        // the forge has it locked: a version from after the locking names it too
-        let known = match &there {
-            Some((notes, head)) => notes.contains_key(&note_name(head, oid)?),
-            None => false,
-        };
-        if !known && !place(oid).exists() {
-            wanted.push((oid, *size, name));
+    // Of some the forge has the locked form already: a version from after the locking names them too. But a note is not the file, and it may have lost that. So it is asked: once
+    // the open history is let go of there is nothing left to make it good with. `send` locks those anew, see `Again::Big`.
+    let mut known = BTreeMap::new();
+    if let Some((notes, head)) = &there {
+        for oid in files.keys() {
+            let note = notes.get_key_value(&note_name(head, oid)?);
+            known.extend(note.map(|(name, id)| (oid, (name.clone(), id.clone()))));
         }
     }
+    let gone = lacking(unit, &known.values().cloned().collect::<Vec<_>>())?;
+    known.retain(|_, (name, _)| !gone.contains(name));
+    let wanted: Vec<_> = files
+        .iter()
+        .filter(|(oid, _)| !known.contains_key(oid) && !place(oid).exists())
+        .map(|(oid, (size, name))| (oid, *size, name))
+        .collect();
     let said = around.out(&["lfs", "env"])?;
     let media = said.lines().find_map(|l| l.strip_prefix("LocalMediaDir="));
     let media = Path::new(media.context("git-lfs does not say where it keeps its copies")?);
@@ -1120,6 +1134,11 @@ pub fn take_over(
         }
     }
     let r = &unit.store.repo;
+    let here = Sources {
+        unit,
+        lying: OnceLock::new(),
+        old: None,
+    };
     for some in portions(missing, 100, |(_, size, _)| *size) {
         let mut notes = Vec::new();
         for (oid, size, _) in &some {
@@ -1131,6 +1150,9 @@ pub fn take_over(
         for (oid, size, name) in some {
             let from = object_path(r.dir.clone(), oid);
             if !is_whole(&from, oid, size) {
+                if !here.lying(oid)?.is_empty() {
+                    continue; // the newest version has it too, and `send` takes it from there
+                }
                 let why = got.err().map_or(String::new(), |e| format!(" ({e:#})"));
                 bail!("{name}, a big file of {size} bytes in an older version, is not on this computer, and the forge does not give it{why}. Nothing was changed. Without it that version could never be opened again; `git lfs fetch --all` in another clone may still have it");
             }

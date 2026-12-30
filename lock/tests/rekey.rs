@@ -389,14 +389,16 @@ fn a_leaked_emergency_key_opens_nothing_new() {
     // It broke off when the big files had been sent, and only then somebody has thought of the emergency key: what was sent is locked for the old one.
     w.refuse(true);
     anna.fails("cflk", &["rekey", "law"]);
-    w.refuse(false);
     set(&anna);
+    // it says what will be different before that is so for anybody
+    let both = |said: &str| {
+        said.contains("does not open it any more") && said.contains("opens it from now on")
+    };
+    let said = anna.fails("cflk", &["rekey", "law"]);
+    assert!(said.contains("law: 3 big file(s)") && both(&said), "{said}");
+    w.refuse(false);
     let said = anna.run("cflk", &["rekey", "law"]);
-    assert!(said.contains("law: 3 big file(s)"), "{said}");
-    assert!(
-        said.contains("does not open it any more") && said.contains("opens it from now on"),
-        "{said}"
-    );
+    assert!(!said.contains("big file(s)") && both(&said), "{said}");
     let opens = |text: &[u8], key: &age::pq::Identity| {
         let d = age::Decryptor::new(text).unwrap();
         d.decrypt(std::iter::once(key as &dyn age::Identity))
@@ -436,6 +438,176 @@ fn a_leaked_emergency_key_opens_nothing_new() {
     assert!(carl
         .fails("cflk", &["rekey", "law"])
         .contains("only opened, not locked"));
+}
+
+/// The emergency key was replaced because it is in the wrong hands, and other computers still have it set and have not heard of the new one. What they save is refused in the
+/// end. But big files go to the forge before that: if they had gone already, the old key would open them there.
+#[test]
+fn no_big_file_goes_out_for_an_emergency_key_that_was_replaced() {
+    let w = World::new();
+    let (anna, ben) = people(&w);
+    let more = ["ben2", "ben3", "ben4"].map(|n| w.person(n));
+    more.iter().for_each(|p| drop(p.run("cflk", &["open"])));
+    let [by_git, tidies, rekeys] = &more;
+    let text = std::fs::read_to_string(w.dir.path().join("emergency")).unwrap();
+    let old = cflk::seal::emergency_identities(&text).unwrap().remove(0);
+    let new = age::pq::Identity::generate();
+    let set = |p: &Person| {
+        let key = new.to_public().to_string();
+        let set = ["config", "--global", "--replace-all", "cflk.emergency"];
+        p.run("git", &[&set[..], &[&key]].concat());
+    };
+    let there = || -> BTreeSet<_> { files(&w.forge().join("lfs/objects")).into_iter().collect() };
+    let before = there();
+    assert_eq!(before.len(), 3);
+    let opens = |f: &std::path::PathBuf, key: &age::pq::Identity| {
+        let text = std::fs::read(f).unwrap();
+        let locked = age::Decryptor::new(&text[..]).unwrap();
+        let key = std::iter::once(key as &dyn age::Identity);
+        locked.decrypt(key).is_ok()
+    };
+    let well = |way: &str, how_many: usize| {
+        let since: Vec<_> = there().difference(&before).cloned().collect();
+        let bad = since.iter().filter(|f| opens(f, &old)).count();
+        assert_eq!((bad, since.len()), (0, how_many), "{way}");
+    };
+
+    // somebody is giving it a new key with the old emergency key at the moment in which it is replaced
+    set(&anna);
+    let bad = bad_git(
+        rekeys,
+        "--objects --stdin",
+        &meanwhile(&anna, "cflk rekey law"),
+    );
+    let (good, said) = with_bad_git(rekeys, &bad, &["rekey", "law"]);
+    assert!(
+        !good && said.contains("somebody else has given law"),
+        "{said}"
+    );
+    well("rekey", 3);
+
+    let not_set = "is not set on this computer; nothing was sent";
+    ben.write("law/his.mp4", film(4));
+    let said = ben.fails("cflk", &["save"]);
+    assert!(said.contains(not_set), "{said}");
+    well("save", 3);
+    by_git.write("law/his.mp4", film(4));
+    by_git.run("git", &["-C", "law", "add", "-A"]);
+    by_git.run("git", &["-C", "law", "commit", "-qm", "his"]);
+    let said = by_git.fails("git", &["-C", "law", "push", "-q"]);
+    assert!(said.contains(not_set), "{said}");
+    well("git push", 3);
+    // one that the forge has lost is sent again
+    std::fs::remove_file(before.first().unwrap()).unwrap();
+    let said = tidies.fails("cflk", &["tidy", "law"]);
+    assert!(said.contains(not_set), "{said}");
+    well("tidy", 3);
+
+    // with the new one all of it goes
+    set(&ben);
+    ben.run("cflk", &["save"]);
+    well("the new one is set", 4);
+    assert!(there().difference(&before).all(|f| opens(f, &new)));
+}
+
+/// An archive goes out in groups, for hours. When the key changes in the middle of it, the next group stays here.
+#[test]
+fn an_upload_ends_with_the_group_in_which_the_key_changes() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    anna.write("law/0.bin", film(1));
+    anna.run("cflk", &["lock", "law"]);
+    let ben = w.person("ben");
+    ben.run("cflk", &["open"]);
+    for n in 1..=130 {
+        ben.write(&format!("law/{n}.bin"), format!("piece {n}"));
+    }
+    let new = age::pq::Identity::generate().to_public().to_string();
+    let set = |p: &Person| {
+        let set = ["config", "--global", "--replace-all", "cflk.emergency"];
+        p.run("git", &[&set[..], &[&new]].concat());
+    };
+    let there = || files(&w.forge().join("lfs/objects")).len();
+    // what Anna only saves meanwhile ends nothing
+    anna.write("law/a.txt", "from Anna\n");
+    let bad = bad_git(&ben, "lfs push --object-id", &meanwhile(&anna, "cflk save"));
+    let (good, said) = with_bad_git(&ben, &bad, &["save"]);
+    assert!(good, "{said}");
+    assert_eq!(there(), 131);
+
+    for n in 1..=130 {
+        ben.write(&format!("law/{n}.bin"), format!("another piece {n}"));
+    }
+    set(&anna);
+    std::fs::remove_dir_all(ben.home.join("bad")).unwrap();
+    let bad = bad_git(
+        &ben,
+        "lfs push --object-id",
+        &meanwhile(&anna, "cflk rekey law"),
+    );
+    let (good, said) = with_bad_git(&ben, &bad, &["save"]);
+    assert!(
+        !good && said.contains("is not set on this computer"),
+        "{said}"
+    );
+    // what Anna has sent, and his first hundred that were on their way already
+    assert_eq!(there(), 2 * 131 + 100);
+    set(&ben);
+    ben.run("cflk", &["save"]);
+    assert_eq!(there(), 2 * 131 + 100 + 130);
+}
+
+/// The same while the folder gets a new key: somebody else is faster, and in this clone another `cflk` has heard of it already. What is on its way here goes by the keys from before that.
+#[test]
+fn an_upload_for_a_new_key_ends_too_when_somebody_else_is_faster() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    anna.write("law/0.bin", film(1)); // from now on every `.bin` is a big file
+    anna.run("cflk", &["lock", "law"]);
+    for n in 1..=130 {
+        anna.write(&format!("law/{n}.bin"), format!("piece {n}"));
+    }
+    anna.run("cflk", &["save"]);
+    let ben = w.person("ben");
+    ben.run("cflk", &["open"]);
+    let all = [
+        meanwhile(&ben, "cflk rekey law"),
+        meanwhile(&anna, "cflk open"),
+    ];
+    let bad = bad_git(&anna, "lfs push --object-id", &all.join("; "));
+    let (good, said) = with_bad_git(&anna, &bad, &["rekey", "law"]);
+    assert!(
+        !good && said.contains("somebody else has given law a new key"),
+        "{said}"
+    );
+    // twice all of it, and her first hundred, which were on their way already
+    assert_eq!(files(&w.forge().join("lfs/objects")).len(), 2 * 131 + 100);
+}
+
+/// Without big files a save is one push and nothing else: each question to the forge takes as long as the push of a small file.
+#[test]
+fn only_big_files_cost_a_question() {
+    let w = World::new();
+    let (anna, _) = people(&w);
+    let trace = anna.home.join("trace");
+    let asks = |what: &str| -> Vec<String> {
+        let mut c = anna.command("cflk", &["save"]);
+        let o = c.env("GIT_TRACE", &trace).output().unwrap();
+        assert!(o.status.success(), "{what}");
+        let all = std::fs::read_to_string(&trace).unwrap();
+        std::fs::remove_file(&trace).unwrap();
+        let of = |l: &str| l.split_once("built-in: git ").map(|(_, c)| c.to_string());
+        let all = all.lines().filter_map(of);
+        let all = all.map(|c| c.split(' ').next().unwrap().to_string());
+        all.filter(|c| ["fetch", "ls-remote", "push"].contains(&&**c))
+            .collect()
+    };
+    anna.write("law/a.txt", "three\n");
+    assert_eq!(asks("a small file"), ["push"]);
+    anna.write("law/new.mp4", film(4));
+    assert_eq!(asks("a big one"), ["fetch", "push"]);
 }
 
 #[test]
@@ -608,6 +780,19 @@ fn a_mistake_in_the_settings_is_found_before_there_is_a_new_key() {
     let said = anna.fails("cflk", &["rekey", "law"]);
     assert!(said.contains("no emergency key is set"), "{said}");
     assert_eq!(rotated(), 0);
+    // nor is anything sent when the key server cannot make a new one, or only says that it has
+    let add = ["config", "--global", "--add", "cflk.emergency"];
+    anna.run("git", &[&add[..], &[good.trim()]].concat());
+    let before = w.git(&["-C", "forge.git", "for-each-ref"]);
+    for (status, why, told) in [
+        (400, "the storage is full", "the storage is full"),
+        (200, "", "still locks with the old one"),
+    ] {
+        w.keys.lock().unwrap().instead = Some((status, why));
+        let said = anna.fails("cflk", &["rekey", "law"]);
+        assert!(said.contains(told) && !said.contains("bao write"), "{said}");
+        assert_eq!(w.git(&["-C", "forge.git", "for-each-ref"]), before);
+    }
 }
 
 #[test]
@@ -651,7 +836,10 @@ fn a_run_that_ended_badly_leaves_nothing_in_the_way() {
     only_from(&w, &id, 4);
     for what in ["play", "open"] {
         let said = emil.fails("cflk", &[what, "law/film.mp4"]);
-        assert!(said.contains("`cflk open` brings it"), "{said}");
+        assert!(
+            said.contains("`cflk open` brings the newest state"),
+            "{said}"
+        );
     }
     emil.run("cflk", &["open"]);
     emil.run("cflk", &["open", "law/film.mp4"]);
@@ -729,4 +917,48 @@ fn a_folder_that_is_an_ordinary_one_again_gets_no_new_key() {
     // what is locked in it still can have one
     anna.run("cflk", &["rekey", "law/court"]);
     assert_eq!(anna.read("law/a.txt"), "two\n");
+}
+
+#[test]
+fn a_forge_that_was_set_back_to_before_the_new_key_gets_the_new_state_again() {
+    let w = World::new();
+    let (anna, ben) = people(&w);
+    let id = anna.id("law");
+    let at = format!("refs/heads/cflk/{id}");
+    let git = |args: &[&str]| w.git(&[&["-C", "forge.git"], args].concat());
+    let backup = git(&["rev-parse", &at]);
+    let films = || files(&w.forge().join("lfs/objects"));
+    let then = films();
+    anna.run("cflk", &["rekey", "law"]);
+    only_from(&w, &id, 2);
+    git(&["update-ref", &at, backup.trim()]);
+    // the big files came back from another day than the branches, and one of the new ones is not among them
+    let new = films().into_iter().find(|f| !then.contains(f));
+    std::fs::remove_file(new.unwrap()).unwrap();
+    // nobody can open what the forge has now, and nothing is written over what nobody can look at
+    for what in [&["open"][..], &["lock", "law"]] {
+        let said = anna.fails("cflk", what);
+        let lower = "an operator has to lower that number again";
+        assert!(said.contains(lower), "{what:?}: {said}");
+        assert_eq!(git(&["rev-parse", &at]), backup);
+    }
+    only_from(&w, &id, 1);
+    anna.run("cflk", &["lock", "law"]);
+    only_from(&w, &id, 2);
+    assert_eq!(versions(&w, &id, None), BTreeSet::from([2]));
+    all_is_there(&w, "carl", "two\n", None);
+
+    // Set back once more, and this time somebody goes on from there who has never seen the new state: for Ben all is as it was. Both are joined.
+    git(&["update-ref", &at, backup.trim()]);
+    ben.write("law/a.txt", "from Ben\n");
+    ben.run("cflk", &["save"]);
+    assert_eq!(versions(&w, &id, None), BTreeSet::from([1, 2]));
+    anna.run("cflk", &["lock", "law"]);
+    assert_eq!(versions(&w, &id, None), BTreeSet::from([2]));
+    all_is_there(&w, "dora", "from Ben\n", None);
+    ben.run("cflk", &["open"]);
+    ben.write("law/a.txt", "once more\n");
+    ben.run("cflk", &["save"]);
+    anna.run("cflk", &["open"]);
+    assert_eq!(anna.read("law/a.txt"), "once more\n");
 }

@@ -10,7 +10,7 @@ use crate::{
     place::no_link_on,
     side_by_side,
     store::{check_place, is_number, random_hex, Head, Store},
-    sync::Want,
+    sync::{Again, Want},
     unit::{about, beneath, names, os, shown, split, Look, Unit},
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -67,12 +67,25 @@ impl Around {
         Ok(!all.is_empty())
     }
 
-    /// What the open branch follows: where, and which one there. A further working copy has a new branch that mostly follows none.
+    /// Whether these are files. A pointer alone is none: `git add -A` notes one where a locked folder lies and is not hidden, because that is a repository of its own.
+    pub fn holds_files(&self) -> Result<bool> {
+        let ask = ["ls-files", "--stage", "-z", "--", &self.inside];
+        // "<mode> <object> <stage>\t<name>"
+        let all = split(&self.git.bytes(&ask, None)?);
+        let pointer = format!("\t{}", self.inside);
+        Ok(all
+            .iter()
+            .any(|l| !(l.starts_with("160000 ") && l.ends_with(&pointer))))
+    }
+
+    /// What the open branch follows: where, and which one there. A further working copy has a new branch that mostly follows none, or another one on this computer (`.`), and
+    /// that says nothing about the forge.
     fn follows(&self) -> Option<(String, String)> {
         let git = &self.git;
         let branch = git.out(&["symbolic-ref", "--short", "HEAD"]).ok()?;
         let ask = |what| git.out(&["config", "--get", &format!("branch.{branch}.{what}")]);
-        Some((ask("remote").ok()?, ask("merge").ok()?))
+        let from = ask("remote").ok().filter(|r| r != ".")?;
+        Some((from, ask("merge").ok()?))
     }
 
     /// Fetches the branch that this one follows, or else all branches of the forge. Never the locked ones: with an archive in them that would take hours.
@@ -87,17 +100,20 @@ impl Around {
         self.git.out(&[&how[..], &what].concat()).map(drop)
     }
 
-    /// Whether something was put openly at that place in what was fetched and is not joined here yet. Also when it is gone from there again by now, renamed or locked
-    /// anew: then nothing more comes, and nothing has to be waited for.
-    pub fn comes(&self, forge: &str) -> Result<bool> {
+    /// Whether something was put openly at that place in what the forge has and is not joined here yet. Also when it is gone from there again by now, renamed or locked
+    /// anew: then nothing more comes, and nothing has to be waited for. `fetched`: whether `fetch` has just been well. Only then `FETCH_HEAD` is of the forge; otherwise it may
+    /// be from any other clone. It is needed where a branch follows an address, for that has no name here.
+    pub fn comes(&self, forge: &str, fetched: bool) -> Result<bool> {
         let git = &self.git;
         let mut from = vec![];
-        // the second one: `git pull <where> <branch>`, without a branch that it follows always
-        for up in ["@{upstream}", "FETCH_HEAD"] {
-            let what = ["rev-parse", "-q", "--verify", &format!("{up}^{{commit}}")];
-            from.extend(git.out(&what));
+        let follows = self.follows().is_some();
+        for (up, counts) in [("@{upstream}", follows), ("FETCH_HEAD", fetched)] {
+            if counts {
+                let what = ["rev-parse", "-q", "--verify", &format!("{up}^{{commit}}")];
+                from.extend(git.out(&what));
+            }
         }
-        if self.follows().is_none() {
+        if !follows {
             // which one he will join cannot be known
             from.push(format!("--exclude=refs/remotes/{forge}/cflk/*"));
             from.push(format!("--glob=refs/remotes/{forge}"));
@@ -307,6 +323,7 @@ impl Outer {
 
     /// With each, whether the forge has something of it.
     fn read(&self) -> Result<Vec<(Unit, bool)>> {
+        copies::none_lost(&self.home)?;
         copies::read(&self.common, &self.home, &self.store, false, |_| {
             self.top.clone()
         })
@@ -513,7 +530,7 @@ impl Outer {
             if !u.memo()?.renamed {
                 continue;
             }
-            match u.push(keys, &[], false, None) {
+            match u.push(keys, &[], Again::Nothing, None) {
                 Ok(_) => {}
                 Err(e) if matches!(e.downcast_ref(), Some(KeyError::NoRight(_))) => {
                     eprintln!("cflk: {}: no right to change it, so the forge still names its old place", u.place);
@@ -591,7 +608,7 @@ impl Outer {
             !emergency.is_empty(),
             "no emergency key is named: `git config --global --add cflk.emergency age1pq…`"
         );
-        let id = begun.map_or_else(|| self.new_number(), |u| u.id);
+        let id = begun.map_or_else(|| self.new_number(&place), |u| u.id);
         let around = self.around(&place, &id)?;
         // now, and not after hours of sending
         if around.holds()? {
@@ -685,7 +702,7 @@ impl Outer {
                     to: "refs/heads/main".into(),
                     force: false,
                 }],
-                false,
+                Again::Nothing,
                 None,
             )
         })();
@@ -710,24 +727,32 @@ impl Outer {
                 let _one = self.alone()?;
                 git::set_excluded(&list, &hidden, false)?;
             }
-            let _ = std::fs::remove_dir_all(&unit.at); // only what was made here; the folder itself was not touched
-            let _ = std::fs::write(self.common.join(UNUSED), &unit.id);
+            // Only what was made here; the folder itself was not touched.
+            let _ = std::fs::remove_dir_all(&unit.at);
+            // As a whole: half of the line could name another place.
+            let noted = format!("{} {place}", unit.id);
+            let _ = git::write_whole(&self.common.join(UNUSED), noted.as_bytes());
             return Err(e);
         }
         self.end_lock(keys, &unit, false)?;
         Ok(unit.id)
     }
 
-    /// The number for something that is locked for the first time. When the forge has refused the last one, there is a key for that at the server already, and who may
-    /// lock cannot delete it: so it is used now. Whoever calls this holds the lock of `alone`, or two would take the same.
-    fn new_number(&self) -> String {
-        let old = std::fs::read_to_string(self.common.join(UNUSED)).unwrap_or_default();
-        let _ = std::fs::remove_file(self.common.join(UNUSED));
+    /// The number for something that is locked for the first time. When the forge has refused it before, there is a key for it at the server already, and who may lock cannot
+    /// delete that: so it is used now. Only for the same place, because somebody may have been given the right to that key meanwhile, and it was meant for that and nothing else.
+    /// Whoever calls this holds the lock of `alone`, or two would take the same.
+    fn new_number(&self, place: &str) -> String {
+        let at = self.common.join(UNUSED);
+        let noted = std::fs::read_to_string(&at).unwrap_or_default();
+        let old = noted.split_once(' ').filter(|(_, of)| *of == place);
+        let Some((old, _)) = old.filter(|(n, _)| is_number(n)) else {
+            return random_hex(8);
+        };
+        let _ = std::fs::remove_file(at);
         // it may have arrived after all, late
-        let free = is_number(&old) && matches!(self.store.fetch(&old), Ok(None));
-        match free {
-            true => old,
-            false => random_hex(8),
+        match self.store.fetch(old) {
+            Ok(None) => old.into(),
+            _ => random_hex(8),
         }
     }
 

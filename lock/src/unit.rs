@@ -13,10 +13,11 @@ use crate::{
     keys::KeyServer,
     lfs,
     memo::{Laying, Memo, Where},
+    older::word,
     outer::Outer,
     place::{is_free, mark, no_link_on, on_disk, put, write_over},
     store::{Head, Store},
-    sync::{Want, FETCH_FIRST},
+    sync::{Again, Want, FETCH_FIRST},
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
@@ -530,7 +531,8 @@ impl Unit {
             ],
             None,
         )?);
-        let less = staged.iter().step_by(2).filter(|w| w.ends_with(" D"));
+        let less = staged.chunks(2).filter(|p| p[0].ends_with(" D"));
+        let less: Vec<OsString> = less.filter_map(|p| p.get(1)).map(OsString::from).collect();
         for pair in staged.chunks(2) {
             // somebody has noted one himself, or the repository around it had it
             if pair[0].split(' ').nth(1) == Some("160000") {
@@ -546,9 +548,23 @@ impl Unit {
         if staged.is_empty() && !g.there("MERGE_HEAD")? && g.there("HEAD")? {
             return Ok(false);
         }
-        match less.count() {
-            0 => {}
-            n => eprintln!("cflk: {place}: {n} file(s) deleted or renamed"),
+        // By name, because it need not have been a person: git takes files away too when somebody names them to it (`git restore`), and says nothing about it (taken.rs).
+        if !less.is_empty() {
+            const MOST: usize = 50; // of a deleted archive nobody reads a hundred thousand
+            let names = less.iter().take(MOST);
+            let names: String = names.map(|n| format!("\n  {}", shown(n))).collect();
+            let rest = match less.len().checked_sub(MOST + 1) {
+                None => String::new(),
+                Some(n) => format!(
+                    "\n  and {} more; `cflk git {} log --name-status` names all of them",
+                    n + 1,
+                    word(place)
+                ),
+            };
+            eprintln!(
+                "cflk: {place}: {} file(s) deleted or renamed:{names}{rest}",
+                less.len()
+            );
         }
         // Git by itself waits for nothing, and after a power cut the branch could name a commit of which something is missing. So first everything that the commit
         // stands on, then itself, and last the branch.
@@ -817,7 +833,7 @@ impl Unit {
         };
         let up = format!("refs/remotes/origin/{b}");
         for _ in 0..20 {
-            let said = self.push(keys, std::slice::from_ref(&want), false, None)?;
+            let said = self.push(keys, std::slice::from_ref(&want), Again::Nothing, None)?;
             if said.iter().all(|(_, no)| no.is_none()) {
                 if look.upstream.is_none() {
                     // as `git push -u` would: from now on `git pull` in there knows where to look

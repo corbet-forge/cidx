@@ -15,7 +15,7 @@ use crate::{
     store::{is_number, Store},
     unit::Unit,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -133,6 +133,37 @@ pub fn read(
     Ok(out)
 }
 
+/// An error when a folder that was open here has no memo any more: a bad disk, or somebody who tidies up. Nobody knows then where it lies, and the guard would let its files
+/// out. One that was killed while it was made has none either, and nothing of it is open yet: its memo was never changed (`memo.lock`), and its repository has no branch.
+pub fn none_lost(home: &Path) -> Result<()> {
+    let all = std::fs::read_dir(home).into_iter().flatten(); // none: nothing was ever locked here
+    for at in all.flatten().map(|e| e.path()) {
+        let number = at
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_number);
+        if !number || Memo::read(&at)?.is_some() {
+            continue;
+        }
+        if at.join("memo.lock").exists() || has_something(&at.join("git")) {
+            bail!("{}/memo.json is missing, and with it where that locked folder lies; nothing goes on without it, or its files could get out openly. It may hold work that is nowhere else: the README says under \"When something breaks off\" how to get it anew", at.display());
+        }
+    }
+    Ok(())
+}
+
+/// Whether this repository has a branch, or anything else with a name.
+fn has_something(dir: &Path) -> bool {
+    match Repo::bare(dir).out(&["for-each-ref", "--count=1"]) {
+        Ok(one) => !one.is_empty(),
+        // damaged, or git was killed while it made it: in a damaged one the branches still lie there as files
+        Err(_) => {
+            let branch = std::fs::read_dir(dir.join("refs/heads"));
+            dir.join("packed-refs").exists() || branch.is_ok_and(|mut all| all.next().is_some())
+        }
+    }
+}
+
 /// The names of the further working copies that something locked was opened in.
 fn further(common: &Path) -> Result<Vec<OsString>> {
     match std::fs::read_dir(common.join("cflk/worktrees")) {
@@ -150,6 +181,7 @@ fn elsewhere(common: &Path, but: &Path) -> Result<Vec<(Unit, bool)>> {
         if home == but {
             continue;
         }
+        none_lost(&home)?;
         let store = Arc::new(Store::at(common, &home));
         // of one that is gone nothing lies there any more, but what was saved in it still counts
         let gone = home.join("nowhere");

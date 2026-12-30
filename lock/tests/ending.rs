@@ -1,7 +1,7 @@
 //! A locked folder becomes an ordinary one again.
 
 mod world;
-use world::{Person, World};
+use world::{bad_git, with_bad_git, Person, World};
 
 fn film() -> Vec<u8> {
     (0..3u32 << 17)
@@ -32,6 +32,19 @@ fn world(w: &World) -> (Person<'_>, Person<'_>) {
     let ben = w.person("ben");
     ben.run("cflk", &["open"]);
     (anna, ben)
+}
+
+/// A further working copy of the same repository.
+fn beside<'a>(p: &Person<'a>, name: &str) -> Person<'a> {
+    let repo = p.home.join(name);
+    p.run("git", &["worktree", "add", "-q", repo.to_str().unwrap()]);
+    Person {
+        world: p.world,
+        name: p.name.clone(),
+        home: p.home.clone(),
+        repo,
+        more: vec![],
+    }
 }
 
 fn send(p: &Person) {
@@ -364,15 +377,7 @@ fn one_in_a_locked_folder_goes_into_that() {
 fn what_was_unlocked_in_one_working_copy_is_free_there() {
     let w = World::new();
     let (anna, _) = world(&w);
-    let repo = anna.home.join("second");
-    anna.run("git", &["worktree", "add", "-q", repo.to_str().unwrap()]);
-    let there = Person {
-        world: &w,
-        name: "anna".into(),
-        home: anna.home.clone(),
-        repo,
-        more: vec![],
-    };
+    let there = beside(&anna, "second");
     there.run("cflk", &["open"]);
     anna.run("cflk", &["unlock", "law"]);
     send(&anna);
@@ -409,15 +414,7 @@ fn what_was_unlocked_in_one_working_copy_is_free_there() {
 fn a_branch_that_follows_nothing_gets_it_too() {
     let w = World::new();
     let (anna, ben) = world(&w);
-    let repo = ben.home.join("second");
-    ben.run("git", &["worktree", "add", "-q", repo.to_str().unwrap()]);
-    let there = Person {
-        world: &w,
-        name: "ben".into(),
-        home: ben.home.clone(),
-        repo,
-        more: vec![],
-    };
+    let there = beside(&ben, "second");
     there.run("cflk", &["open"]);
     anna.run("cflk", &["unlock", "law"]);
     let said = there.run("cflk", &["open"]);
@@ -455,6 +452,176 @@ fn others_are_faster_or_the_line_breaks() {
     assert!(anna
         .fails("cflk", &["unlock", "law"])
         .contains("is not locked, or not open here"));
+}
+
+/// Before the files go, the forge is asked whether the ordinary ones are there, and that can take long. Meanwhile somebody goes on writing.
+#[test]
+fn what_is_written_while_the_forge_is_asked_stays() {
+    let w = World::new();
+    let (anna, ben) = world(&w);
+    anna.run("cflk", &["unlock", "law"]);
+    send(&anna);
+    let file = ben.repo.join("law/a.txt");
+    let write = format!("REAL \"$@\"; echo mine >> '{}'; exit 0", file.display());
+    let dir = bad_git(&ben, "--no-tags origin refs/heads/main", &write);
+    let (_, said) = with_bad_git(&ben, &dir, &["open"]);
+    assert_eq!(ben.read("law/a.txt"), "one\nmine\n", "{said}");
+    assert!(ben.has("law/run.sh") && ben.has("law/.git"), "{said}");
+    // and it goes the way of all that is not saved
+    ben.run("cflk", &["unlock", "law"]);
+    assert_eq!(ben.read("law/a.txt"), "one\nmine\n");
+    assert!(!ben.has("law/.git"));
+}
+
+/// Two working copies share the ignore list. When the one has unlocked a folder, the other one does not lose its files before the ordinary ones are at the forge: until then
+/// nobody has committed them, or that commit may still be taken back.
+#[test]
+fn another_working_copy_waits_for_the_ordinary_one_too() {
+    let w = World::new();
+    let (anna, _) = world(&w);
+    let there = beside(&anna, "second");
+    there.run("cflk", &["open"]);
+    anna.run("cflk", &["unlock", "law"]);
+    for _ in 0..2 {
+        there.run("cflk", &["open"]);
+        assert!(there.has("law/a.txt") && there.has("law/.git"));
+        // it is not hidden here any more, so git would note a pointer to it, which nobody could follow
+        there.run("git", &["add", "-A"]);
+        let said = there.fails("git", &["commit", "-qm", "all"]);
+        assert!(said.contains("lies in law, which is locked"), "{said}");
+        there.run("git", &["reset", "-q"]);
+    }
+    let main = anna.run("git", &["branch", "--show-current"]);
+    anna.run("git", &["commit", "-qm", "ordinary, and not sent"]);
+    there.run("cflk", &["open"]);
+    assert!(there.has("law/a.txt") && there.has("law/.git"));
+    // nor by a branch that follows that one, and not the forge; nor because the last thing that was fetched here came from there, while the forge does not answer
+    there.run("git", &["branch", "-q", "--set-upstream-to", main.trim()]);
+    there.run("cflk", &["open"]);
+    assert!(there.has("law/a.txt") && there.has("law/.git"));
+    there.run("git", &["branch", "-q", "--unset-upstream"]);
+    there.run("git", &["fetch", "-q", ".", main.trim()]);
+    let dir = bad_git(&there, "+refs/heads/*:refs/remotes/origin/*", "exit 1");
+    with_bad_git(&there, &dir, &["open"]);
+    assert!(there.has("law/a.txt") && there.has("law/.git"));
+    // it goes away again, and the only open files are those here
+    anna.run("git", &["reset", "-q", "--soft", "HEAD~1"]);
+    there.run("cflk", &["open"]);
+    assert_eq!(there.read("law/a.txt"), "one\n");
+    anna.run("git", &["commit", "-qm", "ordinary"]);
+    anna.run(
+        "git",
+        &["push", "-q", "origin", &format!("HEAD:{}", main.trim())],
+    );
+    there.run("cflk", &["open"]);
+    assert!(!there.has("law/a.txt"));
+    there.run("git", &["merge", "-q", "--ff-only", main.trim()]);
+    assert_eq!(there.read("law/a.txt"), "one\n");
+}
+
+/// Locking it was killed in the moment in which the forge had just got it. With ordinary files beside that there would be two of them.
+#[test]
+fn a_locking_that_has_arrived_all_the_same_does_not_go_back() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    anna.write("law/a.txt", "one\n");
+    let dir = bad_git(
+        &anna,
+        "push --no-verify",
+        "REAL \"$@\"; kill -9 $PPID; exit 0",
+    );
+    let (done, _) = with_bad_git(&anna, &dir, &["lock", "law"]);
+    assert!(!done);
+    let there = || w.git(&["-C", "forge.git", "for-each-ref", "refs/heads/cflk"]);
+    assert!(!there().is_empty());
+    let said = anna.fails("cflk", &["unlock", "law"]);
+    assert!(said.contains("`cflk lock law`"), "{said}");
+    assert!(anna.run("git", &["status", "--porcelain"]).is_empty());
+    // as it says
+    anna.run("cflk", &["lock", "law"]);
+    anna.run("cflk", &["unlock", "law"]);
+    send(&anna);
+    let ben = w.person("ben");
+    ben.run("cflk", &["open"]);
+    assert_eq!(ben.read("law/a.txt"), "one\n");
+    assert!(!ben.has("law/.git"));
+}
+
+/// The same, and this time the push itself is still at work: git does not end with the `cflk` that has started it. Whoever asks the forge now is told that it has nothing, and a
+/// moment later it has. So the push is waited for.
+#[test]
+fn a_push_that_has_outlived_its_cflk_is_waited_for() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    anna.write("law/a.txt", "one\n");
+    let at = anna.home.join("on-its-way");
+    let wait = format!(
+        "kill -9 $PPID; : > '{0}'; while [ -e '{0}' ]; do sleep 0.05; done; exec REAL \"$@\"",
+        at.display()
+    );
+    let dir = bad_git(&anna, "push --no-verify", &wait);
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+    std::thread::scope(|s| {
+        let locks = s.spawn(|| with_bad_git(&anna, &dir, &["lock", "law"]));
+        while !at.exists() {
+            pause();
+        }
+        let unlocks = s.spawn(|| anna.command("cflk", &["unlock", "law"]).output().unwrap());
+        // long enough for one that does not wait
+        for _ in 0..150 {
+            pause();
+            if unlocks.is_finished() {
+                break;
+            }
+        }
+        let early = unlocks.is_finished();
+        std::fs::remove_file(&at).unwrap();
+        let o = unlocks.join().unwrap();
+        assert!(!locks.join().unwrap().0);
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(!early, "{said}");
+        assert!(
+            !o.status.success() && said.contains("has arrived at the forge"),
+            "{said}"
+        );
+    });
+    // so there is one of it, and not two
+    anna.run("cflk", &["lock", "law"]);
+    assert!(anna.has("law/.git"));
+    assert!(anna.run("cflk", &["status"]).contains("saved"));
+}
+
+/// An archive is on its way to the forge for hours. Whoever unlocks it meanwhile would leave a locked one there and an ordinary one here.
+#[test]
+fn nothing_is_unlocked_while_it_is_being_locked() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    anna.write("law/a.txt", "one\n");
+    let at = anna.home.join("on-its-way");
+    let wait = format!(
+        ": > '{0}'; while [ -e '{0}' ]; do sleep 0.05; done; exec REAL \"$@\"",
+        at.display()
+    );
+    let dir = bad_git(&anna, "push --no-verify", &wait);
+    std::thread::scope(|s| {
+        let locks = s.spawn(|| with_bad_git(&anna, &dir, &["lock", "law"]));
+        while !at.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let o = anna.command("cflk", &["unlock", "law"]).output().unwrap();
+        std::fs::remove_file(&at).unwrap(); // first, or the other one waits for ever
+        let (done, all) = locks.join().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            !o.status.success() && said.contains("at this moment"),
+            "{said}"
+        );
+        assert!(done, "{all}");
+    });
+    assert!(anna.run("cflk", &["status"]).contains("saved"));
 }
 
 /// Killed when this computer had only noted that it begins: the forge has heard nothing, so it is locked as before. The locked folder around it has to know that too,

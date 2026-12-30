@@ -430,7 +430,7 @@ impl Store {
                 self.remote()?,
                 &format!("{new}:{r}"),
             ])
-            .stdin(Stdio::null())
+            // not without an input: that is the lock of the folder (`Repo::hold`). A push goes on when `cflk` is killed, and whoever comes next has to wait for it
             .stdout(Stdio::null())
             .stderr(if std::io::stderr().is_terminal() {
                 Stdio::inherit()
@@ -444,8 +444,8 @@ impl Store {
             return Ok(true);
         }
         // What git says about it differs by version and language; whether somebody was faster is asked directly.
-        let now = self.repo.out(&["ls-remote", self.remote()?, &r])?;
-        if now.split_whitespace().next() != old {
+        let now = git::listed(&self.repo.out(&["ls-remote", self.remote()?, &r])?)?;
+        if now.get(&r).map(String::as_str) != old {
             return Ok(false);
         }
         // A forge that looks for secrets in what it gets sees only random bytes here, and these may look like one. Each lock is made with a new key, so the next try sends others.

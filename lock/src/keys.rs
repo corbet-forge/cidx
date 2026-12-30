@@ -266,7 +266,7 @@ impl Bao {
             500..=599 => Err(anyhow!(KeyError::Unreachable(format!("{status}")))), // sealed, starting, or a proxy without a server behind it
             // `min_decryption_version`, see rekey.rs
             _ if text.contains("disallowed by policy (too old)") => Err(anyhow!(KeyError::Other(
-                "this was locked before the folder got its new key, and the server accepts nothing so old any more (`min_decryption_version`). The newest state is at the forge, `cflk open` brings it; an old copy opens with the emergency key alone".into()
+                "this was locked before the folder got its new key, and the server accepts nothing so old any more (`min_decryption_version`). `cflk open` brings the newest state; an old copy opens with the emergency key alone; and when the forge itself has nothing newer, an operator has to lower that number again".into()
             ))),
             _ => {
                 let why = serde_json::from_str::<Value>(&text)

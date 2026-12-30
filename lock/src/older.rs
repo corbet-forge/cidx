@@ -19,7 +19,7 @@ use crate::{
     pack::{Kind, Pack, Reader, Sum},
     place::between,
     store::{check_place, Scratch},
-    sync::{Want, FETCH_FIRST},
+    sync::{Again, Want, FETCH_FIRST},
     unit::{beneath, shown, split, Unit},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -28,6 +28,54 @@ use std::{
     path::Path,
     process::Stdio,
 };
+
+/// The commits by which the old history of a folder is known again (`store::Older`), as far as they are here.
+pub struct Old {
+    first: BTreeSet<String>,
+    instead: BTreeSet<String>,
+}
+
+impl Old {
+    pub fn of(g: &Repo, u: &Unit) -> Result<Old> {
+        let memo = u.memo()?;
+        let older = memo.older.unwrap_or(memo.head.older);
+        // what git has cleared away by now, nothing here can hold any more
+        let all = older.first.iter().chain(&older.instead);
+        let there = g.objects(&all.map(String::as_str).collect())?;
+        let there = |ids: BTreeSet<String>| {
+            let ids = ids.into_iter();
+            ids.filter(|id| there.contains_key(id)).collect()
+        };
+        Ok(Old {
+            first: there(older.first),
+            instead: there(older.instead),
+        })
+    }
+
+    /// What came in its place at the forge, as "^<commit>": to be left out.
+    pub fn clean(&self) -> String {
+        self.instead.iter().map(|id| format!("^{id}\n")).collect()
+    }
+
+    /// Whether one of these commits has the old history before it. It looks only at what is new since that was taken out, so that this costs nothing in a repository
+    /// with a hundred thousand commits.
+    pub fn is_in<'a>(&self, g: &Repo, tips: impl IntoIterator<Item = &'a String>) -> Result<bool> {
+        let tips: String = tips.into_iter().map(|id| format!("{id}\n")).collect();
+        if self.first.is_empty() || tips.is_empty() {
+            return Ok(false);
+        }
+        let all = g.out_in(&["rev-list", "--stdin"], (tips + &self.clean()).as_bytes())?;
+        Ok(all.lines().any(|l| self.first.contains(l)))
+    }
+
+    /// Whether something goes to a branch at the forge that this one does not have yet: of the old history, or of the new one. `has`: what is there already, as "^<commit>".
+    pub fn goes_to(&self, g: &Repo, id: &str, has: &str) -> Result<bool> {
+        let all = g.out_in(&["rev-list", "--stdin"], format!("{id}\n{has}").as_bytes())?;
+        Ok(all
+            .lines()
+            .any(|l| self.first.contains(l) || self.instead.contains(l)))
+    }
+}
 
 /// What `cflk lock --older` is to do.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -446,7 +494,7 @@ impl Outer {
         let mut kept = Kept::default();
         if let Some(u) = &unit {
             let half;
-            (kept, half) = self.gone_over(self.kept(&u.id)?, &old)?;
+            (kept, half) = self.gone_over(u)?;
             if how == How::Do && !half.is_none() {
                 let _alone = self.alone()?;
                 self.forget(&u.id, &half)?;
@@ -521,12 +569,22 @@ impl Outer {
         between();
         unit.save(keys.as_ref(), self, "Save")?;
         let ends = plan.ends.iter().map(|i| written.inner[i].as_str());
-        join(&unit, &ends.collect::<Vec<_>>())?;
+        let ends: Vec<_> = ends.collect();
+        let branch = join(&unit, &ends)?;
         between();
         self.not_again(&unit, &plan, &written)?;
         between();
         // from here on the forge has them, whatever happens to this computer
-        self.send(&unit, keys.as_ref())?;
+        self.send(
+            &unit,
+            keys.as_ref(),
+            &branch,
+            match plan.big.is_empty() {
+                true => Again::Nothing,
+                false => Again::Big, // what it has lost of them is made good now, or never
+            },
+        )?;
+        ensure!(arrived(&unit, &ends)?, "the older versions of {place} have not come to the forge, because somebody has done something else in it in this moment; the same command again");
         eprintln!("cflk: the older versions of {place} are at the forge, locked");
         between();
 
@@ -535,7 +593,13 @@ impl Outer {
         plan.check(&g, &written, &old)?;
         between();
         self.switch(&unit, &plan, &written, &place)?;
-        println!("Done here: no version in this repository holds {old} openly any more. What was there before is kept until you let go of it.");
+        let left = self.still_old(&unit, &BTreeMap::new())?;
+        if left.is_empty() {
+            println!("Done here: no version in this repository holds {old} openly any more. What was there before is kept until you let go of it.");
+        } else {
+            // it was not there when the history was read, and git asks nobody before it makes a branch
+            println!("Done here but for {}: that has come up in the meantime, on the old history. The same command once more takes it over too. What was there before is kept until you let go of it.", left.join(", "));
+        }
         self.next(&unit, &self.kept(&unit.id)?, &at_forge)
     }
 
@@ -635,15 +699,11 @@ impl Outer {
     fn at_forge(&self) -> Result<BTreeMap<String, String>> {
         let remote = self.store.remote()?;
         let ask = ["ls-remote", "--heads", "--tags", "--refs", remote];
-        let all = self
-            .git
-            .out(&ask)
-            .context("the forge does not say what it has")?;
-        let one = |l: &str| {
-            let (id, name) = l.split_once('\t')?;
-            Some((name.strip_prefix("refs/")?.to_string(), id.to_string()))
-        };
-        let mut all: BTreeMap<_, _> = all.lines().filter_map(one).collect();
+        let all = self.git.out(&ask);
+        let all = all.and_then(|said| git::listed(&said));
+        let all = all.context("the forge does not say what it has")?;
+        let own = |(n, id): (String, String)| Some((n.strip_prefix("refs/")?.to_string(), id));
+        let mut all: BTreeMap<_, _> = all.into_iter().filter_map(own).collect();
         all.retain(|name, _| !name.starts_with("heads/cflk/"));
         Ok(all)
     }
@@ -798,9 +858,9 @@ impl Outer {
 
     /// Git moves one branch after the other, so a death can leave some of them on the old history. What is kept for these (the second) means nothing, and the same
     /// command makes it once more; the others (the first) wait for the push, and for a word of the person.
-    fn gone_over(&self, all: Kept, place: &str) -> Result<(Kept, Kept)> {
+    fn gone_over(&self, u: &Unit) -> Result<(Kept, Kept)> {
         let (mut gone, mut half) = (Kept::default(), Kept::default());
-        let g = &self.git;
+        let (g, all) = (&self.git, self.kept(&u.id)?);
         let went = |name: &str, old: &String, new: &String| -> Result<bool> {
             let Some(own) = own(name) else {
                 return Ok(true); // only the forge has it, and there it goes over with the push
@@ -809,10 +869,8 @@ impl Outer {
             if now.is_empty() || now == *new || now == *old {
                 return Ok(now != *old);
             }
-            // somebody has gone on with it since, or back a little: on which of the two?
-            let on_new = g.yes(&["merge-base", "--is-ancestor", new, &now])?;
-            let how = ["rev-list", "-n1", "--full-history", &now, "--", place];
-            Ok(on_new || g.out(&how)?.is_empty())
+            // somebody has gone on with it since, or the next folder was taken out of it: the old history or a new one?
+            Ok(!Old::of(g, u)?.is_in(g, [&now])?)
         };
         let names: BTreeSet<&String> = all.before.keys().chain(all.after.keys()).collect();
         for name in names {
@@ -898,21 +956,22 @@ impl Outer {
 
     /// Not with `Unit::save`: that asks the guard whether something goes in that is locked by itself in there. Here all of it stood openly for everybody who may open this
     /// folder, so nobody gets to see anything new; and a refusal after the joining would leave a folder that nobody could save any more.
-    fn send(&self, u: &Unit, keys: &dyn KeyServer) -> Result<()> {
-        let branch = u.git.out(&["symbolic-ref", "HEAD"])?;
+    fn send(&self, u: &Unit, keys: &dyn KeyServer, branch: &str, again: Again) -> Result<()> {
         let up = branch.replacen("refs/heads/", "refs/remotes/origin/", 1);
         for _ in 0..20 {
             let want = Want {
-                from: Some(branch.clone()),
-                to: branch.clone(),
+                from: Some(branch.into()),
+                to: branch.into(),
                 force: false,
             };
-            let said = u.push(keys, &[want], false, None)?;
+            let said = u.push(keys, &[want], again, None)?;
             match said.into_iter().find_map(|(_, no)| no) {
                 None => return Ok(()),
                 Some(no) => ensure!(no == FETCH_FIRST, "{}: {no}", u.place),
             }
-            // somebody has saved something in it in this moment
+            // Somebody has saved something in it in this moment. That is joined with the branch that lies open, so it has to be this one still.
+            let open = u.git.out(&["symbolic-ref", "-q", "HEAD"]);
+            ensure!(open.is_ok_and(|o| o == branch), "{}: somebody has gone to another branch in it just now; back to {} there, and then this again", u.place, called(branch.trim_start_matches("refs/")));
             ensure!(u.take(keys, self, &up)?, "{}: something was written in it just now that somebody else has saved too; `cflk save`, and then this again", u.place);
         }
         bail!("others save in {} all the time; try again later", u.place)
@@ -955,12 +1014,13 @@ impl Outer {
             return Ok(());
         }
         let (place, remote) = (word(&u.place), self.store.remote()?);
-        let waits = self.waits(&u.place, kept, at_forge)?;
+        let waits = self.waits(u, kept, at_forge)?;
         if waits.is_empty() {
             println!("The forge has the new history too. `cflk lock --older {place} --clear` lets go of the old one here; `--back` goes back to it.");
             return Ok(());
         }
-        println!("\nThe forge still has the old history. This takes it away there, for everybody:\n\n  git push \\");
+        // All of it or nothing: with half of it some branches at the forge would stand on the one history and some on the other.
+        println!("\nThe forge still has the old history. This takes it away there, for everybody:\n\n  git push --atomic \\");
         for name in &waits {
             let old = at_forge.get(there(name).trim_start_matches("refs/"));
             let lease = format!(
@@ -991,28 +1051,60 @@ impl Outer {
         Ok(())
     }
 
+    /// The branches and tags with the old history: here, and those at the forge that do not wait for the push.
+    fn still_old(&self, u: &Unit, at_forge: &BTreeMap<String, String>) -> Result<Vec<String>> {
+        let (g, old, kept) = (&self.git, Old::of(&self.git, u)?, self.kept(&u.id)?);
+        let here = g.out(&[
+            "for-each-ref",
+            "--format=%(refname:lstrip=1) %(objectname)",
+            "refs/heads",
+            "refs/tags",
+        ])?;
+        let here = here.lines().filter_map(|l| l.split_once(' '));
+        let mut all: BTreeMap<String, String> = here.map(|(n, id)| (n.into(), id.into())).collect();
+        for (name, id) in at_forge {
+            let there = format!("{FORGE}{name}");
+            if kept.after.contains_key(name) || kept.after.contains_key(&there) {
+                continue;
+            }
+            ensure!(g.has(id)?, "the forge has something newer of {} than this computer; `git fetch`, and then this again", called(name));
+            all.insert(there, id.clone());
+        }
+        let mut out = Vec::new();
+        for (name, id) in all {
+            // a tag may name something that is no commit
+            if g.there(&format!("{id}^{{commit}}"))? && old.is_in(g, [&id])? {
+                out.push(called(&name));
+            }
+        }
+        Ok(out)
+    }
+
     /// The branches and tags for which the forge still has what was there before.
     fn waits(
         &self,
-        place: &str,
+        u: &Unit,
         kept: &Kept,
         at_forge: &BTreeMap<String, String>,
     ) -> Result<Vec<String>> {
-        let is_before = |a: &str, b: &str| {
-            let how = ["merge-base", "--is-ancestor", a, b];
-            Ok::<bool, anyhow::Error>(self.git.has(a)? && self.git.has(b)? && self.git.yes(&how)?)
-        };
+        let (g, place) = (&self.git, &u.place);
         let mut out = Vec::new();
         for (name, new) in &kept.after {
             let there = at_forge.get(name.strip_prefix(FORGE).unwrap_or(name));
             let (Some(there), Some(old)) = (there, kept.before.get(name)) else {
                 continue; // it is gone at the forge
             };
-            // by its numbers alone where that is enough: a tag need not be a commit
-            if there == old || (there != new && is_before(there, old)?) {
-                out.push(name.clone()); // also when it had got nothing yet of the last commits here
+            if there == new {
+                continue;
+            }
+            // also when the forge had got nothing yet of the last commits here
+            let before = ["merge-base", "--is-ancestor", there, old];
+            if there == old || (g.has(there)? && g.yes(&before)?) {
+                out.push(name.clone());
             } else {
-                ensure!(there == new || is_before(new, there)?, "the forge has something of {} that does not stand on the new history, or that this computer does not know yet: `git fetch`, and then `cflk lock --older {place}` says more", called(name));
+                let what = called(name);
+                ensure!(g.has(there)?, "the forge has something newer of {what} than this computer; `git fetch`, and then this again");
+                ensure!(!Old::of(g, u)?.is_in(g, [there])?, "the forge still has the old history in {what}, and something new on top of it: `cflk lock --older {place}` says more");
             }
         }
         Ok(out)
@@ -1065,7 +1157,7 @@ impl Outer {
         self.forget(&u.id, &kept)?;
         drop(one);
         if u.memo()?.older.is_some() {
-            let told = keys().and_then(|k| u.push(k.as_ref(), &[], false, None));
+            let told = keys().and_then(|k| u.push(k.as_ref(), &[], Again::Nothing, None));
             if let Err(e) = told {
                 eprintln!("cflk: the guard of the others does not know that yet, the next `cflk save` tells it: {e:#}");
             }
@@ -1079,14 +1171,16 @@ impl Outer {
 
     /// `--clear`.
     fn let_go_of_old(&self, u: &Unit) -> Result<()> {
-        let kept = self.kept(&u.id)?;
-        let (kept, half) = self.gone_over(kept, &u.place)?;
+        let (kept, half) = self.gone_over(u)?;
         ensure!(half.is_none(), "`cflk lock --older {0}` has not come to its end; `cflk lock --older {0} --yes` once more, or `--back`", u.place);
         let at_forge = self.at_forge()?;
-        if !self.waits(&u.place, &kept, &at_forge)?.is_empty() {
+        if !self.waits(u, &kept, &at_forge)?.is_empty() {
             self.next(u, &kept, &at_forge)?;
             bail!("the forge still has the old history, so nothing is cleared here");
         }
+        // somebody may have made or pushed another branch with it since
+        let left = self.still_old(u, &at_forge)?;
+        ensure!(left.is_empty(), "the old history is still in {}, so nothing is cleared here; `cflk lock --older {}` takes it over too", left.join(", "), word(&u.place));
         let _alone = self.alone()?;
         self.forget(&u.id, &kept)?;
         println!("Nothing here holds on to the old history any more. Git itself still keeps it for some weeks, for whoever wants something back (`git reflog`), and then clears it away.");
@@ -1401,14 +1495,17 @@ fn first_word(l: &str) -> &str {
     l.split_once(' ').map_or(l, |(w, _)| w)
 }
 
-/// The older versions come before the newest one of the locked folder, by a commit that changes no file.
-fn join(u: &Unit, ends: &[&str]) -> Result<()> {
+/// The older versions come before the newest one of the locked folder, by a commit that changes no file. Gives the branch that has them now.
+fn join(u: &Unit, ends: &[&str]) -> Result<String> {
     let _work = u.work(true)?;
     let g = &u.git;
-    let head = g.out(&["rev-parse", "--verify", "HEAD"])?;
+    // Its name from now on, and not "the one that lies open": a person may go to another one at any moment, and then that would be sent, without the older versions.
+    let branch = g.out(&["symbolic-ref", "HEAD"])?;
+    let head = g.out(&["rev-parse", "--verify", &branch])?;
+    let tree = format!("{head}^{{tree}}");
     let mut how = vec![
         "commit-tree",
-        "HEAD^{tree}",
+        &tree,
         "-m",
         "Older versions, from before it was locked",
     ];
@@ -1418,7 +1515,7 @@ fn join(u: &Unit, ends: &[&str]) -> Result<()> {
         }
     }
     if how.len() == 4 {
-        return Ok(()); // an earlier run came as far as this
+        return Ok(branch); // an earlier run came as far as this
     }
     // The locked state is the last one of them: git asks the first one first who wrote a line, and the older ones know that, while in the other everything came in one
     // piece with the locking.
@@ -1431,11 +1528,22 @@ fn join(u: &Unit, ends: &[&str]) -> Result<()> {
         "update-ref",
         "-m",
         why,
-        "HEAD",
+        &branch,
         &new,
         &head,
     ])?;
-    Ok(())
+    Ok(branch)
+}
+
+/// Whether the forge has all of these commits, by the state that it has taken last. Before anything open goes this is asked, and not concluded from a push that went well.
+fn arrived(u: &Unit, ends: &[&str]) -> Result<bool> {
+    let Some((_, head)) = u.last()? else {
+        return Ok(false);
+    };
+    let tips = head.refs.values().map(|t| format!("^{t}\n"));
+    let ask: String = ends.iter().map(|e| format!("{e}\n")).chain(tips).collect();
+    let left = ["rev-list", "-n1", "--stdin"];
+    Ok(u.git.out_in(&left, ask.as_bytes())?.is_empty())
 }
 
 /// A commit with another folder, and with others before it. Everything else stays byte for byte, but not what signed it: that would be wrong from now on. Also whether
@@ -1492,7 +1600,7 @@ fn rest_of(old: &[u8], new: String, but: &[&[u8]]) -> (Vec<u8>, bool) {
 }
 
 /// For a line that somebody copies into a shell.
-fn word(w: &str) -> String {
+pub fn word(w: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=@%+,".contains(c);
     match w.chars().all(plain) {
         true => w.into(),

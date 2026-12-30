@@ -34,6 +34,17 @@ pub const FETCH_FIRST: &str = "fetch first";
 /// A state at the forge: its commit, and its head when that was opened.
 pub type Seen = (String, Option<Head>);
 
+/// How much of what the forge should have already is looked at once more.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Again {
+    /// Nothing: it has what its newest state names.
+    Nothing,
+    /// Its big files: it is asked for each of them, and gets anew what it has lost.
+    Big,
+    /// These too, and everything small goes out again in one block.
+    All,
+}
+
 /// For each reference: done, or why not.
 pub type Answers = Vec<(String, Option<String>)>;
 
@@ -134,6 +145,22 @@ impl Unit {
             |l: &String| l.starts_with("100") && l.split_once('\t').is_some_and(|(_, n)| n == name);
         Ok((all.len() > 1 || !all.iter().all(good))
             .then(|| "it holds something else than this one file".to_string()))
+    }
+
+    /// Whether the forge still goes by the keys of this state (`mine`). Asked before big files go out, because they go before the state that names them: a computer that has not
+    /// heard of a new key yet would send a film for the old emergency key, and that may be in the wrong hands. What is small goes in one push with the state, and is refused with it.
+    ///
+    /// `at`: what the forge had when this work began; as long as it has that, nobody was there since. That may be a state with other keys than `mine`, when a forge that was set
+    /// back gets the newer state again. Never by the memo: another `cflk` here may have taken in the new keys meanwhile, and then the memo fits to the forge, but `mine` does not.
+    pub fn same_keys(&self, keys: &dyn KeyServer, at: Option<&str>, mine: &Head) -> Result<bool> {
+        match self.store.fetch(&self.id)? {
+            new if new.as_deref() == at => Ok(true),
+            None => Ok(true), // the forge has lost it: the push finds out
+            Some(new) => {
+                let new = self.store.head(keys, &self.id, &new)?;
+                Ok(new.name_key == mine.name_key && new.emergency == mine.emergency)
+            }
+        }
     }
 
     /// The state as it was left by the last fetch or push. Whether the forge still has it is decided by the push.
@@ -308,20 +335,20 @@ impl Unit {
         }
     }
 
-    /// Pushes; for each wish the answer is "done" or the reason why not. `anew` packs everything into one block again.
+    /// Pushes; for each wish the answer is "done" or the reason why not.
     /// `first`: the branches as they were shown to whoever wants this, if they were.
     pub fn push(
         &self,
         keys: &dyn KeyServer,
         wants: &[Want],
-        anew: bool,
+        again: Again,
         mut first: Option<BTreeMap<String, String>>,
     ) -> Result<Answers> {
         let _one = self.alone()?;
         self.store.make()?;
         // The first try goes without asking the forge anything: mostly nobody else was there, and each question costs a journey.
         for round in 0..20 {
-            if let Some(said) = self.push_once(keys, wants, anew, round > 0, &mut first)? {
+            if let Some(said) = self.push_once(keys, wants, again, round > 0, &mut first)? {
                 return Ok(said);
             }
             if round == 0 {
@@ -342,7 +369,7 @@ impl Unit {
         &self,
         keys: &dyn KeyServer,
         wants: &[Want],
-        anew: bool,
+        again: Again,
         ask: bool,
         first: &mut Option<BTreeMap<String, String>>,
     ) -> Result<Option<Answers>> {
@@ -429,7 +456,7 @@ impl Unit {
         let news =
             head.refs != before || (memo.renamed && head.at != memo.head.at) || older.is_some();
         head.older = older.unwrap_or(head.older);
-        if !news && !anew && (old.is_some() || before.is_empty()) {
+        if !news && again == Again::Nothing && (old.is_some() || before.is_empty()) {
             if memo.renamed {
                 self.change(|m| m.renamed = false)?; // the forge has that name already
             }
@@ -444,7 +471,7 @@ impl Unit {
             }
         }
         Ok(self
-            .send(keys, head, old.as_deref(), old.as_slice(), anew)?
+            .send(keys, head, old.as_deref(), old.as_slice(), again)?
             .then_some(said))
     }
 
@@ -463,7 +490,7 @@ impl Unit {
             head,
             Some(&commit),
             std::slice::from_ref(&commit),
-            false,
+            Again::Nothing,
         )
     }
 
@@ -475,8 +502,9 @@ impl Unit {
         mut head: Head,
         old: Option<&str>,
         notes_of: &[String],
-        anew: bool,
+        again: Again,
     ) -> Result<bool> {
+        let (sure, anew) = (again != Again::Nothing, again == Again::All);
         head.turn += 1;
         self.trust(&head)?;
         let tips: Vec<String> = head
@@ -491,12 +519,14 @@ impl Unit {
             .last()
             .map(|b| b.tips.clone())
             .unwrap_or_default();
-        let files = lfs::big_files(self, &tips, if anew { &[] } else { &known })?;
+        let files = lfs::big_files(self, &tips, if sure { &[] } else { &known })?;
         let known: Vec<&str> = notes_of.iter().map(String::as_str).collect();
-        let mut notes = lfs::send(self, keys, &head, &known, &files, anew)?;
+        let Some(mut notes) = lfs::send(self, keys, &head, old, &known, &files, sure)? else {
+            return Ok(false);
+        };
 
         let scratch = Scratch::new(&self.at)?;
-        let there = self.store.beside(&scratch)?;
+        let there = self.store.beside(&scratch)?.held_with(&self.git);
         let pack = scratch.0.join("pack");
         let mut keep = if anew { 0 } else { head.blocks.len() };
         let mut size = self.pack(&tips, head.blocks.get(keep.wrapping_sub(1)), &pack)?;
@@ -625,7 +655,7 @@ impl Unit {
             if self.store.repo.has(&memo.commit)? {
                 known.push(memo.commit);
             }
-            if self.send(keys, head, there.as_deref(), &known, true)? {
+            if self.send(keys, head, there.as_deref(), &known, Again::All)? {
                 return Ok(true);
             }
         }

@@ -189,6 +189,9 @@ impl<R: Read + Seek + Send> Film<R> {
         if played && !hands_on {
             return Ok(()); // somebody has closed it
         }
+        if !ended.success() {
+            eprintln!("cflk: what should have opened it said {ended}; something has asked for the film all the same");
+        }
         eprintln!("cflk: the film can be seen as long as this runs; Ctrl-C ends it");
         loop {
             std::thread::sleep(Duration::from_millis(500));

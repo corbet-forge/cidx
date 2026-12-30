@@ -39,7 +39,14 @@ impl Outer {
         let u = u.with_context(|| format!("{place} is not locked, or not open here"))?;
         let around = self.around(&place, &u.id)?;
         if u.memo()?.head.turn == 0 {
-            // locking it broke off before the forge had anything of it, so nobody else has to hear of this
+            // Locking it broke off, or is still on its way. Killed in the moment in which the forge had just got it, this computer does not know that; then everybody else could
+            // open a locked folder there while an ordinary one lies here. So the forge is asked, and before that nothing of ours may still be sending: `making` is a `cflk lock`,
+            // `alone` a git that has outlived one.
+            let _making = u.making()?;
+            drop(u.alone()?);
+            let there = self.store.fetch(&u.id).with_context(|| format!("{place} is not locked completely, and only the forge knows whether something of it has arrived"))?;
+            ensure!(there.is_none(), "{place} has arrived at the forge, only this computer has not finished it: first `cflk lock {place}`, then this again");
+            // so nobody else has to hear of this
             u.change(|m| m.ending = true)?;
             self.let_go(&u)?;
             return Ok((place, "Nothing of it was at the forge yet".into()));
@@ -159,7 +166,7 @@ impl Outer {
 
     /// Takes away here what keeps ended folders apart, where the time has come for that. `open`: only a person's own `cflk open` may take files away.
     pub fn let_go_ended(&self, open: bool) -> Result<()> {
-        let mut fetched = false;
+        let mut fetched = None;
         for u in self.units()? {
             let memo = u.memo()?;
             if memo.ending && !memo.head.ended {
@@ -172,7 +179,7 @@ impl Outer {
             let mut more = String::new();
             if memo.ending {
                 // it was unlocked here, and killed in the middle of that
-            } else if around.holds()? {
+            } else if around.holds_files()? {
                 // git has brought the ordinary one already. What was saved here and refused at the forge is in none of the two
                 let look = u.look()?;
                 if let (true, Some(b)) = (look.unsent(), &look.branch) {
@@ -186,18 +193,24 @@ impl Outer {
                 if !u.look()?.clean() {
                     continue;
                 }
-                // Not hidden any more: another working copy of this repository has let go of it already, and they share the ignore list.
-                if around.hides()? {
-                    let forge = self.store.remote()?;
-                    if around.unit.is_none() && !std::mem::replace(&mut fetched, true) {
-                        let _ = around.fetch(forge); // without a line, what was fetched last counts
+                // Also when another working copy of this repository has let go of it already, and has perhaps committed the ordinary one: that may go away again there, and until the
+                // forge has it, the files here are the only open ones.
+                let (forge, news) = match &around.unit {
+                    // `cflk` has brought its newest state already, and that is the name of the forge in there
+                    Some(_) => ("origin", false),
+                    None => {
+                        let forge = self.store.remote()?;
+                        let once = || around.fetch(forge).is_ok(); // without a line, what was fetched last counts
+                        (forge, *fetched.get_or_insert_with(once))
                     }
-                    if !around.comes(forge)? {
-                        continue;
-                    }
+                };
+                if !around.comes(forge, news)? {
+                    continue;
                 }
                 // Also in a locked folder, which `cflk` itself joins: as new files on both sides, all that has changed since would have to be decided by hand.
-                u.clear()?;
+                if !u.clear()? {
+                    continue; // somebody has gone on writing while the forge was asked
+                }
                 if around.unit.is_none() {
                     more = "; its files come with the next `git pull`".into();
                 }
@@ -296,21 +309,28 @@ impl Outer {
 }
 
 impl Unit {
-    /// Takes away all of its files that lie here as they were saved last. What somebody writes meanwhile stays.
-    fn clear(&self) -> Result<()> {
+    /// Takes away all of its files that lie here as they were saved last. What somebody writes meanwhile stays. False: something in here is not saved, and nothing has happened.
+    fn clear(&self) -> Result<bool> {
         let _work = self.work(true)?;
-        let mut j = Journal::default();
+        // The marks first, then the look: what is written after a mark was taken is seen by the look, or by `exchange`. The other way round a file that was written in between would
+        // have the mark of a saved one, and go for good.
+        let mut here = Vec::new();
         for n in names(&self.open()?.bytes(&["ls-files", "-z"], None)?) {
-            let here = self.lies_here(&n)?;
-            if here.is_some() {
-                j.steps.push(self.step(j.steps.len(), &n, here, None)?);
-            }
+            here.extend(self.lies_here(&n)?.map(|m| (n, m)));
+        }
+        if !self.look()?.clean() {
+            return Ok(false);
+        }
+        let mut j = Journal::default();
+        for (n, m) in here {
+            j.steps.push(self.step(j.steps.len(), &n, Some(m), None)?);
         }
         self.begin(&j)?;
         for s in &j.steps {
             self.exchange(s)?;
         }
-        self.end(&j)
+        self.end(&j)?;
+        Ok(true)
     }
 }
 
