@@ -108,6 +108,16 @@ impl Store {
         Store::in_folder(common, home.join("store"))
     }
 
+    /// One more for a single task that takes long. Big files that are on their way for it lie apart from those of all others, and after a death they go together with
+    /// its folder. It sees the objects that this one has.
+    pub fn another(&self, dir: PathBuf) -> Result<Store> {
+        let mut there = Store::in_folder(&self.common, dir);
+        there.make()?;
+        let see = "GIT_ALTERNATE_OBJECT_DIRECTORIES".to_string();
+        there.repo.env = vec![(see, self.repo.dir.join("objects"))];
+        Ok(there)
+    }
+
     fn in_folder(common: &Path, dir: PathBuf) -> Store {
         Store {
             repo: Repo::bare(dir),

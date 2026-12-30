@@ -35,6 +35,8 @@ pub struct Kept {
     pub logins: Vec<Option<String>>,
     /// How many connections there were.
     pub lines: usize,
+    /// So many more files find room.
+    pub room: Option<usize>,
 }
 
 pub struct Lfs {
@@ -66,6 +68,11 @@ impl Lfs {
         let (name, pass) = LOGIN.split_once(':').unwrap();
         let helper = format!("!f() {{ echo username={name}; echo password={pass}; }}; f");
         p.run("git", &["config", "--global", "credential.helper", &helper]);
+        // what this one refuses it refuses again, and eight times is half a minute
+        p.run(
+            "git",
+            &["config", "--global", "lfs.transfer.maxretries", "1"],
+        );
     }
 }
 
@@ -128,7 +135,9 @@ fn serve(c: &TcpStream, at: &str, all: &Mutex<Kept>) -> Option<()> {
             let kind = "Content-Type: application/vnd.git-lfs+json\r\n";
             answer("200 OK", kind, said.as_bytes())
         }
+        "PUT" if all.room == Some(0) => answer("413 Content Too Large", "", b""),
         "PUT" => {
+            all.room = all.room.map(|n| n - 1);
             let oid = way.rsplit('/').next().unwrap().to_string();
             all.files.insert(oid, body);
             answer("200 OK", "", b"")

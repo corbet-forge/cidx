@@ -45,7 +45,7 @@ impl Unit {
         Ok(self.bring_in(keys, there)?.map(|(_, h)| h))
     }
 
-    fn bring_in(
+    pub(crate) fn bring_in(
         &self,
         keys: &dyn KeyServer,
         mut there: Option<Seen>,
@@ -299,6 +299,7 @@ impl Unit {
 
     /// Clears the second copies of big files that are at the forge.
     pub fn make_room(&self) -> Result<u64> {
+        self.clear_after_rekey(false)?;
         let _one = self.alone()?;
         match self.last()? {
             Some((commit, head)) => lfs::make_room(self, &head, &commit),
@@ -464,7 +465,7 @@ impl Unit {
 
     /// Sends a new state in place of `old`. False: somebody else was faster. `notes_of`: the states whose big files count as known, that one alone except
     /// after a loss at the forge.
-    fn send(
+    pub(crate) fn send(
         &self,
         keys: &dyn KeyServer,
         mut head: Head,

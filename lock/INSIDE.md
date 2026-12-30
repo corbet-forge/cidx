@@ -15,6 +15,7 @@ For whoever changes the code. What it does for people stands in the [README](REA
 | `src/sync.rs`, `src/store.rs` | blocks to and from the forge; how a state lies there |
 | `src/seal.rs`, `src/keys.rs` | the lock on one block (`age`); the key server |
 | `src/lfs.rs` | big files |
+| `src/rekey.rs` | a new key for a folder |
 | `src/play.rs` | playing a film that is only at the forge |
 | `src/guard.rs` | refuses commits and pushes that would carry something locked openly |
 | `src/copies.rs` | several working copies of one repository (`git worktree`) |
@@ -30,7 +31,8 @@ In the `.git` of the ordinary repository:
 | `cflk/<number>/memo.json` | what is remembered about it: its place, how far opening or locking has come, the newest state seen |
 | `cflk/<number>/journal.json` | only while files change places: which one lies where, which one comes |
 | `cflk/<number>/nowhere/` | always empty: git works in it while the folder itself is gone |
-| `cflk/<number>/notes/` | only until a push has arrived: big files that are at the forge already |
+| `cflk/<number>/notes/` | only until a push has arrived: big files that were sent for it. Which of them are there, the forge is asked (`lfs::arrived`) |
+| `cflk/<number>/rekey/` | only until a new key has arrived: `begun.json` says what the new state will be, `notes/` which big files were sent for it, and in `store/` they lie on their way |
 | `cflk/<number>/tmp-*/` | the blocks of one push or fetch, gone afterwards |
 | `cflk/store/` | what the forge holds, locked. Only a copy, it can be deleted at any time |
 | `cflk/unused` | the number of a locking that the forge has refused. Its key is at the server already, so the next locking takes it |
@@ -50,6 +52,7 @@ Files that are only locked, never read. They are waited for in this order only, 
 |---|---|---|
 | `cflk/open.lock` | `open`, `move`, `unlock` | one of them at a time; the second one gives up |
 | `<number>/making` | the first locking of a folder | hours, for an archive. Never waited for: the second one gives up |
+| `<number>/rekeying` | `rekey` | hours, for an archive. Never waited for: the second one gives up |
 | `<number>/work` | `save`, `open`, `git` after a death | the files of a folder and git's list of them |
 | `cflk/lock` | whoever changes places, ignore lists or the list of the ordinary repository | moments, never while something is sent |
 | `<number>/lock` | fetch and push | the blocks of a folder |
@@ -80,6 +83,13 @@ Every git that is started under `work` or `lock` holds that lock too (`Repo::hol
 **Join** (`join.rs`): git computes the tree and writes no file → the new files are written aside → journal → swap one after the other → git's list → branch → journal away. A death before the branch has moved: everything of ours goes back. After that: only the end is missing. Everything is known again by its number on the disk, size and time (`place::Mark`), not by its content: rules for line ends or big files change what git calls a content.
 
 **Unlock** (`ending.rs`): save and join, all big files here → the last state is sent, and its head says that it is the last one (`Head::ended`) → what is locked in it hangs on what lies around it → pointer and ignore lines away → its files into the list around it → over (`Memo::over`; the repository of the folder stays, with its older versions). `Memo::ending` stands during all of it: the guard lets these files through, and after a death the next command goes on. For everybody else the ended folder stays as it is, hidden and open, until the repository around it brings the ordinary one: git would write over hidden files, so `cflk open` takes them away just before, and only when each of them is saved. A head that has ended has the form 2, because 0.2 would not see the word and go on saving.
+
+**A new key** (`rekey.rs`): the key server makes a new version of the folder's key → `begun.json`, with a new name key → big files, locked anew under the new names → a push like every other, with everything in one fresh pack and only if the branch still stands where it was seen → `rekey/` goes. Four things hold it together:
+
+- The old versions of the key still open. So the forge has something at every moment that everybody can open, and a death anywhere costs at most one more version of the key.
+- The big files go without `<number>/lock`, or nobody could save here for days. So the state at the forge is another one afterwards, and it is taken in and looked through again, until nothing is left to send and the push succeeds.
+- The notes hang on the name key. So those of a new state are never taken for those of the old one, nor for those of another new state.
+- When somebody else has given the folder a new key since (`Begun::instead`), what was sent from here counts for nothing any more. It may be locked with a version that opens nothing, because an operator has raised `min_decryption_version` after theirs.
 
 ## Big files
 
@@ -112,6 +122,7 @@ Inside, a big file is what git-lfs makes of it: a note in git, the content besid
 | An object file that a power cut left empty counts as there, and is never written again | the README says how to get a folder anew |
 | Settings of a person change what commands print | plumbing commands, and `tests/settings/odd` |
 | Hooks go on after one has refused, and git-lfs then sends big files openly | a refusal ends the `git push` itself |
+| `git lfs push` names only the first big file that is missing of each hundred it asks for | the rest is asked for once more, one by one, until nothing is missing (`lfs::lacking`); or `cflk tidy` clears away the last copy |
 
 ## Tests
 

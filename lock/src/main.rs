@@ -25,6 +25,7 @@ cflk - locks folders and files in a Git repository; the forge only ever holds lo
   cflk git <path> <args>...      git in a locked file's own history, e.g. `cflk git passport.pdf log`
   cflk tidy <path>               pack a folder's blocks anew into one; versions that no branch holds any more go,
                                  and here the second copies of big files that git-lfs keeps
+  cflk rekey <path>...           a new key: lock all of it anew and send it again; also for other emergency keys
   cflk rule <path>...            the exact lines for the key server that give somebody the right to a folder
 
 Inside a locked folder all of git works: add, commit, log, merge, pull, push.
@@ -238,6 +239,15 @@ fn run(args: &[String]) -> Result<()> {
                 mb => println!("{}: {mb} MB of second copies cleared here", unit.place),
             }
         }
+        "rekey" => {
+            ensure!(!rest.is_empty(), "which locked folder or file?");
+            let keys = keys::from_environment()?;
+            for p in rest {
+                let p = std::path::absolute(p)?;
+                let outer = ready(p.parent().context("no folder")?)?;
+                rekey(&outer, &of(&outer, &p)?, keys.as_ref())?;
+            }
+        }
         "rule" => {
             ensure!(!rest.is_empty(), "which locked folder or file?");
             for p in rest {
@@ -363,6 +373,28 @@ fn save(here: &Path, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn rekey(outer: &Outer, u: &Unit, keys: &dyn keys::KeyServer) -> Result<()> {
+    let (place, key, mount) = (&u.place, key_name(&u.id), keys::mount()?);
+    let done = u.rekey(keys)?;
+    let version = done.version;
+    println!("{place} has a new key: everything of it at the forge is locked with version {version} of {key} now, or a newer one");
+    if done.before {
+        println!("  that is the one that was begun here before, and it had arrived already. For yet another one: the same command again");
+    }
+    for (what, e) in &done.changed {
+        println!("  the emergency key {e} {what}");
+    }
+    for i in outer.within(u)? {
+        println!("  {} is locked by itself and keeps its key", i.place);
+    }
+    let space = keys::namespace()?.map(|n| format!("-namespace={n} "));
+    let space = space.unwrap_or_default();
+    // see `rekey.rs`: it is not only about reading
+    println!("  the key server still opens what was locked before: old copies, for whoever has the right, and what somebody writes who has kept the keys of old blocks. An operator ends both:");
+    println!("  bao write {space}{mount}/keys/{key}/config min_decryption_version={version}");
+    Ok(())
+}
+
 /// The line of `cflk status` for one of them.
 fn state(outer: &Outer, u: &Unit, also_open: bool) -> Result<String> {
     let kind = if u.file { "file" } else { "folder" };
@@ -417,6 +449,9 @@ fn state(outer: &Outer, u: &Unit, also_open: bool) -> Result<String> {
     }
     if memo.renamed {
         state.push("its new place is not at the forge yet".into());
+    }
+    if u.rekey_begun(&memo)? {
+        state.push("a new key was begun here and has not arrived yet, `cflk rekey` goes on".into());
     }
     if u.broke_off()? {
         state.push("it broke off while it was brought up to date, `cflk open` goes on".into());

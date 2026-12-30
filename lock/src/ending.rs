@@ -234,6 +234,7 @@ impl Outer {
         if u.memo()?.ending {
             self.hand_over(u, &around)?;
         }
+        u.clear_after_rekey(true)?;
         u.change(|m| (m.over, m.ending) = (true, false))?;
         self.need_not_keep()
     }

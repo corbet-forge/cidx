@@ -40,6 +40,8 @@ pub trait KeyServer: Sync {
     /// cannot pass one locked thing off as another.
     fn wrap(&self, unit: &str, place: &str, key: &[u8; 16]) -> Result<String>;
     fn unwrap(&self, unit: &str, place: &str, wrapped: &str) -> Result<SmallKey>;
+    /// Gives the folder's key a new version. From then on that one wraps; the older ones only unwrap what they have wrapped.
+    fn rotate(&self, unit: &str) -> Result<()>;
     /// The secret halves of the emergency keys, when the key server is lost: they open everything and lock nothing.
     fn emergency(&self) -> Option<&[age::pq::Identity]> {
         None
@@ -108,6 +110,11 @@ fn setting(names: &[&str], git_key: &str) -> Result<Option<String>> {
 /// The name of the `transit` engine; also in the rules `cflk rule` prints, which would otherwise give a right to nothing.
 pub fn mount() -> Result<String> {
     Ok(setting(&["CFLK_MOUNT"], "cflk.mount")?.unwrap_or_else(|| "transit".into()))
+}
+
+/// The part of the key server where the keys lie, if it has parts.
+pub fn namespace() -> Result<Option<String>> {
+    setting(&["BAO_NAMESPACE", "VAULT_NAMESPACE"], "cflk.namespace")
 }
 
 /// Token and small keys travel to this address: so only over an encrypted connection, except within this computer.
@@ -191,7 +198,7 @@ impl Bao {
             .into();
         Ok(Bao {
             addr: addr.trim_end_matches('/').to_string(),
-            namespace: setting(&["BAO_NAMESPACE", "VAULT_NAMESPACE"], "cflk.namespace")?,
+            namespace: namespace()?,
             mount: mount()?,
             token,
             agent,
@@ -227,7 +234,12 @@ impl Bao {
     }
 
     fn post_with(&self, token: &str, unit: &str, what: &str, body: &Value) -> Result<Value> {
-        let url = format!("{}/v1/{}/{what}/{}", self.addr, self.mount, key_name(unit));
+        let (mount, key) = (&self.mount, key_name(unit));
+        let way = match what {
+            "rotate" => format!("{mount}/keys/{key}/rotate"),
+            _ => format!("{mount}/{what}/{key}"),
+        };
+        let url = format!("{}/v1/{way}", self.addr);
         let mut ask = self.agent.post(&url).header("X-Vault-Token", token);
         if let Some(n) = &self.namespace {
             ask = ask.header("X-Vault-Namespace", n);
@@ -252,6 +264,10 @@ impl Bao {
                 key_name(unit)
             )))),
             500..=599 => Err(anyhow!(KeyError::Unreachable(format!("{status}")))), // sealed, starting, or a proxy without a server behind it
+            // `min_decryption_version`, see rekey.rs
+            _ if text.contains("disallowed by policy (too old)") => Err(anyhow!(KeyError::Other(
+                "this was locked before the folder got its new key, and the server accepts nothing so old any more (`min_decryption_version`). The newest state is at the forge, `cflk open` brings it; an old copy opens with the emergency key alone".into()
+            ))),
             _ => {
                 let why = serde_json::from_str::<Value>(&text)
                     .ok()
@@ -267,6 +283,10 @@ impl KeyServer for Bao {
     fn create(&self, unit: &str) -> Result<()> {
         self.post(unit, "keys", json!({"type": "aes256-gcm96"}))
             .map(drop)
+    }
+
+    fn rotate(&self, unit: &str) -> Result<()> {
+        self.post(unit, "rotate", json!({})).map(drop)
     }
 
     fn wrap(&self, unit: &str, place: &str, key: &[u8; 16]) -> Result<String> {
@@ -304,6 +324,9 @@ struct Emergency(Vec<age::pq::Identity>);
 
 impl KeyServer for Emergency {
     fn create(&self, _: &str) -> Result<()> {
+        bail!("with the emergency key folders are only opened, not locked")
+    }
+    fn rotate(&self, _: &str) -> Result<()> {
         bail!("with the emergency key folders are only opened, not locked")
     }
     fn wrap(&self, _: &str, _: &str, _: &[u8; 16]) -> Result<String> {

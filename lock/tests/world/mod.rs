@@ -21,8 +21,10 @@ pub struct Keys {
     /// wrapped text -> (key name, associated data, plain text)
     wrapped: HashMap<String, (String, String, String)>,
     names: HashSet<String>,
-    /// (person, key name) that may not be used
+    /// (person, key name) that may not be used; or (person, key name + "/rotate")
     pub refused: HashSet<(String, String)>,
+    /// The newest version of a key, and the oldest one that still opens; both are 1 when nobody has changed them.
+    pub versions: HashMap<String, (u32, u32)>,
     pub off: bool,
     pub asked: usize,
     /// How long (in milliseconds) a token holds that says when it was made: `anna@<since 1970>`.
@@ -65,14 +67,25 @@ fn answer(keys: &Mutex<Keys>, person: &str, path: &str, body: &Value) -> (u16, V
         );
     }
     let text = |f: &str| body[f].as_str().unwrap_or("").to_string();
-    match what.as_str() {
-        "keys" => {
+    let (newest, oldest) = *k.versions.get(&name).unwrap_or(&(1, 1));
+    match (what.as_str(), w.next()) {
+        ("keys", None) => {
             k.names.insert(name);
             (200, json!({}))
         }
-        "encrypt" if k.names.contains(&name) => {
+        ("keys", Some("rotate")) if k.names.contains(&name) => {
+            if k.refused
+                .contains(&(person.into(), format!("{name}/rotate")))
+            {
+                let no = "1 error occurred:\n\t* permission denied\n\n";
+                return (403, json!({"errors": [no]}));
+            }
+            k.versions.insert(name, (newest + 1, oldest));
+            (200, json!({"data": {"latest_version": newest + 1}}))
+        }
+        ("encrypt", None) if k.names.contains(&name) => {
             let c = format!(
-                "vault:v1:{}",
+                "vault:v{newest}:{}",
                 B64.encode(format!("{:040}", k.wrapped.len()))
             );
             k.wrapped.insert(
@@ -81,7 +94,11 @@ fn answer(keys: &Mutex<Keys>, person: &str, path: &str, body: &Value) -> (u16, V
             );
             (200, json!({"data": {"ciphertext": c}}))
         }
-        "decrypt" => match k.wrapped.get(&text("ciphertext")) {
+        ("decrypt", None) if version(&text("ciphertext")) < oldest => (
+            400,
+            json!({"errors": ["ciphertext or signature version is disallowed by policy (too old)"]}),
+        ),
+        ("decrypt", None) => match k.wrapped.get(&text("ciphertext")) {
             Some((n, a, p)) if *n == name && *a == text("associated_data") => {
                 (200, json!({"data": {"plaintext": p}}))
             }
@@ -92,6 +109,12 @@ fn answer(keys: &Mutex<Keys>, person: &str, path: &str, body: &Value) -> (u16, V
         },
         _ => (400, json!({"errors": ["encryption key not found"]})),
     }
+}
+
+/// `vault:v2:…` is 2.
+pub fn version(wrapped: &str) -> u32 {
+    let mut parts = wrapped.split(':').skip(1);
+    parts.next().unwrap()[1..].parse().unwrap()
 }
 
 fn serve(l: TcpListener, keys: Arc<Mutex<Keys>>) {

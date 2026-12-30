@@ -109,6 +109,37 @@ fn wrapped<'a>(unit: &str, stanzas: &'a [Stanza]) -> Option<&'a str> {
     std::str::from_utf8(&s.body).ok()
 }
 
+/// The key server writes in front of what it has wrapped which version of the key that was: `vault:v2:…`.
+fn version(wrapped: &str) -> Result<u64> {
+    let of = |w: &str| w.split(':').nth(1)?.strip_prefix('v')?.parse().ok();
+    of(wrapped).context("the key server does not say with which version of the key it has wrapped")
+}
+
+/// The version of the folder's key that the server wraps with at this moment.
+pub fn version_now(keys: &dyn KeyServer, unit: &str) -> Result<u64> {
+    let any = zeroize::Zeroizing::new(rand::random());
+    version(&keys.wrap(unit, &place(unit, "version"), &any)?)
+}
+
+/// The version of the folder's key that this was locked with.
+pub fn version_in(unit: &str, locked: impl Read) -> Result<u64> {
+    /// Opens nothing, and only looks at what stands there for the folder's key.
+    struct Look<'a>(&'a str, RefCell<Option<Result<u64>>>);
+    impl age::Identity for Look<'_> {
+        fn unwrap_stanza(&self, stanza: &Stanza) -> Option<Result<FileKey, age::DecryptError>> {
+            let w = wrapped(self.0, std::slice::from_ref(stanza))?;
+            *self.1.borrow_mut() = Some(version(w));
+            None
+        }
+    }
+    let look = Look(unit, RefCell::new(None));
+    // it ends with "no key fits", which is right
+    let _ = age::Decryptor::new(locked)?.decrypt(std::iter::once(&look as &dyn age::Identity));
+    look.1
+        .take()
+        .context("it is not locked with the folder's key")?
+}
+
 struct Opener<'a> {
     keys: &'a dyn KeyServer,
     unit: &'a str,

@@ -14,6 +14,7 @@ pub mod moving;
 pub mod outer;
 pub mod place;
 pub mod play;
+pub mod rekey;
 pub mod seal;
 pub mod store;
 pub mod sync;

@@ -12,6 +12,7 @@ cflk status
 cflk move contracts papers/old      # another name or place, here and for everybody
 cflk unlock contracts               # an ordinary folder again, for everybody
 cflk rule contracts                 # the exact lines for the key server that give somebody the right
+cflk rekey contracts                # a new key: all of it is locked anew and sent again
 ```
 
 ## In one sentence
@@ -53,11 +54,11 @@ Whoever copies the blocks today must not be able to open them in twenty years. T
 | | `cflk.player` | the command that `cflk play` starts, else mpv, vlc or the browser, whichever is there |
 | | `cflk.emergency` | public emergency key (`age1pq…`, from `age-keygen -pq`), one line for each; without one nothing is locked |
 
-Rights are given in the key server, with the lines `cflk rule` prints: `decrypt` to read, `encrypt` as well to change. Who locks new folders also needs `create` and `update` on `transit/keys/+` and `update` on `transit/encrypt/cflk-*`, because the new key's number is not known before. That opens nothing, but it lets them change: whoever has it and may push to the repository can write into every locked folder. So give it to few, and to everybody else `encrypt` for single folders. Never write a star into a `decrypt` rule for somebody else, it would open every folder. Never raise `min_decryption_version` of a key: the older blocks would open only with the emergency key.
+Rights are given in the key server, with the lines `cflk rule` prints: `decrypt` to read, `encrypt` as well to change. Who locks new folders also needs `create` and `update` on `transit/keys/+` and `update` on `transit/encrypt/cflk-*`, because the new key's number is not known before. That opens nothing, but it lets them change: whoever has it and may push to the repository can write into every locked folder. So give it to few, and to everybody else `encrypt` for single folders. Never write a star into a `decrypt` rule for somebody else, it would open every folder. Never raise `min_decryption_version` of a key, except to the number that `cflk rekey` has given you: the older blocks would open only with the emergency key.
 
 Two things follow from how rights work here. Whoever may read a folder and may also push to the repository can change it, whatever the key server says about `encrypt`: they know the keys of the blocks they have read. And whoever may push to the repository can take away a locked folder there, or put one of their own at another place; `cflk status` names the number of each open one. What they cannot do is get at your other files that way: a folder is only opened where nothing else lies, a single locked file brings no neighbours along, and nothing is locked for an emergency key that is not set on your computer.
 
-A right that is taken away opens nothing any more from that moment. What the person has opened before stays with them; nothing can change that.
+A right that is taken away opens nothing any more from that moment. What the person has opened before stays with them; nothing can change that. But they still know the keys of the blocks they have read, and as long as they may push to the repository, they can write with them. A new key and the step after it end that, see below.
 
 ## The guard
 
@@ -98,6 +99,18 @@ git -C ../open.git branch main <the commit that "refs" names>
 A block of several parts (`.0`, `.1`, …) is put together first. A big file is a Git LFS file: its note under `l/` names the locked form. Files that are not text go that way from 1 MiB on, with all others of their ending; text from 64 MiB on.
 
 This key opens, but does not say who locked something. Whoever may push to the repository and knows its public half can lay blocks there that open only with it. The key server's way does not have that gap. So after a loss compare what the emergency key brings with what somebody still has open.
+
+## A new key
+
+`cflk rekey <folder>` has the key server make a new version of the folder's key, locks everything in it anew, for the emergency keys that are set on this computer, and sends it again. After that the forge names nothing any more that was there before. That is due when somebody may have kept a key: an emergency key has come into the wrong hands, somebody has got at the key server itself, or somebody who has lost the right to the folder may still push to the repository.
+
+- **What it costs.** All of it is sent once more, and the forge needs room for it twice until it cleans up. The program first says how many big files that is and how many MB. One that is not on this computer is fetched locked, and is never open on the disk.
+- **It may take days, and break off.** The same command goes on from there, and no big file is sent twice. Until the end everybody has the whole old state and works on with it, here too; what is saved meanwhile gets the new key as well. The others get it with their next `cflk open`, without fetching a big file again.
+- **A new emergency key.** First set its public half on every computer and take the old one out, then `cflk rekey` for each locked folder. A computer on which it is not set yet reads on, but saves nothing in such a folder.
+- **Folders locked inside it** have keys of their own and stay as they are; the program names them.
+- **The right to it** is `update` on `transit/keys/+/rotate`. It opens nothing. Without it the program changes nothing and prints two things: the line for the rule, and the one command with which somebody who may do that makes the new version; after that the same `cflk rekey` goes on.
+- **The step after it.** The key server still opens what was locked before: old copies (backups, mirrors, what somebody has fetched) for everybody who has the right to the folder; and whoever has kept the keys of old blocks and may push to the repository can still write with them. An operator ends both by raising `min_decryption_version` of the folder's key to the number that `cflk rekey` prints. From then on old copies open only with the emergency key; a lower number takes that back.
+- Nothing helps against somebody who has an old copy and an old emergency key: what they have, they have.
 
 ## When the forge has lost something
 
@@ -171,6 +184,6 @@ It saves what is new, joins it with what others did, and fetches the big files. 
 
 To take `cflk` off a computer altogether, also take the guard out of the settings of each repository, or git refuses every commit there: `git config --remove-section hook.cflk-commit; git config --remove-section hook.cflk-push`.
 
-Not there yet: giving a folder a new key, Windows and macOS.
+Not there yet: Windows and macOS.
 
 How it works inside, for whoever changes it: [INSIDE.md](INSIDE.md).

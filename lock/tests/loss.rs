@@ -361,6 +361,64 @@ fn a_big_file_the_forge_lost_is_kept_here_and_sent_again() {
 }
 
 #[test]
+fn a_forge_that_takes_no_big_files_leaves_a_folder_as_it_was() {
+    let w = World::new();
+    let lfs = world::lfs::Lfs::new();
+    let anna = w.person("anna");
+    lfs.of(&anna);
+    anna.begin();
+    for n in 1..=3 {
+        anna.write(&format!("films/{n}.mkv"), film(n));
+    }
+    let room = |n| lfs.kept.lock().unwrap().room = n;
+    room(Some(0));
+    let said = anna.fails("cflk", &["lock", "films"]);
+    assert!(!said.contains("again"), "{said}");
+    assert!(!anna.run("cflk", &["status"]).contains("films"));
+    assert!(files(&anna.repo.join(".git/cflk"))
+        .iter()
+        .all(|f| !f.ends_with("memo.json")));
+    // with one that has arrived it goes on from there
+    room(Some(1));
+    let said = anna.fails("cflk", &["lock", "films"]);
+    assert!(said.contains("what has been uploaded stays"), "{said}");
+    room(None);
+    anna.run("cflk", &["lock", "films"]);
+    assert_eq!(lfs.kept.lock().unwrap().files.len(), 3);
+}
+
+/// A forge that is asked over the web: there git-lfs names only the first one that is missing of every hundred.
+#[test]
+fn of_many_big_files_the_forge_lost_every_one_is_sent_again() {
+    let w = World::new();
+    let lfs = world::lfs::Lfs::new();
+    let anna = w.person("anna");
+    lfs.of(&anna);
+    anna.begin();
+    for n in 1..=5 {
+        anna.write(&format!("films/{n}.mkv"), film(n));
+    }
+    anna.run("cflk", &["lock", "films"]);
+    let mut lost: Vec<String> = lfs.kept.lock().unwrap().files.keys().cloned().collect();
+    assert_eq!(lost.len(), 5);
+    lost.truncate(3);
+    lfs.kept
+        .lock()
+        .unwrap()
+        .files
+        .retain(|oid, _| !lost.contains(oid));
+    anna.run("cflk", &["tidy", "films"]);
+    assert_eq!(lfs.kept.lock().unwrap().files.len(), 5);
+    let ben = w.person("ben");
+    lfs.of(&ben);
+    ben.run("cflk", &["open"]);
+    for n in 1..=5 {
+        let there = std::fs::read(ben.repo.join(format!("films/{n}.mkv"))).unwrap();
+        assert!(there == film(n), "{n}");
+    }
+}
+
+#[test]
 fn an_upload_the_forge_cleared_away_before_it_was_named_is_sent_again() {
     if !world::lfs_is_here() {
         return;

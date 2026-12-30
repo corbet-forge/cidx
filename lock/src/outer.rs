@@ -5,6 +5,7 @@ use crate::{
     git::{self, Repo},
     guard,
     keys::{key_name, KeyError, KeyServer},
+    lfs,
     memo::{Laying, Memo, Where},
     place::no_link_on,
     side_by_side,
@@ -691,7 +692,7 @@ impl Outer {
                 Ok(false) => {}
                 Err(_) => return Err(e.context(format!("{place} is not locked yet, and the forge does not say whether something of it has arrived; `cflk lock` again goes on from there"))),
             }
-            if unit.at.join("notes").exists() {
+            if lfs::some_arrived(&unit).unwrap_or(true) {
                 return Err(e.context(format!("{place} is not locked yet; what has been uploaded stays, `cflk lock` again goes on from there")));
             }
             if !hidden.is_empty() {

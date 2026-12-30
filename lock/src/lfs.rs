@@ -7,7 +7,7 @@ use crate::{
     git::{self, plain, Repo, SECRET},
     keys::KeyServer,
     seal, side_by_side,
-    store::{Head, Scratch},
+    store::{Head, Scratch, Store},
     unit::{names, os, shown, Unit},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -15,6 +15,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::File,
@@ -22,6 +23,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
 };
 
 pub fn hex(b: &[u8]) -> String {
@@ -178,31 +180,87 @@ struct Locked {
     note: String,
 }
 
-/// Locks one big file into the store. What is locked is hashed on the way: a copy that a bad disk or a full one has damaged would otherwise take the
+/// How `hand_over` goes about it.
+pub struct Way<'a> {
+    /// The notes of those that were sent, see `arrived`.
+    pub kept: PathBuf,
+    /// Locked ones lie in there until they are sent, and those that are fetched for it. Not by `git -c lfs.storage=…`: for a forge that is a folder on this computer
+    /// git-lfs starts a helper, and that would take the setting for the forge's own.
+    pub store: &'a Store,
+    /// They lie here as long as they are being locked.
+    pub aside: PathBuf,
+    /// A state at the forge that has all of them: from there comes what is not on this computer. Without one that is an error.
+    pub old: Option<(&'a str, &'a Head)>,
+}
+
+/// Where a big file can be had.
+struct Sources<'a> {
+    unit: &'a Unit,
+    lying: OnceLock<BTreeMap<String, Vec<PathBuf>>>,
+    /// The head of the old state, and its notes.
+    old: Option<(&'a Head, BTreeMap<String, String>)>,
+}
+
+impl Sources<'_> {
+    /// The copy that git-lfs keeps of what was added here. There is none of what was fetched, and `cflk tidy` clears them away.
+    fn copy(&self, oid: &str) -> PathBuf {
+        object_path(self.unit.git.dir.clone(), oid)
+    }
+
+    /// The files as they lie in the folder. Looked up once, when the first copy is missing or damaged: in an archive that takes a moment.
+    fn lying(&self, oid: &str) -> Result<&[PathBuf]> {
+        if self.lying.get().is_none() {
+            let (tree, mut all) = (self.unit.tree(), BTreeMap::<_, Vec<_>>::new());
+            for f in tracked(&self.unit.ask()?)? {
+                let at = tree.join(&f.name);
+                if !is_only_a_note(&tree, &f) && at.is_file() {
+                    all.entry(f.oid).or_default().push(at);
+                }
+            }
+            let _ = self.lying.set(all);
+        }
+        let all = self.lying.get().and_then(|all| all.get(oid));
+        Ok(all.map_or(&[], Vec::as_slice))
+    }
+
+    /// The locked forms of these at the forge: the names they were locked under, and the objects with the notes.
+    fn locked(&self, oids: &[&String]) -> Result<Vec<(String, String)>> {
+        let Some((head, notes)) = &self.old else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for oid in oids {
+            let name = note_name(head, oid)?;
+            out.extend(notes.get(&name).map(|id| (name.clone(), id.clone())));
+        }
+        Ok(out)
+    }
+}
+
+/// Locks one big file. What is locked is hashed on the way: a copy that a bad disk or a full one has damaged would otherwise take the
 /// place of the good file at the forge, and the next `cflk tidy` would clear the rest away.
 fn lock_one(
     unit: &Unit,
     keys: &dyn KeyServer,
     head: &Head,
     (oid, size, name): &(String, u64, String),
+    way: &Way,
+    sources: &Sources,
 ) -> Result<Locked> {
-    let scratch = Scratch::new(&unit.at)?;
+    let scratch = Scratch::new(&way.aside)?;
     let tmp = scratch.0.join("locked");
-    let mut damaged = false;
-    let mut from_here = |from: &Path| -> Result<Option<Locked>> {
-        let Ok(file) = File::open(from) else {
-            return Ok(None);
-        };
-        let mut from = Hashing::new(BufReader::with_capacity(1 << 20, file));
+    let damaged = Cell::new(false);
+    let lock = |from: &mut dyn Read| -> Result<Option<Locked>> {
+        let mut from = Hashing::new(from);
         let mut to = Hashing::new(BufWriter::with_capacity(1 << 20, File::create(&tmp)?));
         seal::seal(keys, &unit.id, name, &head.emergency, &mut from, &mut to)?;
         to.flush()?;
         if (from.n, from.oid()) != (*size, oid.clone()) {
-            damaged = true;
+            damaged.set(true);
             return Ok(None);
         }
         let (n, locked) = (to.n, to.oid());
-        let at = object_path(unit.store.repo.dir.clone(), &locked);
+        let at = object_path(way.store.repo.dir.clone(), &locked);
         std::fs::create_dir_all(at.parent().context("no folder")?)?;
         std::fs::rename(&tmp, &at)?;
         Ok(Some(Locked {
@@ -212,19 +270,43 @@ fn lock_one(
             name: name.clone(),
         }))
     };
+    let from_here = |from: &Path| match File::open(from) {
+        Ok(file) => lock(&mut BufReader::with_capacity(1 << 20, file)),
+        Err(_) => Ok(None),
+    };
     // git-lfs's own copy; and when that was cleared away or is damaged, the file as it lies in the folder
-    if let Some(done) = from_here(&object_path(unit.git.dir.clone(), oid))? {
+    if let Some(done) = from_here(&sources.copy(oid))? {
         return Ok(done);
     }
-    let tree = unit.tree();
-    for f in tracked(&unit.open()?)? {
-        if f.oid == *oid && !is_only_a_note(&tree, &f) {
-            if let Some(done) = from_here(&tree.join(f.name))? {
-                return Ok(done);
-            }
+    for from in sources.lying(oid)? {
+        if let Some(done) = from_here(from)? {
+            return Ok(done);
         }
     }
-    let why = if damaged {
+    // As it lies at the forge. It is opened and locked again piece by piece: whoever leaves big files out on this computer does not get one onto his disk by this.
+    let from_forge = |name: &str, id: &String| -> Result<Option<Locked>> {
+        let note = unit.store.repo.bytes(&["cat-file", "blob", id], None)?;
+        let (locked, _) = read_note(&note).context("the note of a big file cannot be read")?;
+        let locked = object_path(way.store.repo.dir.clone(), &locked);
+        if damaged.get() {
+            // only now it was seen that it is not the right one any more; all others were fetched before
+            fetch_locked(way.store, &[(name.into(), id.clone())])?;
+        }
+        let from = BufReader::with_capacity(1 << 20, File::open(&locked)?);
+        let done = seal::open(keys, &unit.id, name, from).and_then(|mut open| lock(&mut open));
+        std::fs::remove_file(&locked)?;
+        done
+    };
+    for (name, id) in sources.locked(&[oid])? {
+        let done = from_forge(&name, &id).with_context(|| {
+            let (place, name) = (&unit.place, called(unit, oid).unwrap_or_default());
+            format!("{place}: {name}, a big file of {size} bytes, does not come from the forge, and there is no good one on this computer")
+        });
+        if let Some(done) = done? {
+            return Ok(done);
+        }
+    }
+    let why = if damaged.get() {
         "is damaged on this computer"
     } else {
         "is not on this computer"
@@ -352,54 +434,165 @@ pub fn send(
             there.remove(&name);
         }
     }
-    // Uploads of an earlier push that did not come to its end. An archive takes hours over a home line; what has arrived is not sent again.
-    let kept = unit.at.join("notes");
-    let mut notes = BTreeMap::new();
-    if kept.exists() {
-        let mut asked = Vec::new();
-        for oid in files.keys() {
-            let name = note_name(head, oid)?;
-            if there.contains_key(&name) {
-                continue;
-            }
-            let text =
-                std::fs::read_to_string(kept.join(name.replace('/', "-"))).unwrap_or_default();
-            if read_note(text.as_bytes()).is_some() {
-                let id = unit
-                    .store
-                    .repo
-                    .out_in(&["hash-object", "-w", "--stdin"], text.as_bytes())?;
-                asked.push((name.clone(), id));
-                notes.insert(name, text);
-            }
-        }
-        // a forge may clear away files that nobody names
-        for name in lacking(unit, &asked)? {
-            notes.remove(&name);
+    let mut left = files.clone();
+    for oid in files.keys() {
+        if there.contains_key(&note_name(head, oid)?) {
+            left.remove(oid);
         }
     }
-    let mut wanted = Vec::new();
+    let way = Way {
+        kept: unit.at.join("notes"),
+        store: &unit.store,
+        aside: unit.at.clone(),
+        old: None,
+    };
+    let mut notes = arrived(unit, head, &left, &way.kept)?;
+    let wanted = lacking_in(head, &left, &notes)?;
+    notes.extend(hand_over(unit, keys, head, wanted, &way)?);
+    Ok(notes)
+}
+
+/// Those of these big files that an earlier push has sent which did not come to its end: their notes. An archive takes hours over a home line; what has arrived is not
+/// sent again.
+pub fn arrived(
+    unit: &Unit,
+    head: &Head,
+    files: &BTreeMap<String, u64>,
+    kept: &Path,
+) -> Result<BTreeMap<String, String>> {
+    let mut notes = BTreeMap::new();
+    if !kept.exists() {
+        return Ok(notes);
+    }
+    for oid in files.keys() {
+        let name = note_name(head, oid)?;
+        if let Some(text) = noted(&kept.join(as_file(&name))) {
+            notes.insert(name, text);
+        }
+    }
+    // the line may have broken before it was there, and a forge may clear away files that nobody names
+    for name in lacking(unit, &as_objects(unit, kept, notes.keys())?)? {
+        notes.remove(&name);
+    }
+    Ok(notes)
+}
+
+/// Whether the forge has any big file of a push that did not come to its end.
+pub fn some_arrived(unit: &Unit) -> Result<bool> {
+    let kept = unit.at.join("notes");
+    if !kept.exists() {
+        return Ok(false);
+    }
+    let all = std::fs::read_dir(&kept)?.collect::<std::io::Result<Vec<_>>>()?;
+    let all = all.iter().filter(|e| noted(&e.path()).is_some());
+    let all: Vec<String> = all
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    let asked = as_objects(unit, &kept, &all)?;
+    Ok(lacking(unit, &asked)?.len() < asked.len())
+}
+
+/// The note in this file, unless a power cut has left only a part of it.
+fn noted(file: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    read_note(text.as_bytes()).is_some().then_some(text)
+}
+
+/// The file for a note: all of them lie in one folder.
+fn as_file(name: &str) -> String {
+    name.replace('/', "-")
+}
+
+/// Puts these notes into the store and gives the names with the objects, as `lacking` wants them. One git for all: an archive has tens of thousands.
+fn as_objects<'a>(
+    unit: &Unit,
+    kept: &Path,
+    names: impl IntoIterator<Item = &'a String>,
+) -> Result<Vec<(String, String)>> {
+    let names: Vec<&String> = names.into_iter().collect();
+    let files: String = names.iter().map(|n| as_file(n) + "\n").collect();
+    let write = ["hash-object", "-w", "--no-filters", "--stdin-paths"];
+    let ids = unit.store.repo.on(kept).out_in(&write, files.as_bytes())?;
+    let ids: Vec<&str> = ids.lines().collect();
+    ensure!(ids.len() == names.len(), "git hash-object");
+    let both = names.into_iter().zip(ids);
+    Ok(both.map(|(n, id)| (n.clone(), id.into())).collect())
+}
+
+/// Notes down what a big file is called at the forge.
+pub fn note_down(kept: &Path, name: &str, note: &str) -> Result<()> {
+    std::fs::create_dir_all(kept)?;
+    Ok(std::fs::write(kept.join(as_file(name)), note)?)
+}
+
+/// A big file, its size and the name for its note.
+type Wanted = (String, u64, String);
+
+/// The big files for which there is no note yet.
+pub fn lacking_in(
+    head: &Head,
+    files: &BTreeMap<String, u64>,
+    notes: &BTreeMap<String, String>,
+) -> Result<Vec<Wanted>> {
+    let mut out = Vec::new();
     for (oid, size) in files {
         let name = note_name(head, oid)?;
-        if !there.contains_key(&name) && !notes.contains_key(&name) {
-            wanted.push((oid.clone(), *size, name));
+        if !notes.contains_key(&name) {
+            out.push((oid.clone(), *size, name));
         }
     }
+    Ok(out)
+}
+
+/// Locks these big files and hands them to the forge. Gives their notes.
+pub fn hand_over(
+    unit: &Unit,
+    keys: &dyn KeyServer,
+    head: &Head,
+    wanted: Vec<Wanted>,
+    way: &Way,
+) -> Result<BTreeMap<String, String>> {
+    let old = way
+        .old
+        .map(|(commit, head)| Ok::<_, anyhow::Error>((head, notes_in(unit, commit)?)));
+    let sources = Sources {
+        unit,
+        lying: OnceLock::new(),
+        old: old.transpose()?,
+    };
+    let mut notes = BTreeMap::new();
     // in groups, so that a long list does not lie on the disk a second time as a whole
     for group in portions(wanted, 100, |(_, size, _)| *size) {
+        let mut far = Vec::new();
+        for (oid, ..) in &group {
+            if !sources.copy(oid).exists() && sources.lying(oid)?.is_empty() {
+                far.push(oid);
+            }
+        }
+        let far = sources.locked(&far)?;
+        if !far.is_empty() {
+            // one that is missing after this is named by `lock_one`
+            if let Err(e) = fetch_locked(way.store, &far) {
+                eprintln!("cflk: not every big file could be fetched: {e:#}");
+            }
+        }
         let (mut ready, mut bad) = (Vec::new(), None);
-        for l in side_by_side(&group, |f| lock_one(unit, keys, head, f)) {
+        for l in side_by_side(&group, |f| lock_one(unit, keys, head, f, way, &sources)) {
             match l {
                 Ok(l) => ready.push(l),
                 Err(e) => bad = Some(e),
             }
         }
+        // Noted down before they are sent, and `arrived` asks the forge which of these it has. The other way round all of the group would be sent again after a death.
+        for l in ready.iter().filter(|_| bad.is_none()) {
+            note_down(&way.kept, &l.name, &l.note)?;
+        }
         let sent = match bad {
             Some(e) => Err(e),
             None => {
-                let mut args = vec!["lfs", "push", "--object-id", unit.store.remote()?];
+                let mut args = vec!["lfs", "push", "--object-id", way.store.remote()?];
                 args.extend(ready.iter().map(|l| l.oid.as_str()));
-                let sent = unit.store.repo.run(&args);
+                let sent = way.store.repo.run(&args);
                 sent.context("the forge did not take a big file")
             }
         };
@@ -407,13 +600,19 @@ pub fn send(
             let _ = std::fs::remove_file(&l.at);
         }
         sent?;
-        std::fs::create_dir_all(&kept)?;
-        for l in ready {
-            std::fs::write(kept.join(l.name.replace('/', "-")), &l.note)?;
-            notes.insert(l.name, l.note);
-        }
+        notes.extend(ready.into_iter().map(|l| (l.name, l.note)));
     }
     Ok(notes)
+}
+
+/// Fetches the locked forms of big files, as they lie at the forge, into this store.
+fn fetch_locked(store: &Store, notes: &[(String, String)]) -> Result<()> {
+    with_notes(store, notes, |c| {
+        // only these, also where git-lfs is set to bring whatever is new anywhere
+        let only = ["-c", "lfs.fetchrecentalways=false"];
+        let fetch = ["lfs", "fetch", "-I", "", "-X", "", store.remote()?, c];
+        store.repo.run(&[&only[..], &fetch].concat())
+    })
 }
 
 /// Cuts a list into groups of at most `most` pieces and about a gigabyte. The sizes stand in notes that somebody else has written, so any number may come.
@@ -604,18 +803,16 @@ fn notes_in(unit: &Unit, commit: &str) -> Result<BTreeMap<String, String>> {
 
 /// A commit in the store that holds only these notes, for git-lfs, which works by commits; with a reference, without one it does nothing.
 fn with_notes<T>(
-    unit: &Unit,
+    store: &Store,
     notes: &[(String, String)],
     f: impl FnOnce(&str) -> Result<T>,
 ) -> Result<T> {
-    let r = &unit.store.repo;
+    let r = &store.repo;
     let list = notes.iter().enumerate();
     let list: String = list
         .map(|(k, (_, id))| format!("100644 blob {id}\t{k}\n"))
         .collect();
-    let commit = unit
-        .store
-        .commit(&r.out_in(&["mktree"], list.as_bytes())?)?;
+    let commit = store.commit(&r.out_in(&["mktree"], list.as_bytes())?)?;
     let name = format!("refs/ask/{}", crate::store::random_hex(8));
     r.out(&["update-ref", &name, &commit])?;
     let done = f(&commit);
@@ -623,19 +820,17 @@ fn with_notes<T>(
     done
 }
 
-/// Which of these locked big files (name and Git object of the note) the forge does not have. Asked for a commit whose big files are not on this
-/// computer, `git lfs push` sends nothing and names those that the forge lacks.
+/// Which of these locked big files (name and Git object of the note) the forge does not have.
 fn lacking(unit: &Unit, notes: &[(String, String)]) -> Result<BTreeSet<String>> {
+    let mut gone = BTreeSet::new();
     if notes.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(gone);
     }
-    let (r, remote) = (&unit.store.repo, unit.store.remote()?);
-    let url = address(unit)?;
-    if let Some(dir) = on_this_disk(&url)? {
+    if let Some(dir) = on_this_disk(&address(unit)?)? {
         // git-lfs does not ask there, it copies
-        let mut gone = BTreeSet::new();
         for (name, id) in notes {
-            let note = r.bytes(&["cat-file", "blob", id], None)?;
+            let note = ["cat-file", "blob", id];
+            let note = unit.store.repo.bytes(&note, None)?;
             let (locked, size) =
                 read_note(&note).context("the note of a big file cannot be read")?;
             // cut short or damaged counts as lost; a real forge compares the size too, and checked the content when it came in
@@ -645,33 +840,47 @@ fn lacking(unit: &Unit, notes: &[(String, String)]) -> Result<BTreeSet<String>> 
         }
         return Ok(gone);
     }
-    with_notes(unit, notes, |commit| {
-        let o = r
-            .cmd([
-                "-c",
-                "lfs.allowincompletepush=false",
-                "lfs",
-                "push",
-                remote,
-                commit,
-            ])
-            .env("LC_ALL", "C")
-            .output()?;
+    // Git-lfs asks for a hundred at a time, and of each hundred it names only the first one that is missing. So the rest is asked for again, one by one, until nothing
+    // more is missing: whoever took a missing one for a good one would clear away the last copy of it.
+    let mut left = notes.to_vec();
+    for at_a_time in std::iter::once("100").chain(std::iter::repeat("1")) {
+        let named = named_as_lacking(unit, &left, at_a_time)?;
+        if named.is_empty() {
+            break;
+        }
+        left.retain(|(name, _)| !named.contains(name));
+        gone.extend(named);
+        if left.is_empty() {
+            break;
+        }
+    }
+    Ok(gone)
+}
+
+/// Some that the forge lacks; none when it has all of them. Asked for a commit whose big files are not on this computer, `git lfs push` sends nothing and fails with
+/// the name of such a one.
+fn named_as_lacking(
+    unit: &Unit,
+    notes: &[(String, String)],
+    at_a_time: &str,
+) -> Result<BTreeSet<String>> {
+    let (r, remote) = (&unit.store.repo, unit.store.remote()?);
+    with_notes(&unit.store, notes, |commit| {
+        let few = format!("lfs.transfer.batchSize={at_a_time}");
+        let all = ["-c", "lfs.allowincompletepush=false", "-c", &few];
+        let mut c = r.cmd(all);
+        let o = c.args(["lfs", "push", remote, commit]);
+        let o = o.env("LC_ALL", "C").output()?;
         if o.status.success() {
             return Ok(BTreeSet::new());
         }
-        let gone: BTreeSet<String> = String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .filter_map(|l| {
-                l.trim()
-                    .strip_prefix("(missing) ")?
-                    .split(' ')
-                    .next()?
-                    .parse()
-                    .ok()
-            })
-            .filter_map(|k: usize| Some(notes.get(k)?.0.clone()))
-            .collect();
+        let said = String::from_utf8_lossy(&o.stdout);
+        // "  (missing) <name> (<hash>)", and the names are the numbers that `with_notes` gave them
+        let which = |l: &str| {
+            let name = l.trim().strip_prefix("(missing) ")?.split(' ').next()?;
+            Some(notes.get(name.parse::<usize>().ok()?)?.0.clone())
+        };
+        let gone: BTreeSet<String> = said.lines().filter_map(which).collect();
         ensure!(
             !gone.is_empty(),
             "the forge does not say which big files it has: {}",
@@ -907,14 +1116,9 @@ pub fn bring(unit: &Unit, keys: &dyn KeyServer, files: &[Tracked]) -> Result<()>
         }
         list.push((oid, name, note, copied, places));
     }
-    let (r, remote) = (&unit.store.repo, unit.store.remote()?);
+    let r = &unit.store.repo;
     if !notes.is_empty() {
-        if let Err(e) = with_notes(unit, &notes, |c| {
-            // only these, also where git-lfs is set to bring whatever is new anywhere
-            let only = ["-c", "lfs.fetchrecentalways=false"];
-            let fetch = ["lfs", "fetch", "-I", "", "-X", "", remote, c];
-            r.run(&[&only[..], &fetch].concat())
-        }) {
+        if let Err(e) = fetch_locked(&unit.store, &notes) {
             eprintln!("cflk: not every big file could be fetched: {e:#}");
         }
     }
