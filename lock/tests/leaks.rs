@@ -3,7 +3,7 @@
 mod world;
 use serde_json::json;
 use std::{fs, path::Path};
-use world::{files, holds, lfs_is_here, Person, World};
+use world::{files, holds, lfs_is_here, script, Person, World};
 
 const SECRET: &str = "salary of Anna is 4711 per month";
 
@@ -376,9 +376,7 @@ fn what_opens_the_folders_is_not_handed_on() {
     let hooks = w.dir.path().join("hooks");
     fs::create_dir(&hooks).unwrap();
     let hook = hooks.join("reference-transaction");
-    fs::write(&hook, format!("#!/bin/sh\nenv >> '{}'\n", seen.display())).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    script(&hook, &format!("#!/bin/sh\nenv >> '{}'\n", seen.display()));
     anna.run(
         "git",
         &[
@@ -906,7 +904,9 @@ fn a_guard_that_somebody_has_set_up_himself_stays() {
     let now = fs::read_to_string(&at).unwrap();
     assert!(now.starts_with(&text), "{now}");
     assert_eq!(now.matches("[hook \"cflk-commit\"]").count(), 1, "{now}");
-    assert_eq!(now.matches("[hook \"cflk-push\"]").count(), 1, "{now}");
+    // here, or for the whole computer
+    let push = anna.run("git", &["config", "--get-all", "hook.cflk-push.event"]);
+    assert_eq!(push, "pre-push\n", "{now}");
     let command = anna.run("git", &["config", "hook.cflk-commit.command"]);
     assert_eq!(command, "MINE=1 cflk hook pre-commit\n");
     fs::copy(anna.repo.join("law/pay.txt"), anna.repo.join("copy.txt")).unwrap();

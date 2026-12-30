@@ -176,6 +176,34 @@ fn a_push_from_one_in_which_nothing_was_ever_opened() {
     assert_eq!(ben.read("med/c.txt"), "something new\n");
 }
 
+/// Somebody else has given the folder another name. While a push asks the forge here, somebody says `cflk open` in the other working copy, the only one it is open in: from then on
+/// it lies at its new place there, and that one has to stay free too.
+#[test]
+fn it_moves_in_the_other_one_in_the_middle_of_a_push() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    anna.write("law/a.txt", "one\n");
+    anna.run("cflk", &["lock", "law"]);
+    let ben = w.person("ben");
+    let there = second(&ben, "second");
+    there.run("cflk", &["open"]);
+    anna.run("cflk", &["move", "law", "rights"]);
+    ben.write("rights/mine.txt", "words of mine\n");
+    ben.run("git", &["add", "rights"]);
+    ben.run("git", &["commit", "-qm", "rights of my own"]);
+    let done = ben.home.join("done");
+    let (done, way) = (done.to_str().unwrap(), there.repo.to_str().unwrap());
+    let answers = format!(
+        "f() {{ if [ ! -e {done} ]; then touch {done}; (unset $(git rev-parse --local-env-vars); cd {way} && cflk open) >&2; fi; git-upload-pack \"$1\"; }}; f"
+    );
+    ben.run("git", &["config", "remote.origin.uploadpack", &answers]);
+    let no = ben.fails("git", &["push", "-q", "origin", "HEAD:refs/heads/mine"]);
+    assert_eq!(there.read("rights/a.txt"), "one\n", "{no}");
+    let why = "rights/mine.txt lies in rights, which somebody else has locked";
+    assert!(no.contains(why), "{no}");
+}
+
 #[test]
 fn the_guard_knows_what_is_open_in_the_others() {
     let w = World::new();

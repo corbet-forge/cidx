@@ -51,7 +51,7 @@ Whoever copies the blocks today must not be able to open them in twenty years. T
 | `BAO_CACERT` | `cflk.ca` | certificate of the key server when the system does not know it |
 | `BAO_NAMESPACE` | `cflk.namespace` | the namespace in the key server, if the keys lie in one |
 | `CFLK_MOUNT` | `cflk.mount` | the name of the `transit` engine, if it is another |
-| | `cflk.remote` | in the settings of the repository: which remote is the forge, when there are several and none is called `origin` |
+| | `cflk.remote` | in the settings of the repository: which remote is the forge, when there are several and none is called `origin`, or `origin` is your fork |
 | | `cflk.player` | the command that `cflk play` starts, else mpv, vlc or the browser, whichever is there |
 | | `cflk.emergency` | public emergency key (`age1pq…`, from `age-keygen -pq`), one line for each; without one nothing is locked |
 
@@ -75,14 +75,23 @@ Whoever means it switches it off for this one command: `git -c hook.cflk-commit.
 
 Before each `git push` it asks the forge what that has, and for the newest state of everything locked: somebody may have locked another folder since, given one another place, or taken older versions out of the history, and `git pull origin main` says nothing about that. That is one question, about half a second. No answer, no way to read the newest state (the key server does not answer, your login there has run out, or the right was taken away), a locked folder that the forge has lost: then nothing goes out. `cflk save` does not need that question.
 
+**For a whole computer.** These hooks stand in the settings of the clones in which something locked was opened. Whoever has just cloned a repository has none, and does not see either that something in it is locked: there is no such folder, and what is written at its place would go out openly. With these two settings the guard looks at every push on the computer:
+
+```sh
+git config --global hook.cflk-push.event pre-push
+git config --global hook.cflk-push.command 'cflk hook pre-push'
+```
+
+It asks the forge only where the clone has heard of something locked (`git clone` and `git fetch` bring that). A clone that gets only some of the branches never would, as after `git clone --depth 1` or `--single-branch`, so there it asks at each push whether there is something (about half a second). Anywhere else it takes about two hundredths of a second and leaves nothing behind. With a fork the forge has another name than `origin`: the one that something locked was fetched from counts, or the one that you name with `git config cflk.remote <name>`. In a clone in which nothing is open it goes by the place and by the old history; the content of what is locked it does not have there to compare. Programs that push without the `PATH` of your terminal need the whole path of `cflk` in the second line: git refuses a push when a hook cannot be started.
+
 It is there against accidents, not against a person who wants to, and it has limits:
 
 - A changed copy of a file from a locked folder is an ordinary new file. And the other way round: what is short may be the same by chance, as two links to a file of the same name; that is refused too.
 - Only git itself asks, from 2.54 on. A program with a git of its own (some editors have one) may not.
 - `git stash -u` and `git stash -a` do not ask either. What they take lies openly in the repository on this computer until the stash is dropped, and `-a` takes single locked files too, as it takes all ignored ones.
-- What the other side has already may go there again.
-- It looks only in a clone in which something locked is open. In any other one nothing holds back an old history. And whoever has no right to a folder is not told what lies in it, so not held back either.
-- A refused push also ends the `git push` that it belongs to, because git would go on to git-lfs, and that would send the big files all the same. This works on Linux only.
+- What the other side has already may go there again, only not at the place of something locked.
+- Without the setting for the whole computer it looks only in a clone in which something locked is open, or was. In any other one nothing holds back an old history, or a new file at the place of something locked. With it, a clone still knows nothing of a repository that it has never fetched from. And whoever has no right to a folder is not told what lies in it, so not held back either. The key server says the same to somebody whose login has run out: where nothing is open yet, nobody can tell the two apart.
+- A refused push also ends the `git push` that it belongs to (the shell says `Terminated`, or the exit code is 143), because git would go on to git-lfs, and that would send the big files all the same. This works on Linux only.
 
 ## The emergency key
 

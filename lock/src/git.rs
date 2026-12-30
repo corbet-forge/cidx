@@ -1,6 +1,9 @@
 //! Running git in one certain repository, whatever repository the caller itself was started in.
 
-use crate::place::{beside, mark};
+use crate::{
+    place::{beside, mark},
+    unit::split,
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -350,6 +353,30 @@ impl Repo {
                 String::from_utf8_lossy(&o.stderr).trim()
             ),
         }
+    }
+
+    /// The names of what these commits (one in each line) have changed at these places, each compared with the one before it. The first one of all has nothing before it, so all of
+    /// it is new. `how`: which changes count, and what is done with a commit that joins others.
+    pub fn brought(&self, commits: &str, how: &[&str], places: &[&str]) -> Result<Vec<String>> {
+        if commits.is_empty() {
+            return Ok(vec![]);
+        }
+        let ask = [
+            "diff-tree",
+            "--stdin",
+            "--root",
+            "-r",
+            "-z",
+            "--name-only",
+            "--no-commit-id",
+            "--no-renames",
+        ];
+        // without an end of line the last commit is left out
+        let said = self.bytes(
+            &[&ask[..], how, &["--"], places].concat(),
+            Some(format!("{commits}\n").as_bytes()),
+        )?;
+        Ok(split(&said))
     }
 
     /// Which of these objects it has: kind and size.

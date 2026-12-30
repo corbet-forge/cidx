@@ -9,10 +9,9 @@ mod world;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    os::unix::fs::PermissionsExt,
     path::Path,
 };
-use world::{files, holds, Dice, Person, World, ODD};
+use world::{files, holds, script, Dice, Person, World, ODD};
 
 /// The files in a folder are called f0.txt, f1.txt and so on, and one as nobody should call a file.
 fn called(n: usize) -> String {
@@ -139,8 +138,7 @@ impl Storm<'_> {
                 "#!/bin/sh\necho x >> '{0}/n'\n[ $(wc -l < '{0}/n') -ge {n} ] && mkdir '{0}/done' 2>/dev/null && {{ {end}; }}\nexec {git} \"$@\"\n",
                 dir.display(),
             );
-            fs::write(dir.join("git"), text).unwrap();
-            fs::set_permissions(dir.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+            script(&dir.join("git"), &text);
             let path = c.get_envs().find(|(k, _)| *k == "PATH").unwrap().1.unwrap();
             let path = format!("{}:{}", dir.display(), path.to_str().unwrap());
             c.env("PATH", path);

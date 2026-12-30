@@ -3,7 +3,7 @@
 
 mod world;
 use serde_json::json;
-use world::{Person, World};
+use world::{Person, World, ALL_THE_SAME};
 
 /// A commit made by hand from tree lines, as no honest program would make it, on the open branch of a folder.
 fn forge_commit(p: &Person, folder: &str, tree: &str) {
@@ -193,16 +193,10 @@ fn a_single_file_brings_nothing_else_along() {
         .join(mallory.id("a/list.txt"))
         .join("git");
     mallory.remembers("a/list.txt", "file", json!(false));
+    let told = ["--git-dir", git.to_str().unwrap()];
     mallory.run(
         "git",
-        &[
-            "--git-dir",
-            git.to_str().unwrap(),
-            "push",
-            "-q",
-            "origin",
-            "main",
-        ],
+        &[&told[..], &ALL_THE_SAME, &["origin", "main"]].concat(),
     );
     let new = w.person("new");
     for p in [&me, &new] {
@@ -382,7 +376,10 @@ fn a_file_that_came_back_into_the_repository_around_it_is_not_saved_as_mine() {
     carl.write("law/a.txt", "carl's old copy\n");
     carl.run("git", &["add", "law"]);
     carl.run("git", &["commit", "-qm", "my version"]);
-    carl.run("git", &["push", "-q", "origin", "HEAD:main"]);
+    carl.run(
+        "git",
+        &[&ALL_THE_SAME[..], &["origin", "HEAD:main"]].concat(),
+    );
     // git sees for itself that a file lies there
     ben.fails("git", &["pull", "-q", "origin", "main"]);
     assert_eq!(ben.read("law/a.txt"), "one\n");

@@ -546,8 +546,12 @@ fn an_ordinary_folder_again() {
     std::os::unix::fs::symlink(world::program("git").unwrap(), only.join("git")).unwrap();
     bare.more = vec![("PATH".into(), format!("{}:/usr/bin:/bin", only.display()))];
     bare.fails("git", &["commit", "-qm", "x"]);
-    for h in ["hook.cflk-commit", "hook.cflk-push"] {
-        bare.run("git", &["config", "--remove-section", h]);
+    let own = fs::read_to_string(anna.repo.join(".git/config")).unwrap();
+    for h in ["cflk-commit", "cflk-push"] {
+        // the second one does not stand here when it is set for the whole computer
+        if own.contains(&format!("[hook \"{h}\"]")) {
+            bare.run("git", &["config", "--remove-section", &format!("hook.{h}")]);
+        }
     }
     bare.run("git", &["commit", "-qm", "x"]);
 }

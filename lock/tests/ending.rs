@@ -385,7 +385,7 @@ fn what_was_unlocked_in_one_working_copy_is_free_there() {
     let main = anna.run("git", &["branch", "--show-current"]);
     // the two share the ignore list, so git sees the files here and would not write over them
     let said = there.fails("git", &["merge", "-q", main.trim()]);
-    assert!(said.contains("would be overwritten"), "{said}");
+    assert!(said.contains("\tlaw/"), "{said}");
     let said = there.run("cflk", &["open"]);
     assert!(said.contains("its files come with the next"), "{said}");
     assert!(!there.has("law/a.txt") && there.has("law/court/b.txt"));
@@ -400,7 +400,8 @@ fn what_was_unlocked_in_one_working_copy_is_free_there() {
         assert!(anna.fails("git", &remove).contains("cflk save"));
         there.run("cflk", &["unlock", what]);
     }
-    assert!(anna.fails("git", &remove).contains("contains modified"));
+    // git has a reason of its own: nobody has committed that yet
+    assert!(!anna.fails("git", &remove).contains("cflk save"));
     there.run("git", &["commit", "-qm", "all open"]);
     anna.run("git", &remove);
     let left = anna.repo.join(".git/cflk/worktrees/second");
@@ -517,6 +518,104 @@ fn another_working_copy_waits_for_the_ordinary_one_too() {
     assert!(!there.has("law/a.txt"));
     there.run("git", &["merge", "-q", "--ff-only", main.trim()]);
     assert_eq!(there.read("law/a.txt"), "one\n");
+}
+
+/// A branch from before the locking lies at the forge, and in it somebody has changed something in the folder. It was never joined, and it brings no ordinary folder back: going by
+/// that one the files here would leave long before the others come.
+#[test]
+fn an_old_branch_brings_nothing_back() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    let commit = |name: &str, text: &str| {
+        anna.write(name, text);
+        anna.run("git", &["add", "-A"]);
+        anna.run("git", &["commit", "-qm", text.trim()]);
+        anna.run("git", &["push", "-q", "origin", "HEAD"]);
+    };
+    commit("law/a.txt", "one\n");
+    anna.run("git", &["switch", "-qc", "draft"]);
+    commit("law/a.txt", "a draft\n");
+    anna.run("git", &["switch", "-q", "main"]);
+    anna.run("cflk", &["lock", "law"]);
+    commit("README.md", "law is locked\n");
+    let ben = w.person("ben");
+    ben.run("cflk", &["open"]);
+    // it follows none at the forge, so all of them count
+    ben.run("git", &["switch", "-q", "--no-track", "-c", "own"]);
+    anna.run("cflk", &["unlock", "law"]);
+    let said = ben.run("cflk", &["open"]);
+    assert!(said.contains("as soon as the ordinary one"), "{said}");
+    assert!(ben.has("law/a.txt") && ben.has("law/.git"));
+    send(&anna);
+    // It was fetched, and now that does not go: nobody knows whether it still holds. He hears why, or he would pull next, and git refuses that for the files that still lie here.
+    ben.run("git", &["fetch", "-q"]);
+    let left = ben.repo.join(".git/refs/remotes/origin/main.lock"); // as a killed `git fetch` leaves it
+    std::fs::write(&left, "").unwrap();
+    commit("more.txt", "more\n"); // or that lock is in nobody's way
+    let said = ben.fails("cflk", &["open"]);
+    assert!(
+        said.contains("law: somebody has unlocked it, but") && said.contains("main.lock"),
+        "{said}"
+    );
+    assert!(ben.has("law/a.txt") && ben.has("law/.git"));
+    std::fs::remove_file(left).unwrap();
+    let said = ben.run("cflk", &["open"]);
+    assert!(said.contains("its files come with the next"), "{said}");
+    ben.run("git", &["merge", "-q", "--ff-only", "origin/main"]);
+    assert_eq!(ben.read("law/a.txt"), "one\n");
+}
+
+/// It was unlocked and locked anew on a branch of its own, and that one was joined afterwards. The branch it came into never had an ordinary one.
+#[test]
+fn it_came_and_went_on_a_branch_of_its_own() {
+    let w = World::new();
+    let (anna, ben) = world(&w);
+    let first = anna.id("law");
+    let main = anna.run("git", &["branch", "--show-current"]);
+    let main = main.trim();
+    anna.run("git", &["push", "-q", "origin", "HEAD"]);
+    ben.run("git", &["pull", "-q"]);
+    anna.run("git", &["switch", "-qc", "side"]);
+    anna.run("cflk", &["unlock", "law"]);
+    send(&anna);
+    // his own branch has nothing of that
+    ben.run("cflk", &["open"]);
+    assert!(ben.has("law/a.txt") && ben.has("law/.git"));
+    anna.run("cflk", &["lock", "law"]);
+    send(&anna);
+    anna.run("git", &["switch", "-q", main]);
+    anna.run("git", &["merge", "-q", "--no-ff", "-m", "both", "side"]);
+    anna.run("git", &["push", "-q", "origin", "HEAD"]);
+    let said = ben.run("cflk", &["open"]);
+    assert!(said.contains("law is an ordinary one again"), "{said}");
+    assert!(ben.id("law") == anna.id("law") && ben.id("law") != first);
+    assert_eq!(ben.read("law/a.txt"), "one\n");
+}
+
+/// Somebody unlocks it while he joins two branches, and commits both at once: neither of the two had it before.
+#[test]
+fn a_commit_that_joins_two_brings_it() {
+    let w = World::new();
+    let (anna, ben) = world(&w);
+    let main = anna.run("git", &["branch", "--show-current"]);
+    let main = main.trim();
+    anna.run("git", &["push", "-q", "origin", "HEAD"]);
+    ben.run("git", &["pull", "-q"]);
+    anna.run("git", &["switch", "-qc", "side"]);
+    for (branch, name) in [("side", "side.txt"), (main, "main.txt")] {
+        anna.run("git", &["switch", "-q", branch]);
+        anna.write(name, name);
+        anna.run("git", &["add", name]);
+        anna.run("git", &["commit", "-qm", name]);
+    }
+    anna.run("git", &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    anna.run("cflk", &["unlock", "law"]);
+    send(&anna);
+    let said = ben.run("cflk", &["open"]);
+    assert!(said.contains("law is an ordinary one again"), "{said}");
+    ben.run("git", &["pull", "-q"]);
+    assert_eq!(ben.read("law/a.txt"), "one\n");
 }
 
 /// Somebody works with a copy of the repository somewhere else (a fork), and his branch follows that one. Only the forge itself counts: what lies in the fork may be gone tomorrow.

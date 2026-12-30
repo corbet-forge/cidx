@@ -1,7 +1,7 @@
 //! Renaming: the folder goes along on every computer, with everything in it, and nothing of it is seen by the repository around it.
 
 mod world;
-use world::{Person, World};
+use world::{script, Person, World};
 
 /// The repository around it sees neither the old nor the new place.
 fn quiet(p: &Person) {
@@ -265,9 +265,7 @@ fn killed_at_every_sixth(first: usize) {
         let count = dir.join("n");
         std::fs::write(&count, "").unwrap();
         let text = format!("#!/bin/sh\necho x >> '{0}'\n[ $(wc -l < '{0}') -eq {n} ] && {{ kill -9 $PPID; exit 9; }}\nexec {1} \"$@\"\n", count.display(), git.display());
-        std::fs::write(dir.join("git"), text).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        script(&dir.join("git"), &text);
         let to = format!("place{n}");
         let mut c = anna.command("cflk", &["move", &at, &to]);
         let path = c

@@ -150,9 +150,21 @@ fn run(args: &[String]) -> Result<()> {
             let keys = keys::from_environment()?;
             let (opened, closed) = outer.open(keys.as_ref())?;
             let here = outer.units()?.len();
-            println!(
-                "{opened} newly opened, {here} open here, {closed} stay locked (no right to them)"
-            );
+            // the key server says the same to both
+            let why = match closed {
+                0 => "",
+                _ => " (no right to them, or your login at the key server has run out)",
+            };
+            println!("{opened} newly opened, {here} open here, {closed} stay locked{why}");
+            // whoever works with a fork was sent here by the guard, and `origin` has nothing for him
+            if opened + here + closed == 0 {
+                let remotes = outer.store.remotes()?;
+                for other in outer.store.heard_of(&remotes)? {
+                    if other != outer.store.remote()? {
+                        println!("{other} has something locked. When that is the forge here: `git config cflk.remote {}`, and once more", cflk::older::word(&other));
+                    }
+                }
+            }
         }
         "save" => save(&here, rest)?,
         "status" => {
@@ -276,12 +288,16 @@ fn run(args: &[String]) -> Result<()> {
         // git calls this, see guard.rs
         "hook" => {
             let event = rest.first().map(String::as_str);
-            let done = ready(&here).and_then(|outer| match (event, rest.get(1)) {
-                (Some("pre-commit"), _) => guard::commit(&outer),
-                (Some("pre-push"), Some(remote)) => {
-                    guard::push(&outer, remote, rest.get(2).unwrap_or(remote))
+            let done = Outer::of_hook(&here).and_then(|outer| {
+                let Some(outer) = outer else { return Ok(()) };
+                outer.settle()?;
+                match (event, rest.get(1)) {
+                    (Some("pre-commit"), _) => guard::commit(&outer),
+                    (Some("pre-push"), Some(remote)) => {
+                        guard::push(&outer, remote, rest.get(2).unwrap_or(remote))
+                    }
+                    _ => bail!("only git calls this"),
                 }
-                _ => bail!("only git calls this"),
             });
             if let (Err(e), Some("pre-push")) = (&done, event) {
                 eprintln!("cflk: {e:#}");

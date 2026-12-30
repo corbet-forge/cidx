@@ -7,7 +7,7 @@ use crate::{
     lfs,
     place::on_disk,
     seal,
-    store::{beside, check, is_reference, random_hex, Block, Head, Parts, Scratch, PART},
+    store::{beside, check, is_reference, random_hex, Block, Head, Older, Parts, Scratch, PART},
     unit::{split, Unit},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -280,10 +280,15 @@ impl Unit {
                 // unless it was renamed once more meanwhile
                 m.renamed &= m.at.differs(&head.at, true);
                 m.older = m.older.take().filter(|o| *o != head.older);
-            } else if head.at.differs(&m.head.at, around) {
-                // Somebody gave it another place, and whoever is first at the forge is right: a name given here in the same moment is dropped.
-                m.renamed = false;
-                m.wanted = (m.at != head.at).then(|| head.at.clone());
+            } else {
+                if head.at.differs(&m.head.at, around) {
+                    // Somebody gave it another place, and whoever is first at the forge is right: a name given here in the same moment is dropped.
+                    m.renamed = false;
+                    m.wanted = (m.at != head.at).then(|| head.at.clone());
+                }
+                // somebody else has taken something out of the history too, and everybody's guard has to know both
+                let both = |mine: Older| mine.joined(&m.head.older, &head.older);
+                m.older = m.older.take().map(both).filter(|o| *o != head.older);
             }
             m.commit = commit.into();
             m.head = head.clone();

@@ -19,6 +19,7 @@ use crate::{
     git::{self, what_lies, Repo},
     keys::{self, KeyError},
     lfs,
+    memo::Memo,
     older::{word, Old},
     outer::Outer,
     side_by_side,
@@ -87,11 +88,16 @@ struct Far {
     place: String,
     file: bool,
     older: Older,
+    /// It is an ordinary folder again, so its place is free. But what was taken out of the history before that stays out.
+    ended: bool,
 }
 
 impl Far {
     /// Why something with this place may not go out openly.
     fn why(&self, at: &str) -> Option<String> {
+        if self.ended {
+            return None;
+        }
         let over = |p: &str| p == at || (!self.file && beneath(at, p));
         let place = &self.place;
         let end = "which somebody else has locked; `cflk open` opens that here";
@@ -234,8 +240,10 @@ pub fn commit(outer: &Outer) -> Result<()> {
     judge(
         &here,
         &new,
+        &[], // the names above are all of them
         before,
         "committed",
+        "git restore --staged <file>",
         "git -c hook.cflk-commit.enabled=false commit",
     )
 }
@@ -243,8 +251,13 @@ pub fn commit(outer: &Outer) -> Result<()> {
 /// Before a push: the last moment, and the only one for what came in by a way git does not ask at (a rebase, another program). `address`: where it goes; that need not be
 /// the one that `remote` fetches from.
 pub fn push(outer: &Outer, remote: &str, address: &str) -> Result<()> {
-    let here = here(outer, outer.from.as_ref())?;
-    if here.nothing() {
+    let mut to = To {
+        outer,
+        here: here(outer, outer.from.as_ref())?,
+        remote,
+        address,
+    };
+    if to.here.nothing() && !to.heard()? {
         return Ok(());
     }
     let mut sent = Vec::new();
@@ -254,7 +267,7 @@ pub fn push(outer: &Outer, remote: &str, address: &str) -> Result<()> {
         let w: Vec<&str> = l.split(' ').collect();
         let one = |k: usize| w.get(k).filter(|id| id.bytes().any(|b| b != b'0'));
         let there = match one(3) {
-            Some(id) if here.git.has(id)? => Some(id.to_string()),
+            Some(id) if to.here.git.has(id)? => Some(id.to_string()),
             _ => None,
         };
         if let Some(id) = one(1) {
@@ -265,12 +278,6 @@ pub fn push(outer: &Outer, remote: &str, address: &str) -> Result<()> {
             });
         }
     }
-    let mut to = To {
-        outer,
-        here,
-        remote,
-        address,
-    };
     if !sent.is_empty() {
         to.look(&sent)?;
     }
@@ -291,6 +298,18 @@ pub fn push(outer: &Outer, remote: &str, address: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `git fetch` with these rules (`remote.<forge>.fetch`) brings the branches of locked folders too: all branches, and none of these taken out again (`^refs/heads/…`).
+fn gets_the_locked(rules: &[String], forge: &str) -> bool {
+    let one = reference(&"0".repeat(16));
+    let fits = |rule: &str| match rule.split_once('*') {
+        Some((begin, end)) => one.starts_with(begin) && one.ends_with(end),
+        None => one == rule,
+    };
+    let all = format!("refs/heads/*:refs/remotes/{forge}/*");
+    rules.iter().any(|r| r.trim_start_matches('+') == all)
+        && !rules.iter().filter_map(|r| r.strip_prefix('^')).any(fits)
+}
+
 /// A branch or tag that is pushed.
 struct Sent {
     id: String,
@@ -300,6 +319,7 @@ struct Sent {
 }
 
 const OTHER_SIDE: &str = "the other side of this push";
+const THE_FORGE: &str = "the forge";
 
 /// The end of a refusal. Not `--no-verify`: then git asks nobody before the push, git-lfs neither, and that one sends the big files at this moment. The forge would get only their notes.
 const ALL_THE_SAME: &str = ". To push it all the same: `git -c hook.cflk-push.enabled=false push` (not with `--no-verify`, that leaves the big files here)";
@@ -313,6 +333,58 @@ struct To<'a> {
 }
 
 impl To<'_> {
+    /// Whether something is locked for this repository, as far as anybody here knows, although nothing of it is open. Whoever has just cloned it does not see that: there is no such
+    /// folder, and what he writes at its place would go out openly.
+    ///
+    /// When the guard is set for the whole computer, every push of every repository comes by here. So nobody is asked where git says it already: it keeps each branch of another
+    /// repository as `refs/remotes/<its name here>/…`. Only a clone that does not get those of the locked folders (`git clone --depth 1`) has to ask the forge, and when there is
+    /// no answer, the push goes on: nothing says that something is locked there.
+    fn heard(&self) -> Result<bool> {
+        let (g, store) = (&self.here.git, &self.outer.store);
+        if self.outer.from.is_some() {
+            return Ok(false); // in a locked folder all of it is known
+        }
+        let remotes = store.remotes()?;
+        // Whoever works with a fork has the forge under another name, and `origin` may know of nothing. So the one that has something locked is the forge, and first of all the one
+        // that this goes to. Unless somebody has said which one it is (`git config cflk.remote`): then no other counts.
+        let first: Vec<&str> = match (&remotes.set, remotes.usual().ok()) {
+            (Some(set), _) => vec![set],
+            (None, usual) => {
+                let two = [Some(self.remote), usual].into_iter().flatten();
+                let mut two = Vec::from_iter(two.filter(|r| remotes.all.contains(*r)));
+                two.dedup();
+                two
+            }
+        };
+        let have = store.heard_of(&remotes)?;
+        let others = have
+            .iter()
+            .filter(|_| remotes.set.is_none())
+            .map(String::as_str);
+        if let Some(forge) = first
+            .iter()
+            .copied()
+            .chain(others)
+            .find(|r| have.contains(*r))
+        {
+            store.take(forge)?;
+            return Ok(true);
+        }
+        for forge in first {
+            if gets_the_locked(&g.get_all(&format!("remote.{forge}.fetch"))?, forge) {
+                continue;
+            }
+            let ask = ["ls-remote", "--heads", "--refs", forge, "refs/heads/cflk/*"];
+            let said = self.say(THE_FORGE, &ask).and_then(|all| git::listed(&all));
+            let id = |name: &String| name.strip_prefix("refs/heads/cflk/").is_some_and(is_number);
+            if said.is_ok_and(|all| all.keys().any(id)) {
+                store.take(forge)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether all of this may go there.
     ///
     /// Before each push the other side is asked what it has, and the forge for the newest state of what is locked. What this computer remembers of both may be long gone: somebody else
@@ -373,6 +445,10 @@ impl To<'_> {
     /// fetched before; of the others there may be hundreds. Brings the newest state of what is locked, and last names what this computer has not heard of yet (`Here::since`).
     fn asked(&self) -> Result<(String, BTreeSet<String>, Vec<Far>)> {
         let (g, forge, from) = (&self.here.git, self.outer.store.remote()?, self.from()?);
+        // What is known here is read before anybody is asked. Somebody may save something in this repository in between: then the forge says what was before that, and this here
+        // would look as if it had never got there.
+        let open = self.here.units.iter().chain(&self.here.others);
+        let open: Vec<(&Unit, Memo)> = open.map(|u| Ok((u, u.memo()?))).collect::<Result<_>>()?;
         let ask = ["ls-remote", "--heads", "--tags", "--refs", from];
         let all = git::listed(&self.say(OTHER_SIDE, &ask)?)?;
         // The newest word on each locked folder: by that its old history is known again, see `Old`. Only the forge has that, also when this push goes somewhere else.
@@ -381,20 +457,28 @@ impl To<'_> {
             &all
         } else {
             let ask = ["ls-remote", "--heads", "--refs", forge, "refs/heads/cflk/*"];
-            apart = git::listed(&self.say("the forge", &ask)?)?;
+            apart = git::listed(&self.say(THE_FORGE, &ask)?)?;
             &apart
         };
-        for u in self.here.units.iter().chain(&self.here.others) {
-            let (memo, place) = (u.memo()?, &u.place);
+        for (u, memo) in open {
+            let place = &u.place;
             match words.get(&reference(&u.id)) {
                 Some(c) if *c == memo.commit => {}
                 // Never without it: this computer may not even know the name that the folder had when it was open.
-                Some(_) => {
-                    let news = keys::from_environment().and_then(|k| u.bring(k.as_ref(), None));
-                    news.with_context(|| format!("{place} has got something new at the forge that cannot be read here at this moment, and without that nobody can tell whether older versions of it would go out openly{ALL_THE_SAME}"))?;
-                    // The forge said so a moment ago. When the old state came all the same, another one has answered in its name (a copy that lags behind), or another
-                    // `cflk` here has just noted what it saw before that.
-                    ensure!(u.memo()?.commit != memo.commit, "{place} has got something new at the forge, and it did not come here; the same push again{ALL_THE_SAME}");
+                Some(named) => {
+                    let unread = || format!("{place} has got something new at the forge that cannot be read here at this moment, and without that nobody can tell whether older versions of it would go out openly{ALL_THE_SAME}");
+                    let missing = || format!("{place} has got something new at the forge, and it did not come here; the same push again{ALL_THE_SAME}");
+                    let keys = keys::from_environment().with_context(unread)?;
+                    u.bring(keys.as_ref(), None).with_context(unread)?;
+                    let now = u.memo()?;
+                    // The forge has named this one a moment ago. When another one came it has to be a later one, because somebody has saved again since. An older one comes from
+                    // somebody who answers in its name (a copy that lags behind), and does not know of what was taken out of the history last.
+                    if now.commit != *named {
+                        let named = u.store.heads(keys.as_ref(), &[(&u.id, named)]);
+                        let named = named.with_context(missing)?.into_iter().next();
+                        let named = named.context("no head")?.with_context(missing)?;
+                        ensure!(named.turn < now.head.turn, missing());
+                    }
                 }
                 None if memo.head.turn == 0 => {} // it was never sent, so nobody else can have done anything with it
                 None => bail!("the forge has nothing of {place} any more, which is locked, so nobody can tell whether older versions of it would go out openly. `cflk lock {}` puts it back there{ALL_THE_SAME}", word(place)),
@@ -430,14 +514,19 @@ impl To<'_> {
     fn since(&self, words: &BTreeMap<String, String>) -> Result<Vec<Far>> {
         let (outer, mut since) = (self.outer, Vec::new());
         for u in self.here.places() {
-            // Somebody else has given it another place. Until `cflk open` it lies where it was here, and both have to stay free. Of its old history the folder itself knows.
+            // Somebody else has given it another place. Until `cflk open` it lies where it was here, and both have to stay free. In another working copy that `cflk open` may have
+            // come just now, after its place was read here. Of its old history the folder itself knows.
             let memo = u.memo()?;
-            if let (Some(at), false) = (memo.wanted, memo.head.ended) {
-                since.push(Far {
-                    place: outer.place_at(&at)?,
-                    file: u.file,
-                    older: Older::default(),
-                });
+            for at in memo.wanted.iter().chain([&memo.at]) {
+                let place = outer.place_at(at)?;
+                if place != u.place && !memo.head.ended {
+                    since.push(Far {
+                        place,
+                        file: u.file,
+                        older: Older::default(),
+                        ended: false,
+                    });
+                }
             }
         }
         let all = words
@@ -454,25 +543,34 @@ impl To<'_> {
         };
         let keys = keys::from_environment().with_context(why)?;
         let heads = |of: &[(&str, &str)]| outer.store.heads(keys.as_ref(), of).with_context(why);
-        let mut may = false;
-        for h in heads(&new)? {
-            match h {
-                Ok(h) if h.ended => {} // an ordinary folder again
-                Ok(h) => since.push(Far {
-                    place: outer.place_at(&h.at)?,
-                    file: h.file,
-                    older: h.older,
-                }),
-                // Whoever has no right to it is not told where it lies, and is not kept from working either. But the key server says the same to somebody whose login has run
-                // out. That one it does not open anything for, not even what is open here already, and nothing else tells the two apart.
-                Err(e) if matches!(e.downcast_ref(), Some(KeyError::NoRight(_))) => {
-                    for one in &open {
-                        may = may || heads(&[*one])?.iter().any(|h| h.is_ok());
+        // Whoever has no right to one is not told where it lies, and is not kept from working either. But the key server says the same to somebody whose login has run out. That one
+        // it does not open anything for, not even what is open here already, and nothing else tells the two apart. When it does open that, the login may have been renewed just then:
+        // so the refused ones are asked for once more, and only the second time it counts. Where nothing is open yet nobody can tell.
+        let (mut ask, mut may) = (new, false);
+        while !ask.is_empty() {
+            let mut refused = Vec::new();
+            for (one, h) in ask.iter().zip(heads(&ask)?) {
+                match h {
+                    Ok(h) => since.push(Far {
+                        place: outer.place_at(&h.at)?,
+                        file: h.file,
+                        older: h.older,
+                        ended: h.ended,
+                    }),
+                    Err(e) if matches!(e.downcast_ref(), Some(KeyError::NoRight(_))) => {
+                        refused.push(*one);
                     }
-                    ensure!(may, "somebody else has locked something in this repository, and the key server opens nothing for you at this moment, not even what is open here already: has your login there run out? Until it does, nobody can tell whether some of that would go out openly{ALL_THE_SAME}");
+                    Err(e) => return Err(e.context(why())),
                 }
-                Err(e) => return Err(e.context(why())),
             }
+            if may || refused.is_empty() || open.is_empty() {
+                break;
+            }
+            for one in &open {
+                may = may || heads(&[*one])?.iter().any(|h| h.is_ok());
+            }
+            ensure!(may, "somebody else has locked something in this repository, and the key server opens nothing for you at this moment, not even what is open here already: has your login there run out? Until it does, nobody can tell whether some of that would go out openly{ALL_THE_SAME}");
+            ask = refused;
         }
         Ok(since)
     }
@@ -506,10 +604,10 @@ impl To<'_> {
             return Ok(String::new()); // in the history of a locked folder they are right
         }
         let (g, mut all) = (&here.git, Vec::new());
-        for u in here.units.iter().chain(&here.others) {
-            if !u.memo()?.ending {
-                all.push((&u.place, Some(u), Old::of(g, u)?));
-            }
+        // also of what is an ordinary folder again: its versions from then on are open to everybody, those from before are not
+        let ended = outer.ended()?;
+        for u in here.units.iter().chain(&here.others).chain(&ended) {
+            all.push((&u.place, Some(u), Old::of(g, u)?));
         }
         for far in &here.since {
             all.push((&far.place, None, Old::here(g, far.older.clone())?));
@@ -561,6 +659,28 @@ pub fn save(outer: &Outer, u: &Unit) -> Result<()> {
     )
 }
 
+/// The names at the places of what is locked that these commits bring or change, whatever is in the files. The list of what is sent does not have all of them: it has each content
+/// once, and none that the other side has already under another name, as that of an empty file or of a template that was copied.
+fn at_the_places(here: &Here, revs: &str) -> Result<Vec<String>> {
+    let known = here.places().map(|u| &u.place);
+    let far = here
+        .since
+        .iter()
+        .flat_map(|f| f.older.places.iter().chain([&f.place]));
+    let places: Vec<&str> = known
+        .chain(far)
+        .filter_map(|p| p.strip_prefix(&here.over))
+        .collect();
+    if places.is_empty() {
+        return Ok(vec![]);
+    }
+    let ask = [&["rev-list", "--stdin", "--"], &places[..]].concat();
+    let commits = here.git.out_in(&ask, revs.as_bytes())?;
+    // of a commit that joins others only what none of those has (`-c`)
+    here.git
+        .brought(&commits, &["-c", "--diff-filter=ACMRT"], &places)
+}
+
 /// Exactly what would be sent: everything these commits hold and the other side does not ("^<commit>").
 fn going_out(here: &Here, revs: &str) -> Result<()> {
     let new: Vec<New> = here
@@ -586,21 +706,26 @@ fn going_out(here: &Here, revs: &str) -> Result<()> {
     judge(
         here,
         &new,
+        &at_the_places(here, revs)?,
         before,
         "pushed",
+        "git reset --soft <the commit before it>`, `git restore --staged <file>`, `git commit",
         "git -c hook.cflk-push.enabled=false push",
     )
 }
 
-/// `before`: the commits with what is open already. Only asked when something would be refused.
+/// `also`: names of which only the place counts. `before`: the commits with what is open already. Only asked when something would be refused. `back`: how it is taken out again;
+/// `anyway`: how it goes in all the same.
 fn judge(
     here: &Here,
     new: &[New],
+    also: &[String],
     before: impl Fn() -> Result<Vec<String>>,
     done: &str,
+    back: &str,
     anyway: &str,
 ) -> Result<()> {
-    if new.is_empty() {
+    if new.is_empty() && also.is_empty() {
         return Ok(());
     }
     let mut bad = BTreeMap::new();
@@ -615,13 +740,13 @@ fn judge(
                 .is_none_or(|(kind, _)| kind != "tree")
         })
         .collect();
-    for n in &files {
-        let place = format!("{}{}", here.over, n.name);
+    for name in files.iter().map(|n| &n.name).chain(also) {
+        let place = format!("{}{name}", here.over);
         let over = |p: &str, file: bool| p == place || (!file && beneath(&place, p));
         if let Some(u) = here.places().find(|u| over(&u.place, u.file)) {
-            bad.insert(&n.name, format!("lies in {}, which is locked", u.place));
+            bad.insert(name, format!("lies in {}, which is locked", u.place));
         } else if let Some(why) = here.since.iter().find_map(|far| far.why(&place)) {
-            bad.insert(&n.name, why);
+            bad.insert(name, why);
         }
     }
     let mut seen = BTreeMap::new();
@@ -713,7 +838,7 @@ fn judge(
     if bad.len() > 20 {
         said += &format!("\n  and {} more", bad.len() - 20);
     }
-    bail!("nothing was {done}, because something locked would lie open in here:{said}\nTake it out (`git restore --staged <file>`), or, if it is meant to be open: `{anyway}`");
+    bail!("nothing was {done}, because something locked would lie open in here:{said}\nTake it out (`{back}`), or, if it is meant to be open: `{anyway}`");
 }
 
 /// The number of the locked folder that this folder's pointer names. Not of one that a link leads to: with a link nothing goes along but its name.

@@ -3,7 +3,7 @@
 mod world;
 
 use std::fs;
-use world::{Person, World};
+use world::{Person, World, ALL_THE_SAME};
 
 const ALL: [&str; 4] = ["a.txt", "b.txt", "c/d.txt", "later.txt"];
 
@@ -145,11 +145,14 @@ fn what_a_merge_has_laid_out_and_taken_away_comes_back() {
     let ben = w.person("ben");
     ben.write("law/a.txt", "changed on the old branch\n");
     ben.run("git", &["commit", "-qam", "changed"]);
-    ben.run("git", &["push", "-q", "origin", "HEAD:old"]);
+    ben.run(
+        "git",
+        &[&ALL_THE_SAME[..], &["origin", "HEAD:old"]].concat(),
+    );
     anna.run("git", &["fetch", "-q", "origin", "old"]);
-    let said = anna.command("git", &["merge", "FETCH_HEAD"]).output();
-    let said = String::from_utf8(said.unwrap().stdout).unwrap();
-    assert!(said.contains("CONFLICT (modify/delete)"), "{said}");
+    anna.fails("git", &["merge", "FETCH_HEAD"]);
+    let both = anna.run("git", &["ls-files", "-u"]);
+    assert!(both.contains("law/a.txt"), "{both}");
     anna.run("git", &["rm", "-q", "law/a.txt"]);
     anna.run("git", &["commit", "-qm", "joined"]);
     assert!(!anna.has("law/a.txt"));

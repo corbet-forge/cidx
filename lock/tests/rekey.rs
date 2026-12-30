@@ -592,6 +592,8 @@ fn only_big_files_cost_a_question() {
     let w = World::new();
     let (anna, _) = people(&w);
     let trace = anna.home.join("trace");
+    // with this one git asks the forge once more for each push, if nobody says otherwise
+    anna.run("git", &["config", "--global", "push.followTags", "true"]);
     let asks = |what: &str| -> Vec<String> {
         let mut c = anna.command("cflk", &["save"]);
         let o = c.env("GIT_TRACE", &trace).output().unwrap();

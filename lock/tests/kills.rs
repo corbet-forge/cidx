@@ -7,10 +7,9 @@ mod world;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
 };
-use world::{lfs_is_here, program, twins, Person, World, ODD};
+use world::{lfs_is_here, program, script, twins, Person, World, ODD};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Death {
@@ -67,8 +66,7 @@ fn dies(p: &Person, how: Death, n: usize, args: &[&str]) -> bool {
         dir.display(),
         git.display()
     );
-    fs::write(dir.join("git"), text).unwrap();
-    fs::set_permissions(dir.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    script(&dir.join("git"), &text);
     let o = c
         .env("PATH", format!("{}:{path}", dir.display()))
         .output()

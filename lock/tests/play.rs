@@ -328,13 +328,11 @@ fn somebody_is_asked_for_a_login_only_when_it_is_needed() {
     if !lfs_is_here() {
         return;
     }
-    use std::os::unix::fs::PermissionsExt;
     let (w, lfs, all) = (World::new(), Lfs::new(), film(3 << 20));
     let [_, ben] = two(&w, Some(&lfs), "law/film.mp4", &all);
     let (ask, asked) = (ben.home.join("ask"), ben.home.join("asked"));
     let text = "#!/bin/sh\necho x >> ~/asked\ncase \"$1\" in User*) echo anybody;; *) echo secret;; esac\n";
-    std::fs::write(&ask, text).unwrap();
-    std::fs::set_permissions(&ask, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script(&ask, text);
     let ask = ask.display().to_string();
     ben.run("git", &["config", "--global", "core.askPass", &ask]);
     let play = || {

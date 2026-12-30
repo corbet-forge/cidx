@@ -102,8 +102,11 @@ impl Around {
             .map(drop)
     }
 
-    /// Whether the forge has something openly at that place that is not joined here yet, by what was fetched from there last. Also when it is gone from there again by now,
-    /// renamed or locked anew: then nothing more comes, and nothing has to be waited for.
+    /// Whether the forge has the commit that brings the ordinary one there, and it is not joined here yet. Also when that one is gone from there again by now, renamed or locked
+    /// anew: then nothing more comes, and nothing has to be waited for.
+    ///
+    /// Before that commit there was nothing at that place. An old branch in which somebody had changed something there before it was locked brings nothing back, and with it alone
+    /// the files would go here long before the others come.
     pub fn comes(&self, forge: &str) -> Result<bool> {
         let git = &self.git;
         let mut from = match self.follows(forge) {
@@ -123,10 +126,15 @@ impl Around {
         if git.there("HEAD")? {
             from.push("^HEAD".into());
         }
-        let mut ask = vec!["rev-list", "-1"];
+        // All of the history: where it was brought and locked anew on a branch of its own, git would follow only the other side of that, which never had anything there.
+        let mut ask = vec!["rev-list", "--full-history"];
         ask.extend(from.iter().map(String::as_str));
         ask.extend(["--", &self.inside]);
-        Ok(!git.out(&ask)?.is_empty())
+        let commits = git.out(&ask)?;
+        // `-t`: a folder counts as added too, when there was none. `-c`: also by a commit that joins others, when none of those has it.
+        let how = ["-c", "-t", "--diff-filter=A"];
+        let new = git.brought(&commits, &how, &[&self.inside])?;
+        Ok(new.contains(&self.inside))
     }
 
     /// Takes back a `git add -A` that came after something locked was moved there by hand. Not when its last version has something there too: that is another thing.
@@ -222,50 +230,108 @@ impl Around {
     }
 }
 
+/// What git says of the working copy that this folder lies in: the folder all its working copies share, the own one of this one, and its top.
+fn repository_at(from: &Path) -> Result<[PathBuf; 3]> {
+    let dir = from
+        .ancestors()
+        .find(|p| p.is_dir())
+        .context("no such folder")?;
+    let o = git::plain()
+        .current_dir(dir)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--git-dir",
+            "--show-toplevel",
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+    let said = String::from_utf8(o.stdout)?;
+    let said: Vec<&str> = said.lines().collect();
+    match (o.status.success(), &said[..]) {
+        (true, &[common, git, top]) => Ok([common, git, top].map(PathBuf::from)),
+        _ => bail!(
+            "not in a working copy of a Git repository: {}",
+            dir.display()
+        ),
+    }
+}
+
 impl Outer {
     pub fn here(from: &Path) -> Result<Outer> {
-        let dir = from
-            .ancestors()
-            .find(|p| p.is_dir())
-            .context("no such folder")?;
-        let o = git::plain()
-            .current_dir(dir)
-            .args([
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-common-dir",
-                "--git-dir",
-                "--show-toplevel",
-            ])
-            .stdin(Stdio::null())
-            .output()?;
-        let said = String::from_utf8(o.stdout)?;
-        let said: Vec<&str> = said.lines().collect();
-        let (true, &[common, git, top]) = (o.status.success(), &said[..]) else {
-            bail!(
-                "not in a working copy of a Git repository: {}",
-                dir.display()
-            );
-        };
-        // from inside a locked folder: up to the repository that holds them all
-        if let Some(spot) = copies::spot(Path::new(common)) {
-            let mut outer = Outer::here(&spot.top()?)?;
-            outer.from = Some(spot.id);
-            return Ok(outer);
+        let [common, git, top] = repository_at(from)?;
+        match copies::spot(&common) {
+            // from inside a locked folder: up to the repository that holds them all
+            Some(spot) => Outer::from_inside(spot),
+            None => Ok(Outer::of(common, git, top)),
         }
-        let (common, git) = (PathBuf::from(common), PathBuf::from(git));
+    }
+
+    fn of(common: PathBuf, git: PathBuf, top: PathBuf) -> Outer {
         // of a further working copy it is `.git/worktrees/<name>`
         let further = (git != common).then(|| git.file_name()).flatten();
         let home = copies::home(&common, further);
-        Ok(Outer {
-            top: top.into(),
-            git: Repo::bare(git).on(top),
+        Outer {
+            git: Repo::bare(git).on(&top),
             store: Arc::new(Store::at(&common, &home)),
             from: None,
             stood: Mutex::default(),
+            top,
             common,
             home,
-        })
+        }
+    }
+
+    fn from_inside(spot: copies::Spot) -> Result<Outer> {
+        let mut outer = Outer::here(&spot.top()?)?;
+        outer.from = Some(spot.id);
+        Ok(outer)
+    }
+
+    /// The repository for which git calls a hook. It calls it at the top of the working copy, and mostly that says it. But git may have been told a repository, in any folder
+    /// whatever (`git --git-dir=<it> push`), and then the one that lies around here is another one, or there is none. `cflk git` tells it too: beside a single locked
+    /// file lies the repository around it, and not its own.
+    ///
+    /// None: it has no working copy, as a mirror, so nobody writes anything in it. With the guard set for the whole computer those come by here too, and are none of our business.
+    pub fn of_hook(here: &Path) -> Result<Option<Outer>> {
+        let Some(told) = std::env::var_os("GIT_DIR") else {
+            return Outer::here(here).map(Some);
+        };
+        let told = here.join(told).canonicalize()?;
+        if let Some(spot) = copies::spot(&told) {
+            return Outer::from_inside(spot).map(Some);
+        }
+        let tree = std::env::var_os("GIT_WORK_TREE").map(|t| here.join(t));
+        // here, or where git was told as well, or where `.git` lies
+        for at in [Some(here), tree.as_deref(), told.parent()]
+            .into_iter()
+            .flatten()
+        {
+            let Ok([_, git, _]) = repository_at(at) else {
+                continue;
+            };
+            if git.canonicalize()? == told {
+                return Outer::here(at).map(Some);
+            }
+        }
+        // Nobody says where it lies (`git worktree`, `git clone --separate-git-dir`). Where nothing is open in it, nobody has to know.
+        let ask = [
+            "rev-parse",
+            "--path-format=absolute",
+            "--is-bare-repository",
+            "--git-common-dir",
+        ];
+        let said = Repo::bare(&told).out(&ask)?;
+        let (bare, common) = said.split_once('\n').context("git rev-parse")?;
+        let outer = Outer::of(Path::new(common).canonicalize()?, told.clone(), told);
+        ensure!(
+            outer.all()?.is_empty(),
+            "something locked is open in this repository, and its working copy is not to be found from here. Once more from inside that one (`git -C <folder> …`)"
+        );
+        // some people have only such a one and all their working copies beside it
+        let mirror = bare == "true" && !outer.common.join("worktrees").is_dir();
+        Ok((!mirror).then_some(outer))
     }
 
     /// For a call by git from inside a locked folder: every fetch and push there comes by here, so nothing is asked, only looked up. Of the repository around it
@@ -475,11 +541,11 @@ impl Outer {
 
     /// The other way round: where that is on this computer.
     pub fn place_at(&self, at: &Where) -> Result<String> {
+        let Some(id) = &at.inside else {
+            return Ok(at.place.clone());
+        };
         let all = self.units()?;
-        let outer = at
-            .inside
-            .as_ref()
-            .and_then(|i| all.iter().find(|u| u.id == *i));
+        let outer = all.iter().find(|u| u.id == *id);
         Ok(outer.map_or(at.place.clone(), |u| format!("{}/{}", u.place, at.way)))
     }
 
@@ -877,7 +943,7 @@ impl Outer {
             }
         }
         failed.extend(self.take_over()?);
-        self.let_go_ended(true)?;
+        failed.extend(self.let_go_ended(true)?);
         let mut opened = 0;
         let mut here = self.units()?;
         here.retain(|u| !stay.contains(&u.id));

@@ -1,0 +1,6 @@
+# As on a computer where the guard looks at every clone, also one in which nothing is open yet (README, "The guard"). To run all tests with it, from the folder `lock`:
+#
+#	CFLK_SETTINGS=tests/settings/computer cargo test
+[hook "cflk-push"]
+	command = cflk hook pre-push
+	event = pre-push

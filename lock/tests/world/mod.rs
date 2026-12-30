@@ -31,6 +31,8 @@ pub struct Keys {
     pub asked: usize,
     /// How long (in milliseconds) a token holds that says when it was made: `anna@<since 1970>`.
     pub holds: Option<u128>,
+    /// So many of the next questions are refused: a login that has run out, and is renewed right after that.
+    pub late: usize,
 }
 
 pub struct World {
@@ -58,6 +60,10 @@ fn answer(keys: &Mutex<Keys>, person: &str, path: &str, body: &Value) -> (u16, V
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
     let old = |holds| made.parse().is_ok_and(|made: u128| made + holds < now);
     if k.holds.is_some_and(old) {
+        return (403, json!({"errors": ["permission denied"]}));
+    }
+    if k.late > 0 {
+        k.late -= 1;
         return (403, json!({"errors": ["permission denied"]}));
     }
     let mut w = path.trim_start_matches("/v1/transit/").split('/');
@@ -275,14 +281,12 @@ impl World {
 
     /// The forge takes big files, but no push.
     pub fn refuse(&self, on: bool) {
-        use std::os::unix::fs::PermissionsExt;
         let hook = self.forge().join("hooks/pre-receive");
         if !on {
             return std::fs::remove_file(hook).unwrap();
         }
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(&hook, "#!/bin/sh\necho no room; exit 1\n").unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script(&hook, "#!/bin/sh\necho no room; exit 1\n");
     }
 
     pub fn forge(&self) -> PathBuf {
@@ -397,6 +401,19 @@ pub fn good(o: Output, what: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
+/// A script that is started right away. `cp` writes it and not this process: another test may start something in that very moment, which takes every open file along for an instant,
+/// and what is still open for writing cannot be run ("Text file busy").
+pub fn script(at: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let draft = at.with_extension("draft");
+    std::fs::write(&draft, text).unwrap();
+    std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_file(at); // there may be none yet
+    let mut cp = Command::new("cp");
+    good(cp.arg("-p").args([&draft, at]).output().unwrap(), &["cp"]);
+    std::fs::remove_file(draft).unwrap();
+}
+
 pub fn holds(all: &[u8], text: &str) -> bool {
     all.windows(text.len()).any(|w| w == text.as_bytes())
 }
@@ -492,6 +509,40 @@ impl Person<'_> {
     }
 }
 
+/// How often git asks the forge something when it pushes this, apart from the push itself.
+pub fn asks(p: &Person, args: &[&str], well: bool) -> (Vec<String>, String) {
+    let trace = p.home.join("trace");
+    let mut c = p.command("git", &[&["push", "-q"], args].concat());
+    let o = c.env("GIT_TRACE", &trace).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.success(), well, "{args:?}: {said}");
+    let all = std::fs::read_to_string(&trace).unwrap();
+    std::fs::remove_file(&trace).unwrap();
+    let of = |l: &str| {
+        Some(
+            l.split_once("built-in: git ")?
+                .1
+                .split(' ')
+                .next()?
+                .to_string(),
+        )
+    };
+    let all = all.lines().filter_map(of);
+    let all = all.filter(|c| ["fetch", "ls-remote"].contains(&&**c));
+    (all.collect(), said)
+}
+
+/// A push of somebody who does not have the guard. On a computer where it is set for everything it would hold this back, and rightly so.
+pub const ALL_THE_SAME: [&str; 4] = ["-c", "hook.cflk-push.enabled=false", "push", "-q"];
+
+/// The guard for the whole computer of this person, as the README has it.
+pub fn everywhere(p: &Person) {
+    for (what, value) in [("event", "pre-push"), ("command", "cflk hook pre-push")] {
+        let name = format!("hook.cflk-push.{what}");
+        p.run("git", &["config", "--global", &name, value]);
+    }
+}
+
 pub fn lfs_is_here() -> bool {
     let here = Command::new("git").args(["lfs", "version"]).output();
     let here = here.is_ok_and(|o| o.status.success());
@@ -573,7 +624,6 @@ pub fn program(name: &str) -> Option<PathBuf> {
 /// A `git` that does something wrong once, at the first call that contains `at`; or at a later one, when `wrong` says `LATER` first (and goes on from there
 /// with the next such call).
 pub fn bad_git(p: &Person, at: &str, wrong: &str) -> String {
-    use std::os::unix::fs::PermissionsExt;
     let dir = p.home.join("bad");
     std::fs::create_dir_all(&dir).unwrap();
     let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
@@ -584,8 +634,7 @@ pub fn bad_git(p: &Person, at: &str, wrong: &str) -> String {
     let text = format!("#!/bin/sh\ncase \"$*\" in *'{at}'*) if [ ! -e '{0}' ]; then : > '{0}'; {wrong}; fi;; esac\nexec {real} \"$@\"\n", done.display());
     let later = format!("{{ rm '{0}'; exec {real} \"$@\"; }}", done.display());
     let text = text.replace("LATER", &later);
-    std::fs::write(dir.join("git"), text.replace("REAL", &real.to_string())).unwrap();
-    std::fs::set_permissions(dir.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    script(&dir.join("git"), &text.replace("REAL", &real.to_string()));
     dir.display().to_string()
 }
 

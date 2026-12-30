@@ -161,12 +161,13 @@ impl Outer {
         for u in these {
             u.bring(keys, None)?;
         }
-        self.let_go_ended(false)
+        self.let_go_ended(false).map(drop)
     }
 
-    /// Takes away here what keeps ended folders apart, where the time has come for that. `open`: only a person's own `cflk open` may take files away.
-    pub fn let_go_ended(&self, open: bool) -> Result<()> {
-        let mut fetched = false;
+    /// Takes away here what keeps ended folders apart, where the time has come for that. `open`: only a person's own `cflk open` may take files away. What it gives back is said to
+    /// him at the end: which ones have to wait because the forge could not be asked. Without a word he would pull next, and git would refuse that for the files that still lie here.
+    pub fn let_go_ended(&self, open: bool) -> Result<Vec<String>> {
+        let (mut asked, mut waiting) = (None, Vec::new());
         for u in self.units()? {
             let memo = u.memo()?;
             if memo.ending && !memo.head.ended {
@@ -199,8 +200,14 @@ impl Outer {
                     Some(_) => "origin", // its name in every locked folder, and `cflk` has brought the newest state already
                     None => self.store.remote()?,
                 };
-                if around.unit.is_none() && !std::mem::replace(&mut fetched, true) {
-                    let _ = around.fetch(forge); // without a line, what was fetched last counts
+                // Not by what was known before: that may be over at the forge. The line was there a moment ago, so mostly it is a lock that a killed `git fetch` has left behind,
+                // or another one is at work; git says which. The next `cflk open` asks again.
+                if around.unit.is_none() {
+                    let asked = asked.get_or_insert_with(|| around.fetch(forge));
+                    if let Err(e) = asked {
+                        waiting.push(format!("{}: somebody has unlocked it, but whether the ordinary one is at the forge could not be asked, so it stays as it is until the next `cflk open`: {e:#}", u.place));
+                        continue;
+                    }
                 }
                 if !around.comes(forge)? {
                     continue;
@@ -219,7 +226,7 @@ impl Outer {
                 u.place
             );
         }
-        Ok(())
+        Ok(waiting)
     }
 
     /// Every step can be done twice: killed in between, the next command does it again.

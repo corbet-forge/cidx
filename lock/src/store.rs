@@ -88,6 +88,22 @@ impl Older {
     pub fn is_none(&self) -> bool {
         self.first.is_empty()
     }
+
+    /// What this computer has changed since `base` and not said at the forge yet, together with what somebody else has said there meanwhile (`theirs`).
+    pub fn joined(&self, base: &Older, theirs: &Older) -> Older {
+        let one = |of: fn(&Older) -> &BTreeSet<String>| -> BTreeSet<String> {
+            let [base, mine, theirs] = [base, self, theirs].map(of);
+            let gone =
+                |id: &String| base.contains(id) && !(mine.contains(id) && theirs.contains(id));
+            let all = mine.union(theirs);
+            all.filter(|id| !gone(id)).cloned().collect()
+        };
+        Older {
+            first: one(|o| &o.first),
+            instead: one(|o| &o.instead),
+            places: one(|o| &o.places),
+        }
+    }
 }
 
 impl Head {
@@ -117,6 +133,26 @@ const SMALL: &str = "blob:limit=64k";
 /// Far more than any head needs. Whoever may push to the repository can put a branch there, also without a right to anything that is locked in it.
 const MOST: u64 = 16 << 20;
 const ALL: &str = "+refs/heads/cflk/*:refs/heads/cflk/*";
+
+/// The other repositories that the outer one knows by a name.
+#[derive(Default)]
+pub struct Remotes {
+    /// Somebody has said which of them is the forge (`git config cflk.remote`).
+    pub set: Option<String>,
+    pub all: BTreeSet<String>,
+}
+
+impl Remotes {
+    pub fn usual(&self) -> Result<&str> {
+        Ok(match (&self.set, self.all.len()) {
+            (Some(set), _) => set,
+            (_, 0) => bail!("this repository has no forge yet: `git remote add origin <address>`"),
+            (_, 1) => self.all.first().context("no remote")?,
+            _ if self.all.contains("origin") => "origin",
+            _ => bail!("which of the remotes of this repository is the forge? `git config cflk.remote <name>`"),
+        })
+    }
+}
 
 /// The place on this computer for what the forge holds: one bare repository for all locked folders of a working copy, `.git/cflk/store`. It is only a
 /// copy, it can be deleted at any time. A further working copy (`git worktree`) has one of its own: with a common one a slow fetch of the one could put back
@@ -155,26 +191,47 @@ impl Store {
     /// given it another name from the beginning (`git clone -o`).
     pub fn remote(&self) -> Result<&str> {
         if self.remote.get().is_none() {
-            let g = Repo::bare(&self.common);
-            let all = g.get_like(r"^(cflk\.remote|remote\..*\.url)$")?;
-            let all = all.iter().filter_map(|l| l.split_once('\n'));
-            let (mut set, mut remotes) = (None, BTreeSet::new());
-            for (name, value) in all {
-                match name.strip_prefix("remote.") {
-                    Some(n) => drop(remotes.insert(n.trim_end_matches(".url"))),
-                    None => set = Some(value).filter(|v| !v.is_empty()),
-                }
-            }
-            let one = match (set, remotes.len()) {
-                (Some(set), _) => set,
-                (_, 0) => bail!("this repository has no forge yet: `git remote add origin <address>`"),
-                (_, 1) => remotes.first().context("no remote")?,
-                _ if remotes.contains("origin") => "origin",
-                _ => bail!("which of the remotes of this repository is the forge? `git config cflk.remote <name>`"),
-            };
-            let _ = self.remote.set(one.into());
+            let _ = self.remote.set(self.remotes()?.usual()?.into());
         }
         self.remote.get().map(String::as_str).context("no remote")
+    }
+
+    /// Only for a clone in which nothing is open: there the guard finds out which one has something locked, by whatever name.
+    pub fn take(&self, remote: &str) -> Result<()> {
+        // it is only known before when the last one that was open has become an ordinary folder again a moment ago, in the same call
+        let one = self.remote.get_or_init(|| remote.into());
+        ensure!(one == remote, "{remote} has something locked, and until now {one} was the forge here; the same push again");
+        Ok(())
+    }
+
+    pub fn remotes(&self) -> Result<Remotes> {
+        let g = Repo::bare(&self.common);
+        let mut out = Remotes::default();
+        for l in g.get_like(r"^(cflk\.remote|remote\..*\.url)$")? {
+            let Some((name, value)) = l.split_once('\n') else {
+                continue;
+            };
+            match name.strip_prefix("remote.") {
+                Some(n) => drop(out.all.insert(n.trim_end_matches(".url").into())),
+                None => out.set = Some(value.to_string()).filter(|v| !v.is_empty()),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Those of them that have something locked, as far as this clone has heard: git keeps each branch of another repository as `refs/remotes/<its name here>/…`.
+    pub fn heard_of(&self, remotes: &Remotes) -> Result<BTreeSet<String>> {
+        let ask = [
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/remotes/**/cflk/*",
+        ];
+        let list = Repo::bare(&self.common).out(&ask)?;
+        let of = |name: &'_ str| {
+            let (remote, id) = name.strip_prefix("refs/remotes/")?.rsplit_once("/cflk/")?;
+            (is_number(id) && remotes.all.contains(remote)).then(|| remote.to_string())
+        };
+        Ok(list.lines().filter_map(of).collect())
     }
 
     /// Makes it, if it is not there yet or was made for another forge.
@@ -458,6 +515,8 @@ impl Store {
             .cmd([
                 "push",
                 "--no-verify",
+                // Many have set that (`push.followTags`). Git would compare its tags with all that the forge has, and fetch every commit into the store that it does not know here.
+                "--no-follow-tags",
                 &format!("--force-with-lease={r}:{}", old.unwrap_or("")),
                 self.remote()?,
                 &format!("{new}:{r}"),
@@ -707,6 +766,20 @@ mod tests {
     use super::*;
 
     const C: &str = "0123456789012345678901234567890123456789";
+
+    /// What one has taken back is gone, what one has added stays, and what both have done counts once.
+    #[test]
+    fn two_words_about_the_old_history() {
+        let of = |all: &str| Older {
+            first: all.split(' ').map(String::from).collect(),
+            ..Older::default()
+        };
+        let (base, mine, theirs) = (of("a b c"), of("b c d e"), of("a c e f"));
+        assert_eq!(mine.joined(&base, &theirs), of("c d e f"));
+        assert_eq!(theirs.joined(&base, &mine), of("c d e f"));
+        assert_eq!(mine.joined(&base, &base), mine);
+        assert_eq!(base.joined(&base, &theirs), theirs);
+    }
 
     #[test]
     fn a_head_may_only_name_branches_blocks_and_places() {
