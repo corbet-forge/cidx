@@ -136,8 +136,12 @@ pub fn read(
 /// An error when a folder that was open here has no memo any more: a bad disk, or somebody who tidies up. Nobody knows then where it lies, and the guard would let its files
 /// out. One that was killed while it was made has none either, and nothing of it is open yet: its memo was never changed (`memo.lock`), and its repository has no branch.
 pub fn none_lost(home: &Path) -> Result<()> {
-    let all = std::fs::read_dir(home).into_iter().flatten(); // none: nothing was ever locked here
-    for at in all.flatten().map(|e| e.path()) {
+    let all = match std::fs::read_dir(home) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()), // nothing was ever locked here
+        all => all.with_context(|| home.display().to_string())?,
+    };
+    for at in all {
+        let at = at?.path();
         let number = at
             .file_name()
             .and_then(|n| n.to_str())
@@ -158,8 +162,11 @@ fn has_something(dir: &Path) -> bool {
         Ok(one) => !one.is_empty(),
         // damaged, or git was killed while it made it: in a damaged one the branches still lie there as files
         Err(_) => {
-            let branch = std::fs::read_dir(dir.join("refs/heads"));
-            dir.join("packed-refs").exists() || branch.is_ok_and(|mut all| all.next().is_some())
+            dir.join("packed-refs").exists()
+                || match std::fs::read_dir(dir.join("refs/heads")) {
+                    Ok(mut all) => all.next().is_some(),
+                    Err(e) => e.kind() != ErrorKind::NotFound,
+                }
         }
     }
 }

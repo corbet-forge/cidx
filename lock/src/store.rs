@@ -15,7 +15,7 @@ use crate::{
     git::{self, Repo},
     keys::KeyServer,
     memo::Where,
-    seal,
+    seal, side_by_side,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -282,6 +282,26 @@ impl Store {
             .filter(|(id, _)| is_number(id))
             .map(|(id, c)| (id.to_string(), c.to_string()))
             .collect())
+    }
+
+    /// The heads of these states, each with the number of its folder, whether this computer has heard of them before or not. No reference is moved for that: another `cflk` may be
+    /// at work in here, and with those it says what it has seen itself.
+    pub fn heads(
+        &self,
+        keys: &dyn KeyServer,
+        states: &[(&str, &str)],
+    ) -> Result<Vec<Result<Head>>> {
+        let _hold = self.hold()?;
+        self.make()?;
+        let mut far: BTreeSet<&str> = states.iter().map(|(_, commit)| *commit).collect();
+        let here = self.repo.objects(&far)?;
+        far.retain(|commit| !here.contains_key(*commit));
+        if !far.is_empty() {
+            self.get(&Vec::from_iter(far))?;
+        }
+        Ok(side_by_side(states, |(unit, commit)| {
+            self.head(keys, unit, commit)
+        }))
     }
 
     /// The head of a state, opened, and compared with what lies beside it.

@@ -18,7 +18,7 @@ use crate::{
     outer::Outer,
     pack::{Kind, Pack, Reader, Sum},
     place::between,
-    store::{check_place, Scratch},
+    store::{check_place, Older, Scratch},
     sync::{Again, Want, FETCH_FIRST},
     unit::{beneath, shown, split, Unit},
 };
@@ -38,7 +38,10 @@ pub struct Old {
 impl Old {
     pub fn of(g: &Repo, u: &Unit) -> Result<Old> {
         let memo = u.memo()?;
-        let older = memo.older.unwrap_or(memo.head.older);
+        Old::here(g, memo.older.unwrap_or(memo.head.older))
+    }
+
+    pub fn here(g: &Repo, older: Older) -> Result<Old> {
         // what git has cleared away by now, nothing here can hold any more
         let all = older.first.iter().chain(&older.instead);
         let there = g.objects(&all.map(String::as_str).collect())?;

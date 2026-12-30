@@ -445,8 +445,24 @@ fn a_repository_inside_the_folder_is_not_silently_left_out() {
         "{said}"
     );
     assert!(!anna.has("law/.git") && anna.run("cflk", &["status"]).is_empty());
-    // also one without any commit, and one that was noted with git's own means
+    // A submodule that nobody has fetched here: an empty folder lies there, or not even that. Its number in the repository around it is all there is of it.
+    anna.run("git", &["add", "law"]);
+    anna.run("git", &["commit", "-qm", "a submodule"]);
     std::fs::remove_dir_all(anna.repo.join("law/tool")).unwrap();
+    for lies in [false, true] {
+        if lies {
+            std::fs::create_dir(anna.repo.join("law/tool")).unwrap();
+        }
+        let said = anna.fails("cflk", &["lock", "law"]);
+        let why = "law/tool is a repository of its own";
+        assert!(said.contains(why), "{lies}: {said}");
+        assert!(!anna.has("law/.git") && anna.run("cflk", &["status"]).is_empty());
+        let index = anna.run("git", &["ls-files", "-s", "law/tool"]);
+        assert!(index.starts_with("160000 "), "{lies}: {index}");
+    }
+    anna.run("git", &["rm", "-q", "--cached", "law/tool"]);
+    anna.run("git", &["commit", "-qm", "no submodule"]);
+    // also one without any commit, and one that was noted with git's own means
     anna.run("cflk", &["lock", "law"]);
     let refused = || {
         let said = anna.fails("cflk", &["save"]);

@@ -180,6 +180,26 @@ fn what_git_takes_away_by_name_is_said() {
     assert_eq!(anna.read("law/a.txt"), "a.txt\n");
 }
 
+/// Up to fifty are named, and then it says how many more there are.
+#[test]
+fn of_many_deleted_files_fifty_are_named() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    let name = |n: usize| format!("law/{n:02}.txt");
+    // one of them stays: that all of them were deleted is not believed without a question
+    (0..102).for_each(|n| anna.write(&name(n), format!("{n}\n")));
+    anna.run("cflk", &["lock", "law"]);
+    for (from, to, more) in [(0, 50, None), (50, 101, Some("and 1 more"))] {
+        (from..to).for_each(|n| std::fs::remove_file(anna.repo.join(name(n))).unwrap());
+        let said = anna.run("cflk", &["save"]);
+        let named = said.lines().filter(|l| l.ends_with(".txt")).count();
+        assert_eq!(named, 50, "{said}");
+        assert_eq!(said.contains(" more; "), more.is_some(), "{said}");
+        assert!(more.is_none_or(|m| said.contains(m)), "{said}");
+    }
+}
+
 /// `cflk lock --older` gives the branches a history without the folder. In the old one it stood openly to the last, but nothing that lies here is touched by that.
 #[test]
 fn another_history_takes_nothing_away() {

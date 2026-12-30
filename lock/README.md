@@ -71,14 +71,17 @@ The ignore list keeps a locked folder out of the repository around it. But a loc
 4. a new file with the ending of a single locked file that is missing from its place: it may be that one, renamed and changed,
 5. the old history of a folder whose [older versions](#older-versions) were locked.
 
-Whoever means it says `--no-verify`. Without `cflk` in the `PATH` git refuses every commit there.
+Whoever means it switches it off for this one command: `git -c hook.cflk-commit.enabled=false commit …`, `git -c hook.cflk-push.enabled=false push …`. Not with `--no-verify`: before a push that switches off git-lfs too, and the big files stay on this computer. Without `cflk` in the `PATH` git refuses every commit there.
+
+Before each `git push` it asks the forge what that has, and for the newest state of everything locked: somebody may have locked another folder since, or taken older versions out of the history, and `git pull origin main` says nothing about that. That is one question, about half a second. No answer, no way to read the newest state (the key server does not answer, or the right was taken away), a locked folder that the forge has lost: then nothing goes out. `cflk save` does not need that question.
 
 It is there against accidents, not against a person who wants to, and it has limits:
 
 - A changed copy of a file from a locked folder is an ordinary new file. And the other way round: what is short may be the same by chance, as two links to a file of the same name; that is refused too.
 - Only git itself asks, from 2.54 on. A program with a git of its own (some editors have one) may not.
 - `git stash -u` and `git stash -a` do not ask either. What they take lies openly in the repository on this computer until the stash is dropped, and `-a` takes single locked files too, as it takes all ignored ones.
-- What the other side has already may go there again. When a branch or tag is new there, or anything would be refused, `cflk` asks the other side for that, because what this computer remembers may be old. That costs the push a moment; when no answer comes, nothing goes out. Nor when something locked has a newer state at the forge that cannot be read here, because the key server does not answer or the right was taken away: only that state says what was taken out of the history.
+- What the other side has already may go there again.
+- It looks only in a clone in which something locked is open. In any other one nothing holds back an old history. And whoever has no right to a folder is not told what lies in it, so not held back either.
 - A refused push also ends the `git push` that it belongs to, because git would go on to git-lfs, and that would send the big files all the same. This works on Linux only.
 
 ## The emergency key
@@ -205,7 +208,7 @@ It saves what is new, joins it with what others did, and fetches the big files. 
 - **Everybody else** says `cflk open` and then `git pull`. The first one hears that it was unlocked and takes the files away, the second one brings them as ordinary ones. That happens only when all of them are saved and the ordinary folder is at the forge; until then nothing changes there.
 - **Who has something in it that is not saved** is told so by every `cflk` command: `cflk unlock contracts` there too, then `git commit` and `git pull`. So git joins both, and what both have changed is for a person to decide, as always.
 - Folders locked inside it stay locked.
-- Its older versions stay locked at the forge. `cflk git cflk/<number> log` reads them, `cflk git cflk/<number> show <commit>:<file>` prints one, and `git push origin :refs/heads/cflk/<number>` lets the forge forget them.
+- Its older versions stay locked at the forge. `cflk git cflk/<number> log` reads them, `cflk git cflk/<number> show <commit>:<file>` prints one, and `git push origin :refs/heads/cflk/<number>` lets the forge forget them, once everybody has gone over.
 - A locking that broke off before the forge had anything of it goes back the same way.
 - Every computer needs `cflk` 0.3 for this: an older one says that the folder was locked by a newer version, and leaves it alone.
 

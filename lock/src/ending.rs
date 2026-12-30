@@ -166,7 +166,7 @@ impl Outer {
 
     /// Takes away here what keeps ended folders apart, where the time has come for that. `open`: only a person's own `cflk open` may take files away.
     pub fn let_go_ended(&self, open: bool) -> Result<()> {
-        let mut fetched = None;
+        let mut fetched = false;
         for u in self.units()? {
             let memo = u.memo()?;
             if memo.ending && !memo.head.ended {
@@ -195,16 +195,14 @@ impl Outer {
                 }
                 // Also when another working copy of this repository has let go of it already, and has perhaps committed the ordinary one: that may go away again there, and until the
                 // forge has it, the files here are the only open ones.
-                let (forge, news) = match &around.unit {
-                    // `cflk` has brought its newest state already, and that is the name of the forge in there
-                    Some(_) => ("origin", false),
-                    None => {
-                        let forge = self.store.remote()?;
-                        let once = || around.fetch(forge).is_ok(); // without a line, what was fetched last counts
-                        (forge, *fetched.get_or_insert_with(once))
-                    }
+                let forge = match &around.unit {
+                    Some(_) => "origin", // its name in every locked folder, and `cflk` has brought the newest state already
+                    None => self.store.remote()?,
                 };
-                if !around.comes(forge, news)? {
+                if around.unit.is_none() && !std::mem::replace(&mut fetched, true) {
+                    let _ = around.fetch(forge); // without a line, what was fetched last counts
+                }
+                if !around.comes(forge)? {
                     continue;
                 }
                 // Also in a locked folder, which `cflk` itself joins: as new files on both sides, all that has changed since would have to be decided by hand.

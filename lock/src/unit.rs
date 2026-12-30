@@ -491,14 +491,10 @@ impl Unit {
         // or deleted on one side).
         self.decided(look)?;
         git::no_lfs_extension()?;
-        // it would arrive as an empty folder with a number, and its content would be missing for everybody else without a word
-        let own = |n: &str| {
-            anyhow!("{place}/{n} is a repository of its own; its content would not be locked. Lock it by itself, or put it elsewhere")
-        };
         let mut written = look.written.iter().map(|n| n.as_bytes());
         // git gives it a `/` at the end, and no other name has that
         if let Some(n) = written.find_map(|n| n.strip_suffix(b"/")) {
-            return Err(own(&shown(os(n))));
+            return Err(foreign(place, &shown(os(n))));
         }
         if self.file {
             let name = self.name();
@@ -536,7 +532,7 @@ impl Unit {
         for pair in staged.chunks(2) {
             // somebody has noted one himself, or the repository around it had it
             if pair[0].split(' ').nth(1) == Some("160000") {
-                return Err(own(pair.get(1).map_or("", |n| n)));
+                return Err(foreign(place, pair.get(1).map_or("", |n| n)));
             }
         }
         for i in outer.within(self)? {
@@ -1207,6 +1203,11 @@ impl Rule {
 /// A name as git gives it: any bytes.
 pub fn os(name: &[u8]) -> &std::ffi::OsStr {
     std::os::unix::ffi::OsStrExt::from_bytes(name)
+}
+
+/// It would arrive as an empty folder with a number, and its content would be missing for everybody else without a word.
+pub fn foreign(place: &str, n: &str) -> anyhow::Error {
+    anyhow!("{place}/{n} is a repository of its own; its content would not be locked. Lock it by itself, or put it elsewhere")
 }
 
 /// A name for the terminal, which obeys some signs.

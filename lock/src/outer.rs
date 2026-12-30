@@ -7,11 +7,12 @@ use crate::{
     keys::{key_name, KeyError, KeyServer},
     lfs,
     memo::{Laying, Memo, Where},
+    older::word,
     place::no_link_on,
     side_by_side,
     store::{check_place, is_number, random_hex, Head, Store},
     sync::{Again, Want},
-    unit::{about, beneath, names, os, shown, split, Look, Unit},
+    unit::{about, beneath, foreign, names, os, shown, split, Look, Unit},
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
@@ -78,49 +79,47 @@ impl Around {
             .any(|l| !(l.starts_with("160000 ") && l.ends_with(&pointer))))
     }
 
-    /// What the open branch follows: where, and which one there. A further working copy has a new branch that mostly follows none, or another one on this computer (`.`), and
-    /// that says nothing about the forge.
-    fn follows(&self) -> Option<(String, String)> {
+    /// The branch of the forge that the open one follows. None: it follows none, as mostly in a further working copy; or one on this computer (`.`) or of another remote, and those
+    /// say nothing about the forge.
+    fn follows(&self, forge: &str) -> Option<String> {
         let git = &self.git;
         let branch = git.out(&["symbolic-ref", "--short", "HEAD"]).ok()?;
-        let ask = |what| git.out(&["config", "--get", &format!("branch.{branch}.{what}")]);
-        let from = ask("remote").ok().filter(|r| r != ".")?;
-        Some((from, ask("merge").ok()?))
+        let ask = |what| {
+            let name = format!("branch.{branch}.{what}");
+            git.out(&["config", "--get", &name]).ok()
+        };
+        ask("remote").filter(|r| r == forge)?;
+        Some(ask("merge")?.strip_prefix("refs/heads/")?.into())
     }
 
     /// Fetches the branch that this one follows, or else all branches of the forge. Never the locked ones: with an archive in them that would take hours.
     pub fn fetch(&self, forge: &str) -> Result<()> {
-        let all = format!("+refs/heads/*:refs/remotes/{forge}/*");
-        let one = self.follows();
-        let what = match &one {
-            Some((from, one)) => vec![from.as_str(), one],
-            None => vec![forge, &all, "^refs/heads/cflk/*"],
-        };
-        let how = ["fetch", "-q", "--no-tags"];
-        self.git.out(&[&how[..], &what].concat()).map(drop)
+        let one = self.follows(forge).unwrap_or("*".into());
+        let one = format!("+refs/heads/{one}:refs/remotes/{forge}/{one}");
+        let locked = "^refs/heads/cflk/*";
+        self.git
+            .out(&["fetch", "-q", "--no-tags", forge, &one, locked])
+            .map(drop)
     }
 
-    /// Whether something was put openly at that place in what the forge has and is not joined here yet. Also when it is gone from there again by now, renamed or locked
-    /// anew: then nothing more comes, and nothing has to be waited for. `fetched`: whether `fetch` has just been well. Only then `FETCH_HEAD` is of the forge; otherwise it may
-    /// be from any other clone. It is needed where a branch follows an address, for that has no name here.
-    pub fn comes(&self, forge: &str, fetched: bool) -> Result<bool> {
+    /// Whether the forge has something openly at that place that is not joined here yet, by what was fetched from there last. Also when it is gone from there again by now,
+    /// renamed or locked anew: then nothing more comes, and nothing has to be waited for.
+    pub fn comes(&self, forge: &str) -> Result<bool> {
         let git = &self.git;
-        let mut from = vec![];
-        let follows = self.follows().is_some();
-        for (up, counts) in [("@{upstream}", follows), ("FETCH_HEAD", fetched)] {
-            if counts {
-                let what = ["rev-parse", "-q", "--verify", &format!("{up}^{{commit}}")];
-                from.extend(git.out(&what));
+        let mut from = match self.follows(forge) {
+            Some(one) => {
+                let up = format!("refs/remotes/{forge}/{one}");
+                if !git.there(&up)? {
+                    return Ok(false);
+                }
+                vec![up]
             }
-        }
-        if !follows {
             // which one he will join cannot be known
-            from.push(format!("--exclude=refs/remotes/{forge}/cflk/*"));
-            from.push(format!("--glob=refs/remotes/{forge}"));
-        }
-        if from.is_empty() {
-            return Ok(false);
-        }
+            None => vec![
+                format!("--exclude=refs/remotes/{forge}/cflk/*"),
+                format!("--glob=refs/remotes/{forge}"),
+            ],
+        };
         if git.there("HEAD")? {
             from.push("^HEAD".into());
         }
@@ -633,7 +632,7 @@ impl Outer {
                 None,
             )?
         };
-        let tracked = tracked(&around, path)?;
+        let tracked = tracked(&around, path, &place)?;
         if making.is_none() {
             let at = self.where_is(&place, &id)?;
             let head = Head::first(&id, at.clone(), kind.is_file(), emergency);
@@ -774,7 +773,7 @@ impl Outer {
         if again {
             self.back(keys, u)?;
             // what was committed around it meanwhile would otherwise be nowhere after this
-            let tracked = tracked(&around, &u.way())?;
+            let tracked = tracked(&around, &u.way(), place)?;
             if u.commit(self, &u.look()?, "Save", &tracked)? {
                 eprintln!("cflk: {place} has changed since; `cflk save` sends that");
             }
@@ -806,7 +805,7 @@ impl Outer {
         if !old.unwrap_or_default().is_empty() {
             let whose = match &around.unit {
                 Some((_, it)) => format!("in the history of {it}, for everybody who may open that"),
-                None => format!("open in the repository's history, at the forge too; `cflk lock --older {place}` shows how these are locked as well"),
+                None => format!("open in the repository's history, at the forge too; `cflk lock --older {}` shows how these are locked as well", word(place)),
             };
             eprintln!(
                 "cflk: {place} is locked from now on. Its older versions still stand {whose}."
@@ -1143,18 +1142,23 @@ fn private(dir: &Path) -> Result<()> {
 }
 
 /// What the repository around it holds of a folder, as names in the folder. It goes along, also when an ignore list names it.
-fn tracked(around: &Around, path: &Path) -> Result<Vec<OsString>> {
-    let all = around
-        .git
-        .bytes(&["ls-files", "-z", "--", &around.inside], None)?;
+fn tracked(around: &Around, path: &Path, place: &str) -> Result<Vec<OsString>> {
+    let ask = ["ls-files", "-s", "-z", "--", &around.inside];
+    let all = around.git.bytes(&ask, None)?;
     let over = format!("{}/", around.inside);
     let mut out = Vec::new();
-    for n in all
-        .split(|b| *b == 0)
-        .filter_map(|n| n.strip_prefix(over.as_bytes()))
-    {
-        if git::lies(&path.join(os(n)))? {
-            out.push(os(n).to_os_string());
+    // "<mode> <object> <stage>", a tab, and the name
+    for l in all.split(|b| *b == 0) {
+        let mut parts = l.splitn(2, |b| *b == b'\t');
+        let name = parts.nth(1).and_then(|n| n.strip_prefix(over.as_bytes()));
+        let Some(n) = name.map(os) else { continue };
+        // A submodule. When it was never fetched here, an empty folder lies there or nothing at all, and its number would go out of the repository without a word.
+        let at = path.join(n);
+        if l.starts_with(b"160000 ") && guard::pointed_at(&at)?.is_none() {
+            return Err(foreign(place, &shown(n)));
+        }
+        if git::lies(&at)? {
+            out.push(n.to_os_string());
         }
     }
     Ok(out)

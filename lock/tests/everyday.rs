@@ -437,19 +437,29 @@ impl Day<'_> {
     fn for_a_while(&mut self, who: usize) {
         let place = self.place.clone();
         self.cflk(who, &["unlock", &place]);
-        // By chance one of its files may be the same as one in the folder that stays locked in it. That would be open for everybody then, so the guard asks for a word.
-        let ordinary = ["commit", "-qm", "an ordinary one"];
-        let o = self.all[who].command("git", &ordinary).output().unwrap();
-        if !o.status.success() {
+        // By chance one of its files may be the same as one in the folder that stays locked in it. That would be open for everybody then, so the guard asks for a word, before
+        // the commit and once more before the push: whoever pushes may be somebody else.
+        let mut asked = Vec::new();
+        for how in [
+            &["commit", "-qm", "an ordinary one"][..],
+            &["push", "-q", "origin", "HEAD:main"],
+        ] {
+            let o = self.all[who].command("git", how).output().unwrap();
+            asked.push(!o.status.success());
+            if o.status.success() {
+                continue;
+            }
             let said = String::from_utf8_lossy(&o.stderr);
             assert!(
                 said.contains("has the same content as a file in"),
                 "{said}\n{}",
                 self.told()
             );
-            self.all[who].run("git", &[&ordinary[..], &["--no-verify"]].concat());
+            // as it says; `--no-verify` would leave the big files here
+            let guard = format!("hook.cflk-{}.enabled=false", how[0]);
+            self.all[who].run("git", &[&["-c", &guard], how].concat());
         }
-        self.around(who);
+        assert_eq!(asked[0], asked[1], "{}", self.told());
         for other in (0..3).filter(|o| *o != who) {
             self.cflk(other, &["open"]);
             self.pull(other);

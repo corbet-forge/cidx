@@ -628,6 +628,8 @@ fn a_name_from_before_does_not_come_back_from_somebody_who_never_knew_it() {
     by(&anna, "Ada", "2022-01-01", "first");
     anna.write("old/law.txt", "old-name-words\n");
     by(&anna, "Ada", "2022-02-01", "a law");
+    anna.write("README.md", "open, more\n");
+    by(&anna, "Ada", "2022-03-01", "readme");
     std::fs::rename(anna.repo.join("old"), anna.repo.join("law")).unwrap();
     anna.write("law/law.txt", "new-name-words\n");
     anna.run("cflk", &["lock", "law"]);
@@ -678,6 +680,104 @@ fn a_name_from_before_does_not_come_back_from_somebody_who_never_knew_it() {
         );
         assert_eq!(open_at_the_forge(&w, "old"), "", "{how:?}");
     }
+
+    // Then he gets the new history with plain git, and that says nothing about what is locked. From then on all is new in what this computer remembers of `main`, also when he
+    // fetches only that one; and what was taken out goes on lying in his own.
+    ben.run("git", &["switch", "-q", "main"]);
+    let main = ben.run("git", &["rev-parse", "main"]);
+    let seen = ben.run("git", &["rev-parse", "origin/main"]);
+    for fetch in [&["fetch", "-q"][..], &["fetch", "-q", "origin", "main"]] {
+        for join in [&["merge", "-q", "--no-edit"][..], &["rebase", "-q"]] {
+            copy(&kept, &at);
+            for (name, was) in [("refs/remotes/origin/main", &seen), ("HEAD", &main)] {
+                ben.run("git", &["update-ref", name, was.trim()]);
+            }
+            ben.run("git", &["reset", "-q", "--hard"]);
+            ben.run("git", fetch);
+            ben.run("git", &[join, &["origin/main"]].concat());
+            let new = ["log", "--oneline", "origin/main..", "--", "old"];
+            assert!(!ben.run("git", &new).is_empty(), "{fetch:?} {join:?}");
+            // by a rebase they are other commits, and it is the content that tells it
+            let no = ben.fails("git", &["push", "-q", "origin", "main"]);
+            assert!(
+                no.contains("nothing was pushed"),
+                "{fetch:?} {join:?}: {no}"
+            );
+            assert_eq!(open_at_the_forge(&w, "old"), "", "{fetch:?} {join:?}");
+        }
+    }
+}
+
+/// Somebody works in the repository and knows one of the locked folders. Then somebody else locks another one, and he hears nothing of it: `git` does not say it, and he has not
+/// said `cflk open` since. At his place all of that still lies openly.
+#[test]
+fn what_is_locked_by_somebody_else_meanwhile_does_not_come_back_either() {
+    let w = World::new();
+    let anna = w.person("anna");
+    two_years(&anna);
+    anna.run("git", &["push", "-q", "origin", "HEAD:main"]);
+    anna.write("own/a.txt", "mine\n");
+    anna.run("cflk", &["lock", "own"]);
+    let [ben, dora] = ["ben", "dora"].map(|n| w.person(n));
+    for p in [&ben, &dora] {
+        p.run("cflk", &["open"]);
+        p.write(&format!("{}.txt", p.name), "open to everybody\n");
+        by(p, &p.name, "2023-03-01", "one that is not sent yet");
+    }
+    let old = ben.run("git", &["rev-parse", "HEAD"]);
+    let old = old.trim();
+    // what he is working at in that moment
+    ben.write("law/contract.txt", "words of a new contract\n");
+    by(&ben, "Ben", "2023-03-02", "contract");
+
+    anna.run("cflk", &["lock", "law"]);
+    by(&anna, "Anna", "2024-01-01", "law is locked");
+    anna.run("git", &["push", "-q"]);
+    let to_main = ["push", "-q", "origin", "HEAD:main"];
+    let pull = ["pull", "-q", "--no-rebase", "--no-edit"];
+    assert!(ben.fails("git", &pull).contains("CONFLICT"));
+    by(&ben, "Ben", "2024-01-02", "both, and mine stays");
+    let no = ben.fails("git", &to_main);
+    let why = "law/contract.txt lies in law, which somebody else has locked";
+    assert!(no.contains(why), "{no}");
+    assert!(!holds(&w.all_the_forge_sees(), "new contract"));
+    // nothing of that is in this one, and the forge has the old history itself: it goes
+    ben.run(
+        "git",
+        &["push", "-q", "origin", &format!("{old}:refs/heads/topic")],
+    );
+    ben.run("git", &["push", "-q", "origin", ":topic"]);
+
+    let said = older(&anna, &["--yes"]);
+    push(&anna, &said);
+    assert_eq!(open_at_the_forge(&w, "law"), "");
+    let id = format!("cflk-{}", anna.id("law"));
+    for (p, may) in [(&ben, true), (&dora, false)] {
+        if !may {
+            // who has no right to it is not told what it is, and can go on working
+            let mut keys = w.keys.lock().unwrap();
+            keys.refused.insert((p.name.clone(), id.clone()));
+        }
+        if may {
+            p.run("git", &["reset", "-q", "--hard", old]);
+            p.run("git", &pull);
+            let no = p.fails("git", &to_main);
+            assert!(no.contains("this has the old history in it"), "{no}");
+            assert!(no.contains("in which law stands openly"), "{no}");
+            assert_eq!(open_at_the_forge(&w, "law"), "");
+        }
+        p.run("git", &["fetch", "-q"]);
+        p.run("git", &["reset", "-q", "--hard", "origin/main"]);
+        p.write("more.txt", &p.name);
+        by(p, &p.name, "2024-02-01", "goes on");
+        w.keys.lock().unwrap().off = true;
+        let no = p.fails("git", &to_main);
+        let why = "somebody else has locked something in this repository; it cannot be read";
+        assert!(no.contains(why), "{no}");
+        w.keys.lock().unwrap().off = false;
+        p.run("git", &to_main);
+    }
+    assert_eq!(open_at_the_forge(&w, "law"), "");
 }
 
 /// Older versions stand openly at the forge, and nobody has taken them out. Then every branch may go on from them, and everybody else has pushed in the meantime.
@@ -703,12 +803,12 @@ fn a_new_branch_goes_on_from_what_the_forge_has() {
     );
     ben.write("ben.txt", "of Ben, more\n");
     by(&ben, "Ben", "2024-03-02", "more of Ben");
-    // Nothing is asked for a branch that git has just asked for, or the everyday push would take twice as long.
+    // The everyday push costs one question and nothing else.
     assert_eq!(
         asks(&ben, &["origin", "HEAD:refs/heads/topic"], true).0,
-        [""; 0]
+        ["ls-remote"]
     );
-    // It is asked when something goes there that is only remembered to be in another branch.
+    // Also when something goes there that is only remembered to be in another branch.
     ben.run("git", &["fetch", "-q"]);
     ben.run("git", &["merge", "-q", "--no-edit", "origin/main"]);
     assert_eq!(

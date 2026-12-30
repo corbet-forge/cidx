@@ -1146,6 +1146,67 @@ fn the_number_of_a_refused_locking_is_used_again_for_the_same_place() {
     assert!(!unused.exists());
 }
 
+/// Without the word of the forge nobody can tell whether something old would go out. So nothing goes: neither when it cannot be told which remote it is, nor when it has nothing of a
+/// locked folder any more.
+#[test]
+fn a_forge_that_nobody_knows_or_that_has_lost_the_folder_stops_a_push() {
+    let w = World::new();
+    let anna = two(&w);
+    let git = |args: &[&str]| anna.run("git", args);
+    anna.write("open.txt", "open\n");
+    git(&["add", "open.txt"]);
+    git(&["commit", "-qm", "open"]);
+    let address = git(&["remote", "get-url", "origin"]);
+    git(&["remote", "rename", "origin", "one"]);
+    git(&["remote", "add", "two", address.trim()]);
+    let push = ["push", "-q", "two", "HEAD:refs/heads/new"];
+    let no = anna.fails("git", &push);
+    assert!(no.contains("which of the remotes"), "{no}");
+    git(&["config", "cflk.remote", "one"]);
+    git(&push);
+
+    let gone = format!("refs/heads/cflk/{}", anna.id("law"));
+    w.git(&["-C", "forge.git", "update-ref", "-d", &gone]);
+    let push = ["push", "-q", "two", "HEAD:refs/heads/other"];
+    let no = anna.fails("git", &push);
+    assert!(no.contains("has nothing of law any more"), "{no}");
+    // as it says
+    anna.run("cflk", &["lock", "law"]);
+    git(&push);
+}
+
+/// What a refusal says for whoever means it is done here word by word. With `--no-verify` git would not ask git-lfs either, and that one sends the big files at this moment: the
+/// forge would have the note of the film, and nobody the film.
+#[test]
+fn what_is_meant_to_be_open_goes_out_whole() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    let film = "a long film ".repeat(200_000);
+    anna.write("law/film.mp4", &film);
+    anna.run("cflk", &["lock", "law"]);
+    anna.run("git", &["lfs", "install", "--local"]);
+    anna.run("git", &["lfs", "track", "*.mp4"]);
+    anna.write("open.mp4", &film);
+    anna.run("git", &["add", "-A"]);
+    for words in [
+        &["commit", "-qm", "meant"][..],
+        &["push", "-q", "origin", "HEAD:main"],
+    ] {
+        let no = anna.fails("git", words);
+        assert!(no.contains("open.mp4 has the same content"), "{no}");
+        let (_, way) = no.split_once("meant to be open: `git ").expect(&no);
+        let way = way.split('`').next().unwrap().split(' ');
+        let all: Vec<&str> = way.chain(words[1..].iter().copied()).collect();
+        anna.run("git", &all);
+    }
+    let note = anna.run("git", &["show", "HEAD:open.mp4"]);
+    let (_, number) = note.split_once("sha256:").unwrap();
+    let number = number.lines().next().unwrap();
+    let there = files(&w.forge().join("lfs/objects"));
+    assert!(there.iter().any(|f| f.ends_with(number)), "{there:?}");
+}
+
 /// A bad disk, or somebody who tidies up, has taken away the memo of a folder, and with it where that lies. The guard would let its files out, so nothing goes on until it is
 /// there again.
 #[test]

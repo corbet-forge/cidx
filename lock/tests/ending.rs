@@ -463,7 +463,7 @@ fn what_is_written_while_the_forge_is_asked_stays() {
     send(&anna);
     let file = ben.repo.join("law/a.txt");
     let write = format!("REAL \"$@\"; echo mine >> '{}'; exit 0", file.display());
-    let dir = bad_git(&ben, "--no-tags origin refs/heads/main", &write);
+    let dir = bad_git(&ben, "--no-tags origin +refs/heads/main:", &write);
     let (_, said) = with_bad_git(&ben, &dir, &["open"]);
     assert_eq!(ben.read("law/a.txt"), "one\nmine\n", "{said}");
     assert!(ben.has("law/run.sh") && ben.has("law/.git"), "{said}");
@@ -517,6 +517,31 @@ fn another_working_copy_waits_for_the_ordinary_one_too() {
     assert!(!there.has("law/a.txt"));
     there.run("git", &["merge", "-q", "--ff-only", main.trim()]);
     assert_eq!(there.read("law/a.txt"), "one\n");
+}
+
+/// Somebody works with a copy of the repository somewhere else (a fork), and his branch follows that one. Only the forge itself counts: what lies in the fork may be gone tomorrow.
+#[test]
+fn a_fork_does_not_say_that_the_ordinary_one_is_there() {
+    let w = World::new();
+    let (anna, ben) = world(&w);
+    w.git(&["init", "-q", "--bare", "fork.git"]);
+    let fork = w.forge().with_file_name("fork.git");
+    let fork = &format!("file://{}", fork.display());
+    ben.run("git", &["remote", "add", "fork", fork]);
+    ben.run("git", &["push", "-q", "-u", "fork", "HEAD:main"]);
+    anna.run("cflk", &["unlock", "law"]);
+    anna.run("git", &["commit", "-qm", "an ordinary folder again"]);
+    anna.run("git", &["push", "-q", fork, "HEAD:main"]);
+    for _ in 0..2 {
+        ben.run("cflk", &["open"]);
+        assert!(ben.has("law/a.txt") && ben.has("law/.git"));
+        ben.run("git", &["fetch", "-q", "fork"]);
+    }
+    anna.run("git", &["push", "-q", "origin", "HEAD:main"]);
+    ben.run("cflk", &["open"]);
+    assert!(!ben.has("law/a.txt"));
+    ben.run("git", &["pull", "-q", "--ff-only"]);
+    assert_eq!(ben.read("law/a.txt"), "one\n");
 }
 
 /// Locking it was killed in the moment in which the forge had just got it. With ordinary files beside that there would be two of them.
