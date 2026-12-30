@@ -145,6 +145,31 @@ pub fn speaks(c: &mut Command, language: &std::ffi::OsStr) {
     }
 }
 
+/// A folder for a world. In memory where there is some: they are small, many at a time, and each of them flushes all day, which writes terabytes to the disk in a
+/// week and makes every test wait. `CFLK_DISK=1` puts them on the disk all the same; that is due before a release.
+fn somewhere() -> tempfile::TempDir {
+    let memory = Path::new("/dev/shm");
+    if std::env::var_os("CFLK_DISK").is_some() || !memory.is_dir() {
+        return tempfile::tempdir().unwrap();
+    }
+    // a test that was killed leaves its worlds behind, and memory is not cleared by anybody
+    static CLEARED: std::sync::Once = std::sync::Once::new();
+    CLEARED.call_once(|| {
+        for e in std::fs::read_dir(memory).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let of = name
+                .strip_prefix("cflk-test-")
+                .and_then(|n| n.split_once('-'));
+            if of.is_some_and(|(pid, _)| !Path::new("/proc").join(pid).exists()) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    });
+    let name = format!("cflk-test-{}-", std::process::id());
+    let how = tempfile::Builder::new().prefix(&name).tempdir_in(memory);
+    how.unwrap()
+}
+
 impl World {
     pub fn new() -> World {
         World::named_by(&[])
@@ -152,7 +177,7 @@ impl World {
 
     /// `names`: how git shall name contents in this repository, `--object-format=sha256`.
     pub fn named_by(names: &[&str]) -> World {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = somewhere();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         for n in ["cflk", "git-remote-cflk"] {
@@ -383,6 +408,25 @@ impl Person<'_> {
 
     pub fn has(&self, name: &str) -> bool {
         self.repo.join(name).exists()
+    }
+
+    /// From now on this one works in a further working copy (`git worktree`) on the other one's computer.
+    pub fn sits_beside(&mut self, other: &Person) {
+        let repo = other.home.join("beside");
+        other.run("git", &["worktree", "add", "-q", repo.to_str().unwrap()]);
+        (self.home, self.repo) = (other.home.clone(), repo);
+    }
+
+    /// Where the repositories of the locked folders lie that are open in this working copy.
+    pub fn inside(&self) -> PathBuf {
+        let git = self.repo.join(".git");
+        let Ok(text) = std::fs::read_to_string(&git) else {
+            return git.join("cflk");
+        };
+        // "gitdir: <the first one>/.git/worktrees/<name>"
+        let at = Path::new(text.trim().strip_prefix("gitdir: ").unwrap());
+        let common = at.ancestors().nth(2).unwrap();
+        common.join("cflk/worktrees").join(at.file_name().unwrap())
     }
 
     /// The number of a locked folder, from `cflk status`.

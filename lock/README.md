@@ -10,6 +10,7 @@ cflk play films/summer.mkv          # watches a film that was left out, without 
 cflk save -m "new draft"            # commit and push, joined with what others did; or git itself: cd contracts && git commit … && git push
 cflk status
 cflk move contracts papers/old      # another name or place, here and for everybody
+cflk unlock contracts               # an ordinary folder again, for everybody
 cflk rule contracts                 # the exact lines for the key server that give somebody the right
 ```
 
@@ -78,7 +79,7 @@ It is there against accidents, not against a person who wants to, and it has lim
 
 ## The emergency key
 
-Its public half stands in the settings; the secret half belongs on paper or in a safe place away from the forge and the key server. It opens everything that was locked while its public half was set. With this program, on any clone:
+Its public half stands in the settings; the secret half belongs into a password manager, or wherever you keep what must never be lost, but not only onto the forge or the key server that it stands in for. It opens everything that was locked while its public half was set. With this program, on any clone:
 
 ```sh
 CFLK_EMERGENCY_FILE=/path/to/the/key cflk open
@@ -119,18 +120,18 @@ A change adds a small block. Blocks grow like the digits of a number: a new one 
 
 ## Every day
 
-- Git holds what is on an ignore list for worthless, and it asks nobody before it writes over it. So when the repository around it brings open files to the place of a locked folder, they go over the ones with the same names in there, also over work that is not saved. That happens when a version from before the locking is checked out, and when somebody who cannot see the locked folder commits files at that place and they are pulled. What was saved is safe: `cflk save` notices it, says how to get it back, and takes nothing of it in. So save before you switch to an old version. When git has taken files away with it on the way back, `cflk open` lays them out again; `cflk save` does not take that for deleting: when all files are missing, or one that once lay open in the repository around it, it asks for a clear word (`cflk git <folder> rm --cached <file>`). It asks for the same word when all files have other names now.
+- Git holds what is on an ignore list for worthless, and it asks nobody before it writes over it. So when the repository around it brings open files to the place of a locked folder, they go over the ones with the same names in there, also over work that is not saved. That happens when a version from before the locking is checked out, and when somebody who cannot see the locked folder commits files at that place and they are pulled. What was saved is safe: `cflk save` notices it, says how to get it back, and takes nothing of it in. So save before you switch to an old version. A `git pull` that only has to go forward refuses instead of writing over them, because `cflk` sets that for the branch that lies open (`branch.<name>.mergeOptions`); for a real merge and a rebase git has no such setting. When git has taken files away with it on the way back, `cflk open` lays them out again; `cflk save` does not take that for deleting: when all files are missing, or one that once lay open in the repository around it, it asks for a clear word (`cflk git <folder> rm --cached <file>`). It asks for the same word when all files have other names now.
 - The same rule of git inside a locked folder: a file there that is on an ignore list is on this computer only. When somebody else saves one of the same name, `cflk` joins nothing until yours is moved away; `git pull` in there would write over it.
 - `git clean -fdx` leaves a locked folder alone, but deletes a single locked file, as it does with all ignored files. `cflk open` brings back what was saved.
 - Where git-lfs is told to leave big files out until they are wanted (`git lfs install --skip-smudge`, or `GIT_LFS_SKIP_SMUDGE=1`), `cflk open` leaves them out as well: only their notes lie there, some hundred bytes each. `cflk open <file or folder>` fetches the ones you name. A newer version of one comes as a note again. Git's own commands inside a locked folder go by the variable only. A note that somebody moves in from another repository, or from one locked folder into another, is not saved, and `cflk` names it: fetch the big file first, then move that.
-- A film that was left out can be watched all the same: `cflk play <file>`. It asks the forge only for the parts that are watched, opens them in memory and gives them to a player on this computer; nothing of the film comes onto the disk, and jumping to another place takes about a second. It goes as well for music and for all else that the player can show. The forge needs an `https://` address for its big files and has to give single parts of them, as Forgejo does.
+- A film that was left out can be watched all the same: `cflk play <file>`. It asks the forge only for the parts that are watched, opens them in memory and gives them to a player on this computer (`mpv` or `vlc`, or the one in `cflk.player`); `cflk` writes nothing of the film onto the disk, and neither do these two by themselves. Jumping to another place takes about a second. When neither of them is there it opens in the browser, which is told to keep nothing, but may put parts of a film into files of its own while it plays; `cflk` says so then. It goes as well for music and for all else that the player can show. The forge needs an `https://` address for its big files and has to give single parts of them, as Forgejo does.
 - In a locked folder lies a small `.git` file, and with big files in there a `.gitattributes`, which says what is kept as one. Both are needed; whoever deletes them has them back after the next `cflk save`.
 - When both sides changed a file, `cflk save` stops until somebody has decided and said so with `cflk git <folder> add <file>`, also for films and scans. Those cannot be joined: yours stays in its place, and `cflk git <folder> checkout --theirs <file>` takes the other one. Of the `.gitattributes` in a locked folder the lines of both stay, and git goes by the last one that fits.
 - A program that has a file open while a newer one arrives goes on writing into the old one. `cflk` looks at the old ones once more at the end and keeps beside it what was written until then; what comes later is gone. So close a document before you fetch, as with git.
 - After somebody else has locked a folder that was open before: first `git pull`, then `cflk open`.
 - When something locked is moved by hand, alone or with the folder around it (`git mv`), it lies there with everything in it, but `cflk` still has the old name. `cflk status`, `cflk save`, `cflk open` and the guard then say where it lies and which `cflk move` tells everybody. A folder is known by its `.git` file, a single file only by its name.
 - `cflk move` tells the forge the new name. For the others the folder moves with their next `cflk open`. When something of theirs lies in the way there, theirs stays where it is and is kept up to date there. Nobody sees the place of a folder that he has no right to, so two may get the same one; `cflk open` says so, and `cflk move` parts them.
-- A further working copy of a repository (`git worktree add`) is like another computer: `cflk open` opens the folders there once more, and what is saved in one comes into the other with its next `cflk open`. What the first one has is copied from there, not fetched. `git worktree remove` would delete unsaved work in a locked folder without a word, as it does with everything that is ignored. So `cflk open` tells git to keep such a working copy, and the next `cflk save` in it that leaves nothing unsaved lifts that again.
+- A further working copy of a repository (`git worktree add`) is like another computer: `cflk open` opens the folders there once more, and what is saved in one comes into the other with its next `cflk open`. What the first one has is copied from there, not fetched. `git worktree remove` would delete unsaved work in a locked folder without a word, as it does with everything that is ignored. So `cflk` tells git to keep such a working copy before anything is opened or locked in it, and only a person lifts that: `cflk save && git worktree unlock .` in there, then `git worktree remove`.
 - The forge's web pages cannot show, search or review what is locked. They list the branches `cflk/<number>`; rules for branch names have to let them pass, and nobody may tidy them away.
 - Who does not want the locked blocks in a clone at all: `git config --add remote.origin.fetch '^refs/heads/cflk/*'`. Then `cflk status` cannot say how many more there are, and this clone does not help when the forge loses something.
 - `cflk tidy <folder>` packs everything into one block again. It is needed for two things only: to let go of versions no branch holds any more (the forge deletes the old blocks when it cleans up), and to free this computer's disk of the second copy git-lfs makes of every big file that is added; only copies go that the forge, asked for each, has in the right size. That it still has what it checked on arrival is taken on trust, as with every big file in Git.
@@ -146,7 +147,7 @@ A change adds a small block. Blocks grow like the digits of a number: a new one 
 
 ```sh
 mv contracts ../contracts.mine
-rm -rf .git/cflk/<number>                                    # git's message names it
+rm -rf .git/cflk/<number>         # git's message names it; of a further working copy: .git/cflk/worktrees/<name>/<number>
 cflk open
 rm ../contracts.mine/.git; cp -a ../contracts.mine/. contracts/
 cflk save
@@ -154,18 +155,22 @@ cflk save
 
 ## The way back
 
-A folder becomes an ordinary one again like this. Everybody who has it open saves first and does the first three lines too, before they fetch the new state of the repository.
-
 ```sh
-cflk status                                                  # names its number, cflk-<number>
-rm -f contracts/.git; rm -rf .git/cflk/<number>              # its files stay; its history goes, so keep that folder if it matters
-nano .git/info/exclude                                       # take out the lines that name it
-git push origin :refs/heads/cflk/<number>                    # the forge lets go of the blocks
-git add contracts && git commit                              # from here on it lies open in the repository
+cflk unlock contracts
+git commit -m "contracts is an ordinary folder again" && git push
 ```
 
-Folders locked inside it come first. A locking that broke off and is not wanted any more goes the same way; the forge may have nothing of it yet. To take `cflk` off a computer altogether, also take the guard out of the settings of each repository, or git refuses every commit there: `git config --remove-section hook.cflk-commit; git config --remove-section hook.cflk-push`.
+It saves what is new, joins it with what others did, and fetches the big files. Then the folder lies open: nothing is moved, its files are only noted for the next commit of the repository around it, or of the locked folder that it lies in. With big files in it the repository needs git-lfs (`git lfs install`).
 
-Not there yet: giving a folder a new key, one command for the way back, Windows and macOS.
+- **Everybody else** says `cflk open` and then `git pull`. The first one hears that it was unlocked and takes the files away, the second one brings them as ordinary ones. That happens only when all of them are saved and the ordinary folder is at the forge; until then nothing changes there.
+- **Who has something in it that is not saved** is told so by every `cflk` command: `cflk unlock contracts` there too, then `git commit` and `git pull`. So git joins both, and what both have changed is for a person to decide, as always.
+- Folders locked inside it stay locked.
+- Its older versions stay locked at the forge. `cflk git cflk/<number> log` reads them, `cflk git cflk/<number> show <commit>:<file>` prints one, and `git push origin :refs/heads/cflk/<number>` lets the forge forget them.
+- A locking that broke off before the forge had anything of it goes back the same way.
+- Every computer needs `cflk` 0.3 for this: an older one says that the folder was locked by a newer version, and leaves it alone.
+
+To take `cflk` off a computer altogether, also take the guard out of the settings of each repository, or git refuses every commit there: `git config --remove-section hook.cflk-commit; git config --remove-section hook.cflk-push`.
+
+Not there yet: giving a folder a new key, Windows and macOS.
 
 How it works inside, for whoever changes it: [INSIDE.md](INSIDE.md).

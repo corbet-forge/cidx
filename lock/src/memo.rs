@@ -116,11 +116,39 @@ pub struct Memo {
     #[serde(default)]
     pub commit: String,
     pub head: Head,
+    /// This computer makes an ordinary folder of it at this moment, see ending.rs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ending: bool,
+    /// It is one again here. Only its history still lies in its repository, and its number is known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub over: bool,
 }
 
 const NAME: &str = "memo.json";
 
 impl Memo {
+    /// Of one that has just begun here, and of which nothing lies here yet. `top`: see there.
+    pub fn new(top: String, at: Where, head: Head) -> Memo {
+        Memo {
+            file: head.file,
+            top,
+            at,
+            renamed: false,
+            wanted: None,
+            moving: None,
+            fitted: String::new(),
+            former: vec![],
+            locking: false,
+            hidden: vec![],
+            laying: Laying::Over,
+            notes: false,
+            commit: String::new(),
+            head,
+            ending: false,
+            over: false,
+        }
+    }
+
     /// None: there is none, so the folder was never made to its end. One that cannot be read is an error and never an empty one: everything that is
     /// not sent yet hangs on it.
     pub fn read(at: &Path) -> Result<Option<Memo>> {
@@ -210,22 +238,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         assert!(Memo::read(d.path()).unwrap().is_none());
         let head = Head::first("0123456789abcdef", Where::top("law"), false, vec![]);
-        let memo = Memo {
-            file: false,
-            top: "..".into(),
-            at: Where::top("law"),
-            renamed: false,
-            wanted: None,
-            moving: None,
-            fitted: String::new(),
-            former: vec![],
-            locking: false,
-            hidden: vec![],
-            laying: Laying::Over,
-            notes: false,
-            commit: String::new(),
-            head,
-        };
+        let memo = Memo::new("..".into(), Where::top("law"), head);
         memo.write(d.path()).unwrap();
         Memo::change(d.path(), |m| m.head.turn = 7).unwrap();
         let back = Memo::read(d.path()).unwrap().unwrap();

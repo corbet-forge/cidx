@@ -9,7 +9,7 @@
 //! this file: the guard has to know what is open in the others, and what lies in one need not come from the forge for the next.
 
 use crate::{
-    git::Repo,
+    git::{self, Repo},
     memo::{places, Memo},
     outer::Outer,
     store::{is_number, Store},
@@ -17,9 +17,10 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::File,
+    io::ErrorKind,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -87,19 +88,25 @@ fn lies_at(common: &Path, name: &OsStr) -> Result<PathBuf> {
 }
 
 /// Reads all memos of one working copy, in the order of their places. With each, whether the forge has something of it. `top`: where that working copy lies.
+/// `over`: only those of which nothing but the history lies here, because they are ordinary folders again.
 pub fn read(
     common: &Path,
     home: &Path,
     store: &Arc<Store>,
+    over: bool,
     top: impl Fn(&Memo) -> PathBuf,
 ) -> Result<Vec<(Unit, bool)>> {
     let mut memos = BTreeMap::new();
-    for e in std::fs::read_dir(home).into_iter().flatten() {
+    let all = match std::fs::read_dir(home) {
+        Err(e) if e.kind() == ErrorKind::NotFound => None, // nothing was ever locked here
+        all => Some(all.with_context(|| home.display().to_string())?),
+    };
+    for e in all.into_iter().flatten() {
         let at = e?.path();
         let id = at.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         if is_number(id) {
             // one without a memo was never made to its end, see `Outer::open_new`
-            if let Some(m) = Memo::read(&at)? {
+            if let Some(m) = Memo::read(&at)?.filter(|m| m.over == over) {
                 memos.insert(id.to_string(), (at.clone(), m));
             }
         }
@@ -129,7 +136,7 @@ pub fn read(
 /// The names of the further working copies that something locked was opened in.
 fn further(common: &Path) -> Result<Vec<OsString>> {
     match std::fs::read_dir(common.join("cflk/worktrees")) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
         all => all?.map(|e| Ok(e?.file_name())).collect(),
     }
 }
@@ -147,7 +154,7 @@ fn elsewhere(common: &Path, but: &Path) -> Result<Vec<(Unit, bool)>> {
         // of one that is gone nothing lies there any more, but what was saved in it still counts
         let gone = home.join("nowhere");
         let top = of.map(|name| lies_at(common, name).unwrap_or(gone));
-        out.extend(read(common, &home, &store, |m| {
+        out.extend(read(common, &home, &store, false, |m| {
             top.clone().unwrap_or_else(|| PathBuf::from(&m.top))
         })?);
     }
@@ -168,19 +175,23 @@ pub fn near(u: &Unit) -> Result<Vec<Unit>> {
 }
 
 /// What git says to somebody who wants to remove such a working copy.
-const WHY: &str = "something locked is open in here, and git does not see what is not saved of it. First `cflk save` in there";
+const WHY: &str = "something locked is open in here, and git does not see what is not saved of it. So in there first: `cflk save && git worktree unlock .`";
 
 impl Outer {
+    /// What is open in the other working copies. Not what is an ordinary folder again here: that others have not heard of it yet does not lock it.
     pub fn elsewhere(&self) -> Result<Vec<(Unit, bool)>> {
-        elsewhere(&self.common, &self.home)
+        let mut all = elsewhere(&self.common, &self.home)?;
+        all.retain(|(u, _)| !self.is_over(&u.id));
+        Ok(all)
     }
 
     fn is_further(&self) -> bool {
         self.git.dir != self.common
     }
 
-    /// `git worktree remove` asks before it deletes changed files, but not for ignored ones, and to git everything in a locked folder is that. So from the moment
-    /// that one is open here git is told to leave this working copy alone, until `cflk save` has found nothing that is only here.
+    /// `git worktree remove` asks before it deletes changed files, but not for ignored ones, and to git everything in a locked folder is that. So git is told to leave
+    /// this working copy alone, before the first place in it is hidden (`Outer::hide`), and again with each `cflk save`. Only a person lifts that: after a save somebody
+    /// goes on writing, and nobody would be there to notice it.
     pub fn keep(&self) -> Result<()> {
         let told = self.git.dir.join("locked");
         if !self.is_further() || told.exists() {
@@ -195,14 +206,15 @@ impl Outer {
         Ok(())
     }
 
-    /// Everything that is locked in here is at the forge: git may remove it again. Only when it was us who kept it from that.
-    pub fn need_not_keep(&self) {
+    /// Nothing locked is open in here any more, so git sees again all that lies here. Only when it was us who told it to leave this one alone.
+    pub fn need_not_keep(&self) -> Result<()> {
         let told = std::fs::read_to_string(self.git.dir.join("locked"));
-        if self.is_further() && told.is_ok_and(|t| t.trim_end() == WHY) {
+        if self.is_further() && self.all()?.is_empty() && told.is_ok_and(|t| t.trim_end() == WHY) {
             if let Some(top) = self.top.to_str() {
                 self.git.ok(&["worktree", "unlock", top]);
             }
         }
+        Ok(())
     }
 
     /// What is left of working copies that are gone. It holds the open content of locked folders, and for an archive that is a lot; so it goes too, unless something
@@ -222,7 +234,7 @@ impl Outer {
             let name = name.to_string_lossy();
             match only_there(&self.common, &home) {
                 Ok(only) if only.is_empty() => std::fs::remove_dir_all(&home)?,
-                Ok(only) => eprintln!("cflk: {}: this was open in the working copy {name}, which is gone, and something that was committed there never came to the forge. `git worktree add <folder>/{name}` makes that one again; then `cflk open` and `cflk save` in it", only.join(", ")),
+                Ok(only) => eprintln!("cflk: {}: this was open in the working copy {name}, which is gone, and something that was committed or put aside there never came to the forge. `git worktree add <folder>/{name}` makes that one again; then `cflk open` and `cflk save` in it. If nobody needs that any more: `rm -r {}`", only.join(", "), home.display()),
                 Err(e) => eprintln!("cflk: {} is what is left of a working copy that is gone, and it cannot be read: {e:#}", home.display()),
             }
         }
@@ -240,21 +252,29 @@ fn at_work(home: &Path) -> bool {
 
 /// The places of what was locked in a working copy and has something that the forge does not have.
 fn only_there(common: &Path, home: &Path) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for e in std::fs::read_dir(home)? {
-        let name = e?.file_name();
-        // put aside by `Outer::open_new`, because nobody could tell what it is
-        if name.to_string_lossy().contains(".kept-") {
-            out.push(name.to_string_lossy().into_owned());
+    let (mut out, mut known) = (Vec::new(), BTreeSet::new());
+    let store = Arc::new(Store::at(common, home));
+    // also of those that are ordinary folders again: what was committed in them before may never have come to the forge
+    for over in [false, true] {
+        for (u, sent) in read(common, home, &store, over, |_| home.join("nowhere"))? {
+            // branches, tags, a commit that no branch names; and with the reflog what was put aside: of several stashes only the last one has a name of its own
+            let mine = ["rev-list", "-n1", "--all", "--reflog"];
+            let ask = [&mine[..], &["--not", "--glob=refs/cflk/seen"]].concat();
+            let noted = ["diff", "--cached", "--quiet", "--no-ext-diff"];
+            if git::lies(&u.git.dir)?
+                && (!sent || !u.git.out(&ask)?.is_empty() || !(over || u.git.yes(&noted)?))
+            {
+                out.push(u.place);
+            }
+            known.insert(u.id);
         }
     }
-    let store = Arc::new(Store::at(common, home));
-    for (u, sent) in read(common, home, &store, |_| home.join("nowhere"))? {
-        // branches, tags, a stash, or a commit that no branch names
-        let ask = ["rev-list", "-n1", "--all", "--not", "--glob=refs/cflk/seen"];
-        let noted = ["diff", "--cached", "--quiet", "--no-ext-diff"];
-        if !sent || !u.git.out(&ask)?.is_empty() || !u.git.yes(&noted)? {
-            out.push(u.place);
+    for e in std::fs::read_dir(home)? {
+        // put aside by `Outer::open_new`, or without a memo: nobody can tell what it is
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.contains(".kept-") || (is_number(&name) && !known.contains(&name)) {
+            out.push(name);
         }
     }
     Ok(out)

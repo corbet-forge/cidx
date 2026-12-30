@@ -504,6 +504,177 @@ fn renaming() {
     });
 }
 
+/// Two working copies of one repository. In the further one git has to keep its hands off (`git worktree remove`) before anything there is hidden from it.
+#[test]
+fn in_a_further_working_copy() {
+    every_moment(|how, first, step| {
+        let w = World::new();
+        let anna = w.person("anna");
+        anna.begin();
+        let repo = anna.home.join("second");
+        anna.run("git", &["worktree", "add", "-q", repo.to_str().unwrap()]);
+        let there = Person {
+            world: &w,
+            name: anna.name.clone(),
+            home: anna.home.clone(),
+            repo,
+            more: anna.more.clone(),
+        };
+        let told = anna.repo.join(".git/worktrees/second/locked");
+        let list = anna.repo.join(".git/info/exclude");
+        let mut came = 0;
+        for n in (first..).step_by(step) {
+            let when = format!("{how:?} {n}");
+            let kept = |f: &str| {
+                let hidden = fs::read_to_string(&list).unwrap();
+                let hidden = hidden.lines().any(|l| l == format!("/{f}"));
+                assert!(!hidden || told.exists(), "{when}: {f} is hidden, not kept");
+            };
+            let lift = || {
+                if told.exists() {
+                    anna.run("git", &["worktree", "unlock", "../second"]);
+                }
+            };
+            // locked in the further one, then opened in the first one; and the other way round
+            let mut died = false;
+            for (f, p, q) in [
+                (format!("f{n}"), &there, &anna),
+                (format!("g{n}"), &anna, &there),
+            ] {
+                p.write(&format!("{f}/a.txt"), format!("text {n}\n"));
+                p.write(&format!("{f}/in/i.txt"), "inner\n");
+                p.run("cflk", &["lock", &format!("{f}/in")]);
+                lift();
+                let first = dies(p, how, n, &["lock", &f]);
+                if p.repo == there.repo {
+                    kept(&f);
+                }
+                if first {
+                    let o = go_on(p, &["lock", &f]);
+                    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+                    assert!(
+                        o.status.success() || said.contains("is locked already"),
+                        "{when}: {said}"
+                    );
+                }
+                goes_on(p, &["save"], &when);
+                assert!(told.exists() || p.repo != there.repo, "{when}");
+                tidy_up(p);
+                lift();
+                let second = dies(q, how, n, &["open"]);
+                if q.repo == there.repo && q.repo.join(&f).exists() {
+                    kept(&f);
+                }
+                goes_on(q, &["open"], &when);
+                tidy_up(q);
+                for one in [p, q] {
+                    assert_eq!(
+                        one.read(&format!("{f}/a.txt")),
+                        format!("text {n}\n"),
+                        "{when}"
+                    );
+                    assert_eq!(one.read(&format!("{f}/in/i.txt")), "inner\n", "{when}");
+                    quiet(one, &when);
+                }
+                assert!(told.exists() || q.repo != there.repo, "{when}");
+                died |= first || second;
+            }
+            came += usize::from(died);
+            if !died {
+                break;
+            }
+        }
+        came
+    });
+}
+
+/// An ordinary folder again: for whoever unlocks it, and then for somebody else.
+#[test]
+fn unlocking() {
+    every_moment(|how, first, step| {
+        let w = World::new();
+        let (anna, ben) = (w.person("anna"), w.person("ben"));
+        anna.begin();
+        let mut came = 0;
+        for n in (first..).step_by(step) {
+            let (when, f) = (format!("{how:?} {n}"), format!("f{n}"));
+            for (name, text) in [
+                ("a.txt", "old\n"),
+                ("sub/b.txt", "deep\n"),
+                ("in/i.txt", "inner\n"),
+            ] {
+                anna.write(&format!("{f}/{name}"), text);
+            }
+            if lfs_is_here() {
+                anna.write(&format!("{f}/film.mkv"), film(n as u8));
+            }
+            anna.run("cflk", &["lock", &format!("{f}/in"), &f]);
+            ben.run("cflk", &["open"]);
+            anna.write(&format!("{f}/a.txt"), format!("newer {n}\n"));
+            let right = |p: &Person, when: &str| {
+                let read = |name: &str| p.read(&format!("{f}/{name}"));
+                assert_eq!(read("a.txt"), format!("newer {n}\n"), "{when}");
+                assert_eq!(read("sub/b.txt"), "deep\n", "{when}");
+                assert_eq!(read("in/i.txt"), "inner\n", "{when}");
+                if lfs_is_here() {
+                    let there = fs::read(p.repo.join(&f).join("film.mkv")).unwrap();
+                    assert!(there == film(n as u8), "{when}: {} bytes", there.len());
+                }
+            };
+            let died = dies(&anna, how, n, &["unlock", &f]);
+            right(&anna, &when);
+            if died {
+                came += 1;
+                // it may have come to its end but for the last word
+                let o = go_on(&anna, &["unlock", &f]);
+                let said = String::from_utf8_lossy(&o.stderr).into_owned();
+                assert!(
+                    o.status.success() || said.contains("is not locked, or not open here"),
+                    "{when}: {said}"
+                );
+                right(&anna, &when);
+            }
+            // all of it goes into the repository around it, and nothing of the one that stays locked
+            let noted = anna.run("git", &["status", "--porcelain", "-uall"]);
+            let has = |name: &str| noted.contains(&format!("A  {f}/{name}\n"));
+            assert!(has("a.txt") && has("sub/b.txt"), "{when}: {noted}");
+            assert!(!lfs_is_here() || has("film.mkv"), "{when}: {noted}");
+            assert!(
+                !noted.contains("??") && !noted.contains("/in/"),
+                "{when}: {noted}"
+            );
+            tidy_up(&anna);
+            anna.run("git", &["commit", "-qm", "open again"]);
+            anna.run("git", &["push", "-q", "origin", "HEAD"]);
+
+            let killed = dies(&ben, how, n, &["open"]);
+            goes_on(&ben, &["open"], &when);
+            tidy_up(&ben);
+            // the one git that cflk starts out there, `git fetch`; for that git itself says what to do
+            for f in world::files(&ben.repo.join(".git/refs/remotes")) {
+                if f.extension().is_some_and(|e| e == "lock") {
+                    fs::remove_file(f).unwrap();
+                }
+            }
+            ben.run("git", &["pull", "-q"]);
+            right(&ben, &format!("{when}, ben"));
+            for p in [&anna, &ben] {
+                quiet(p, &when);
+                goes_on(p, &["save"], &when);
+                let status = p.run("cflk", &["status"]);
+                assert!(
+                    status.lines().all(|l| l.ends_with("saved")),
+                    "{when}: {status}"
+                );
+            }
+            if !died && !killed {
+                break;
+            }
+        }
+        came
+    });
+}
+
 /// Without power everything goes that is not on the disk yet, and of a file it may be the content that goes and the name that stays: then it lies there empty,
 /// and looks like somebody's change. So whatever cflk writes is flushed before it gets into its place, and before anything speaks of it: the journal of the new
 /// files, a branch of its commit, the memo of the branches and of what lies in its place. That cannot be tried here; but strace tells the order.

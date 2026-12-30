@@ -772,6 +772,9 @@ fn while_it_is_being_locked_nobody_commits_it_by_accident() {
     w.keys.lock().unwrap().off = true;
     anna.fails("cflk", &["lock", "law"]);
     assert_eq!(seen(), "?? law/\n");
+    // the number is not lost, and with it the key that may be at the server by now
+    let unused = anna.repo.join(".git/cflk/unused");
+    let number = fs::read_to_string(&unused).unwrap();
     // a person had hidden it before: that line stays
     let own = fs::read_to_string(&list).unwrap_or_default() + "/law\n";
     fs::write(&list, &own).unwrap();
@@ -781,10 +784,15 @@ fn while_it_is_being_locked_nobody_commits_it_by_accident() {
     // the big file has arrived, and then the line breaks
     w.keys.lock().unwrap().off = false;
     w.refuse(true);
-    anna.fails("cflk", &["lock", "law"]);
+    let said = anna.fails("cflk", &["lock", "law"]);
+    assert!(
+        said.contains("the same command once more sends other bytes"),
+        "{said}"
+    );
     assert_eq!(seen(), "");
     let said = anna.run("cflk", &["status"]);
     assert!(said.contains("law is not locked completely"), "{said}");
+    assert!(said.contains(&number) && !unused.exists(), "{said}");
     w.refuse(false);
     let _ = add_all_and_push(&anna, &w);
     // and the guard counts it already, for its own place and for copies
@@ -1108,4 +1116,26 @@ fn what_a_power_cut_left_does_not_stop_the_work_around_it() {
     anna.run("git", &["add", "copy.txt"]);
     let said = anna.fails("git", &["commit", "-qm", "copy"]);
     assert!(said.contains("copy.txt has the same content"), "{said}");
+}
+
+/// Its key is at the server already, and who may lock cannot delete it.
+#[test]
+fn the_number_of_a_refused_locking_is_used_again() {
+    let w = World::new();
+    let anna = w.person("anna");
+    anna.begin();
+    let unused = anna.repo.join(".git/cflk/unused");
+    anna.write("law/a.txt", "one\n");
+    anna.write("tax/b.txt", "two\n");
+    w.refuse(true);
+    anna.fails("cflk", &["lock", "law"]);
+    w.refuse(false);
+    let number = fs::read_to_string(&unused).unwrap();
+    anna.run("cflk", &["lock", "tax"]);
+    assert_eq!(anna.id("tax"), number);
+    // one that has arrived after all, while nobody looked, belongs to something
+    fs::write(&unused, &number).unwrap();
+    anna.run("cflk", &["lock", "law"]);
+    assert_ne!(anna.id("law"), number);
+    assert!(!unused.exists());
 }

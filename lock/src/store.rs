@@ -60,6 +60,10 @@ pub struct Head {
     pub name_key: String,
     /// The emergency keys, public halves. They travel with the folder, inside the lock: the forge cannot put in one of its own.
     pub emergency: Vec<String>,
+    /// It is an ordinary folder again (`cflk unlock`), and this is its last state. Such a head has the form 2: a `cflk` that does not know this word would leave it out
+    /// and go on saving, and then there would be two folders at one place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 impl Head {
@@ -78,6 +82,7 @@ impl Head {
             l: String::new(),
             name_key: random_hex(32),
             emergency,
+            ended: false,
         }
     }
 }
@@ -412,8 +417,9 @@ impl Store {
         if now.split_whitespace().next() != old {
             return Ok(false);
         }
+        // A forge that looks for secrets in what it gets sees only random bytes here, and these may look like one. Each lock is made with a new key, so the next try sends others.
         bail!(
-            "the forge did not take the locked blocks. {}",
+            "the forge did not take the locked blocks. If it says that it has found a secret in them: they look like one by chance, and the same command once more sends other bytes; refused again, it is something else. {}",
             String::from_utf8_lossy(&o.stderr).trim()
         )
     }
@@ -430,7 +436,7 @@ pub fn is_number(id: &str) -> bool {
 
 pub fn read_head(text: &[u8], unit: &str) -> Result<Head> {
     let h: Head = serde_json::from_slice(text).context("the head cannot be read")?;
-    if h.v != 1 {
+    if h.v != 1 + u32::from(h.ended) {
         bail!(
             "this folder was locked by a newer cflk (form {}); update the program",
             h.v

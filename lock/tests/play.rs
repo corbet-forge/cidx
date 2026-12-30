@@ -140,7 +140,11 @@ fn a_film_is_played_without_being_fetched() {
         }
         let (head, body) = p.ask("GET", None);
         assert!(head.starts_with("HTTP/1.1 200 ") && body == all, "{head}");
-        for l in ["Content-Type: video/x-matroska", "Accept-Ranges: bytes"] {
+        for l in [
+            "Content-Type: video/x-matroska",
+            "Accept-Ranges: bytes",
+            "Cache-Control: no-store",
+        ] {
             assert!(head.contains(l), "{head}");
         }
         let (head, body) = p.ask("HEAD", None);

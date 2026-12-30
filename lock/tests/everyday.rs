@@ -1,5 +1,6 @@
 //! What people do on an ordinary day, by chance: files of all kinds come, change, go and get other names, on three computers, and the third one leaves big files
-//! out. Now and then something happens to the folder as a whole. Nothing dies here. After every save all of them have the same, and nobody is told about any
+//! out. On every second day the second one is no computer but a further working copy on the first (`git worktree`). Now and then something happens to the folder as
+//! a whole: it moves, or it is an ordinary one for a while. Nothing dies here. After every save all of them have the same, and nobody is told about any
 //! trouble, but for two who have changed the same file at once. In the evening somebody opens all of it on a new computer.
 //! `CFLK_DAYS=200` makes more of them; one that went wrong comes again with `CFLK_DAY=<its number>`.
 
@@ -349,27 +350,30 @@ impl Day<'_> {
             self.log.len()
         );
         let p = &self.all[who];
-        match self.dice.next(6) {
+        match self.dice.next(8) {
             // work in the repository around it, on a branch, and then for everybody
             0 | 1 => {
                 p.write(&format!("{new}.txt"), "open\n");
+                let own = p.run("git", &["branch", "--show-current"]);
                 for args in [
                     &["switch", "-q", "-c", "draft"][..],
                     &["add", "-A"],
                     &["commit", "-qm", "open"],
-                    &["switch", "-q", "main"],
+                    &["switch", "-q", own.trim()],
                     &["merge", "-q", "--no-ff", "--no-edit", "draft"],
                     &["branch", "-q", "-d", "draft"],
-                    &["push", "-q", "origin", "main"],
                 ] {
                     p.run("git", args);
                 }
-                for p in &self.all {
-                    p.run("git", &["pull", "-q", "--ff-only"]);
-                    assert!(p.has(&format!("{new}.txt")));
+                self.around(who);
+                for other in 0..3 {
+                    self.pull(other);
+                    assert!(self.all[other].has(&format!("{new}.txt")));
                 }
-                self.log.push(format!("{}: {new}.txt around it", p.name));
+                let name = &self.all[who].name;
+                self.log.push(format!("{name}: {new}.txt around it"));
             }
+            6 | 7 => self.for_a_while(who),
             2 if self.inner.is_none() => {
                 let folder = self.dice.next(3) > 0;
                 let mut all = self.there(who, "", folder);
@@ -418,6 +422,66 @@ impl Day<'_> {
             }
         }
         None
+    }
+
+    /// The repository around it, to the forge and from there. A further working copy has a branch of its own.
+    fn around(&self, who: usize) {
+        self.all[who].run("git", &["push", "-q", "origin", "HEAD:main"]);
+    }
+
+    fn pull(&self, who: usize) {
+        self.all[who].run("git", &["pull", "-q", "--ff-only", "origin", "main"]);
+    }
+
+    /// An ordinary folder, for everybody, and then somebody locks it again. The one in it stays locked all the time.
+    fn for_a_while(&mut self, who: usize) {
+        let place = self.place.clone();
+        self.cflk(who, &["unlock", &place]);
+        self.all[who].run("git", &["commit", "-qm", "an ordinary one"]);
+        self.around(who);
+        for other in (0..3).filter(|o| *o != who) {
+            self.cflk(other, &["open"]);
+            self.pull(other);
+        }
+        let right = all_in(&self.law(who));
+        for p in &self.all {
+            let (has, said) = (all_in(&p.repo.join(&place)), p.run("cflk", &["status"]));
+            let seen = p.run("git", &["status", "--porcelain"]);
+            let good = has == right && !p.repo.join(&place).join(".git").exists();
+            assert!(
+                good && seen.is_empty() && !said.contains(&format!("  {place}  ")),
+                "{}: {seen}\n{said}\n{has:#?}\n{right:#?}\n{}",
+                p.name,
+                self.told()
+            );
+        }
+        // one of those who have the big files
+        let again = self.dice.next(2);
+        self.cflk(again, &["lock", &place]);
+        self.all[again].run("git", &["commit", "-qm", "locked again"]);
+        self.around(again);
+        for other in (0..3).filter(|o| *o != again) {
+            self.pull(other);
+            self.clear_the_way(other);
+            self.cflk(other, &["open"]);
+        }
+    }
+
+    /// `git pull` leaves what only this person has, and `cflk` opens nothing around it: it says what lies there, and the person moves it away.
+    fn clear_the_way(&mut self, who: usize) {
+        let mine = self.law(who).join("mine.tmp");
+        if !mine.exists() {
+            return;
+        }
+        let said = self.all[who].fails("cflk", &["open"]);
+        let told = format!(
+            "{}: something else lies there already (mine.tmp)",
+            self.place
+        );
+        assert!(said.contains(&told), "{said}\n{}", self.told());
+        fs::remove_file(mine).unwrap();
+        self.log
+            .push(format!("{}: moves mine.tmp away", self.all[who].name));
     }
 
     /// A new file, committed with git's own commands.
@@ -606,6 +670,10 @@ fn a_day(number: usize, rounds: usize) -> String {
     };
     day.all[2].more = vec![("GIT_LFS_SKIP_SMUDGE".into(), "1".into())];
     day.all[0].begin();
+    if number % 2 == 0 {
+        let (anna, others) = day.all.split_at_mut(1);
+        others[0].sits_beside(&anna[0]);
+    }
     day.all[0].write("law/.gitignore", "*.tmp\n");
     for _ in 0..day.dice.next(6) {
         day.step(0, "");
@@ -613,7 +681,7 @@ fn a_day(number: usize, rounds: usize) -> String {
     day.all[0].write(SINGLE, "a small one\n");
     day.cflk(0, &["lock", "law", SINGLE]);
     for who in [1, 2] {
-        day.all[who].run("git", &["pull", "-q", "--ff-only"]);
+        day.pull(who);
         day.cflk(who, &["open"]);
     }
     for _ in 0..rounds {

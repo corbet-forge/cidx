@@ -6,6 +6,7 @@
 //! What else has to be remembered about it stands in its memo (memo.rs).
 
 use crate::{
+    ending::ENDED,
     git::{self, lock_file, Hold, Repo},
     guard,
     join::{modes, Version},
@@ -80,13 +81,18 @@ pub struct Look {
 
 impl Look {
     /// Commits that the forge does not have, or the whole branch: also one without a commit of its own.
-    fn unsent(&self) -> bool {
+    pub fn unsent(&self) -> bool {
         self.apart.is_none_or(|(own, _)| own > 0)
     }
 
     /// Something that the forge does not have.
     pub fn news(&self) -> bool {
         self.gone || self.changed > 0 || self.unsent()
+    }
+
+    /// Nothing would be lost if all of it went from here. That nothing of it lies here any more is no loss.
+    pub fn clean(&self) -> bool {
+        !self.unsent() && self.written.is_empty() && (self.gone || self.changed == 0)
     }
 }
 
@@ -869,6 +875,9 @@ impl Unit {
                 .filter_map(|(_, no)| no.as_ref())
                 .find(|no| *no != FETCH_FIRST)
             {
+                if no == ENDED && self.memo()?.ending {
+                    return Ok(new); // from here it goes into the repository around it
+                }
                 bail!("{place}, {b}: {no}");
             }
             // somebody pushed before: theirs is here already, join it and try again
@@ -880,6 +889,15 @@ impl Unit {
         bail!("others save in {place} all the time; try again later")
     }
 
+    /// Puts right what was killed while files changed their places. False: nothing was.
+    pub fn mend(&self) -> Result<bool> {
+        let broken = self.broke_off()? || git::lies(&self.aside())?;
+        if broken {
+            drop(self.work(true)?); // it does that first
+        }
+        Ok(broken)
+    }
+
     /// Takes over what the forge has; own unsaved work is never touched. `look`: from just now.
     pub fn renew(
         &self,
@@ -887,10 +905,8 @@ impl Unit {
         outer: &Outer,
         mut look: Look,
     ) -> Result<&'static str> {
-        if self.broke_off()? || git::lies(&self.aside())? {
-            // killed in the middle of that, so what was seen just now is nobody's work
-            drop(self.work(true)?);
-            look = self.look()?;
+        if self.mend()? {
+            look = self.look()?; // what was seen just now is nobody's work
         }
         let both = "has changes on both sides: `cflk save` joins them";
         match (&look.branch, look.apart) {

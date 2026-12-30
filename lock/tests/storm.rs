@@ -1,6 +1,7 @@
 //! Three people do whatever comes to their mind with the same locked folders, one after the other or at the same time, and `cflk` is killed under their
 //! hands now and then. A book is kept of every word that somebody wrote. After each step each word is still there: in the files of whoever wrote it or in
-//! the history. In the end all have the same, a newcomer too, and nothing of it can be read at the forge or in the repository around.
+//! the history. In the end all have the same, a newcomer too, and nothing of it can be read at the forge or in the repository around. In every second storm the
+//! second one sits in a further working copy (`git worktree`) on the first one's computer.
 //!
 //! `CFLK_STORM=<seed>` repeats one storm, `CFLK_STORMS=<how many>` runs more of them, `CFLK_STEPS` makes them longer.
 
@@ -63,11 +64,7 @@ fn lying(dir: &Path) -> String {
 /// Every version of every file that a branch or git's list still names, of all locked folders of this person.
 fn history(p: &Person, only_forge: bool) -> String {
     let mut out = String::new();
-    for e in fs::read_dir(p.repo.join(".git/cflk"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    for e in fs::read_dir(p.inside()).into_iter().flatten().flatten() {
         let git = e.path().join("git");
         if !git.is_dir() {
             continue;
@@ -544,6 +541,10 @@ fn storm(seed: u64, steps: usize) {
         keys.refused
             .insert(("carl".into(), format!("cflk-{inner}")));
         drop(keys);
+        if seed % 2 == 0 {
+            let (anna, others) = s.all.split_at_mut(1);
+            others[0].p.sits_beside(&anna[0].p);
+        }
         for who in &s.all {
             who.p.run("git", &["pull", "-q", "origin", "main"]);
             who.p.run("cflk", &["open"]);

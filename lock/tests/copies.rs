@@ -2,7 +2,7 @@
 
 mod world;
 use std::path::Path;
-use world::{files, Person, World};
+use world::{Person, World};
 
 /// A further working copy of somebody's repository, as if it were one more person who works there.
 fn second<'a>(p: &Person<'a>, name: &str) -> Person<'a> {
@@ -188,10 +188,20 @@ fn git_does_not_remove_one_with_unsaved_work_in_it() {
     let remove = ["worktree", "remove", "../second"];
     there.run("cflk", &["open"]);
     let said = ben.fails("git", &remove);
-    assert!(said.contains("First `cflk save` in there"), "{said}");
+    assert!(
+        said.contains("`cflk save && git worktree unlock .`"),
+        "{said}"
+    );
     there.write("law/a.txt", "nearly lost\n");
     assert!(ben.fails("git", &remove).contains("cflk save"));
+    // a save does not lift it: somebody goes on writing after that, and nobody would notice
     there.run("cflk", &["save"]);
+    assert!(ben.fails("git", &remove).contains("cflk save"));
+    // and whoever has lifted it and then stays has it back with the next one
+    there.run("git", &["worktree", "unlock", "."]);
+    there.run("cflk", &["save"]);
+    assert!(ben.fails("git", &remove).contains("cflk save"));
+    there.run("git", &["worktree", "unlock", "."]);
     ben.run("git", &remove);
     assert!(!there.repo.exists());
     // what was left of it goes with the next `cflk open`; it held the open content
@@ -244,7 +254,7 @@ fn it_may_be_moved() {
     let w = World::new();
     let (anna, ben, there) = world(&w);
     there.run("cflk", &["open"]);
-    there.run("cflk", &["save"]); // or git leaves it where it is
+    there.run("git", &["worktree", "unlock", "."]); // or git leaves it where it is
     std::fs::create_dir(ben.home.join("deep")).unwrap();
     ben.run("git", &["worktree", "move", "../second", "../deep/third"]);
     let there = at(&ben, &ben.home.join("deep/third"));
@@ -286,7 +296,10 @@ fn what_lies_next_door_is_not_fetched_again() {
     assert!(std::fs::read(there.repo.join("law/film.mp4")).unwrap() == film);
     assert!(there.read("law/long.txt") == text);
     let asked = std::fs::read_to_string(&trace).unwrap();
-    assert!(asked.contains("cflk/worktrees/second") || !files(&there.repo).is_empty());
+    // git was sent to the first working copy for it
+    let there_it_lies = format!("/work/.git/cflk/{}/git ", ben.id("law"));
+    let sent = |l: &str| l.contains(" fetch ") && l.contains(&there_it_lies);
+    assert!(asked.lines().any(sent), "not fetched from next door");
     assert!(
         !asked.contains("--filter=blob:none"),
         "a block came from the forge"
@@ -349,4 +362,41 @@ fn a_repository_without_a_main_working_copy_has_them_too() {
         anna.run("cflk", &["open"]);
         assert_eq!(anna.read("law/a.txt"), relative);
     }
+}
+
+/// What stands on no branch any more, and what nobody can tell.
+#[test]
+fn what_was_put_aside_outlives_its_working_copy_too() {
+    let w = World::new();
+    let (_, ben, there) = world(&w);
+    there.run("cflk", &["open"]);
+    let law = |args: &[&str]| there.run("cflk", &[&["git", "law"], args].concat());
+    law(&["checkout", "-q", "--detach"]);
+    there.write("law/a.txt", "a try\n");
+    law(&["commit", "-qam", "a try"]);
+    law(&["checkout", "-q", "main"]);
+    ben.run("git", &["worktree", "remove", "-f", "-f", "../second"]);
+    let said = ben.run("cflk", &["open"]);
+    let left = ben.repo.join(".git/cflk/worktrees/second");
+    assert!(
+        said.contains("cflk: law: this was open in the working copy second"),
+        "{said}"
+    );
+    assert!(said.contains(&format!("`rm -r {}`", left.display())));
+    // as it says: whoever does not need it
+    std::fs::remove_dir_all(&left).unwrap();
+    assert!(!ben.run("cflk", &["open"]).contains("put aside"));
+    // one without a memo is not even known by name
+    let third = second(&ben, "third");
+    third.run("cflk", &["open"]);
+    let home = ben.repo.join(".git/cflk/worktrees/third");
+    let id = third.id("pass.txt");
+    std::fs::remove_file(home.join(&id).join("memo.json")).unwrap();
+    ben.run("git", &["worktree", "remove", "-f", "-f", "../third"]);
+    let said = ben.run("cflk", &["open"]);
+    assert!(
+        said.contains(&format!("cflk: {id}: this was open")),
+        "{said}"
+    );
+    assert!(home.join(&id).join("git").exists());
 }

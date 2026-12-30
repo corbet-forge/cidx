@@ -66,11 +66,9 @@ impl Outer {
         ensure!(there.is_file(), "{called} is no file");
         let Some((oid, size)) = lfs::note_at(path) else {
             // it lies here as a whole, and nothing is in the way of a player
-            return start(path.as_os_str())?
-                .0
-                .wait()
-                .map(drop)
-                .context("the player");
+            let ended = start(path.as_os_str())?.0.wait().context("the player")?;
+            ensure!(ended.success(), "the player: {ended}");
+            return Ok(());
         };
         let unit = self.holder(&place)?;
         let unit = unit.with_context(|| format!("{called} is only the note of a big file, and lies in no locked folder; `git lfs pull` fetches it"))?;
@@ -126,7 +124,13 @@ fn start(what: &OsStr) -> Result<(Child, bool)> {
     for (name, hands_on) in [("mpv", false), ("vlc", false), (open, true)] {
         match begin(Command::new(name).arg(what)) {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            r => return Ok((r.with_context(|| name.to_string())?, hands_on)),
+            r => {
+                let player = r.with_context(|| name.to_string())?;
+                if hands_on {
+                    eprintln!("cflk: neither mpv nor vlc is here, so whatever this computer opens it with plays it; a browser may keep parts of it on the disk");
+                }
+                return Ok((player, hands_on));
+            }
         }
     }
     bail!("no player was found: `git config --global cflk.player <command>` names one")
@@ -178,10 +182,13 @@ impl<R: Read + Seek + Send> Film<R> {
         let (mut player, hands_on) = start(address.as_ref())?;
         let ended = player.wait().context("the player")?;
         let played = hold(&self.asked).last.is_some();
+        ensure!(
+            ended.success() || (played && hands_on),
+            "the player: {ended}"
+        );
         if played && !hands_on {
             return Ok(()); // somebody has closed it
         }
-        ensure!(played || ended.success(), "the player: {ended}");
         eprintln!("cflk: the film can be seen as long as this runs; Ctrl-C ends it");
         loop {
             std::thread::sleep(Duration::from_millis(500));
@@ -221,10 +228,11 @@ impl<R: Read + Seek + Send> Film<R> {
                 None => break,
             }
         }
+        // a browser would put it into its store on the disk; not everything in one goes by this, so the README names it
         let mut say = |status: &str, more: &str, len: u64| {
             write!(
                 to,
-                "HTTP/1.1 {status}\r\n{more}Content-Length: {len}\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 {status}\r\n{more}Content-Length: {len}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
             )
         };
         let mut first = first.split(' ');

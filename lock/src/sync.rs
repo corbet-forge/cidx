@@ -1,6 +1,7 @@
 //! Fetching and pushing: between the open repository and the locked blocks at the forge.
 
 use crate::{
+    ending::ENDED,
     git::Repo,
     keys::KeyServer,
     lfs,
@@ -406,6 +407,15 @@ impl Unit {
         if !ask && said.iter().any(|(_, no)| no.is_some()) {
             return Ok(None); // refused only by what the forge has now, not by what was seen some time ago
         }
+        if head.ended {
+            // what the forge has already is well; for everything else there is no next state
+            for (name, no) in &mut said {
+                if no.is_none() && head.refs.get(name) != before.get(name) {
+                    *no = Some(ENDED.to_string());
+                }
+            }
+            return Ok(Some(said));
+        }
         let memo = self.memo()?;
         // Its whole way goes along with every push, also when only the folder around it was renamed: it is for those who may not open that one.
         let same = memo.wanted.is_none() && !head.at.differs(&memo.at, true);
@@ -431,6 +441,25 @@ impl Unit {
         Ok(self
             .send(keys, head, old.as_deref(), old.as_slice(), anew)?
             .then_some(said))
+    }
+
+    /// The last state of a folder that is an ordinary one from now on. False: somebody was faster, and theirs has to be taken in first.
+    pub fn end_for_all(&self, keys: &dyn KeyServer) -> Result<bool> {
+        let _one = self.alone()?;
+        self.store.make()?;
+        let known = match self.last()? {
+            Some(k) => Some(k),
+            None => self.bring_in(keys, None)?,
+        };
+        let (commit, mut head) = known.context("the forge has nothing of it")?;
+        (head.v, head.ended) = (2, true);
+        self.send(
+            keys,
+            head,
+            Some(&commit),
+            std::slice::from_ref(&commit),
+            false,
+        )
     }
 
     /// Sends a new state in place of `old`. False: somebody else was faster. `notes_of`: the states whose big files count as known, that one alone except

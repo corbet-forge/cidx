@@ -1,14 +1,14 @@
 //! The ordinary repository around all locked folders: which of them are here, where they lie, and how they are locked and opened.
 
 use crate::{
-    copies,
+    copies, ending,
     git::{self, Repo},
     guard,
     keys::{key_name, KeyError, KeyServer},
     memo::{Laying, Memo, Where},
     place::no_link_on,
     side_by_side,
-    store::{check_place, random_hex, Head, Store},
+    store::{check_place, is_number, random_hex, Head, Store},
     sync::Want,
     unit::{about, beneath, names, os, shown, split, Look, Unit},
 };
@@ -21,6 +21,9 @@ use std::{
     process::Stdio,
     sync::Arc,
 };
+
+/// The number of a locking that came to nothing.
+const UNUSED: &str = "cflk/unused";
 
 pub struct Outer {
     /// `.git`, the same for all working copies of a repository.
@@ -59,6 +62,53 @@ impl Around {
             .git
             .bytes(&["ls-files", "-z", "--", &self.inside], None)?;
         Ok(!all.is_empty())
+    }
+
+    /// What the open branch follows: where, and which one there. A further working copy has a new branch that mostly follows none.
+    fn follows(&self) -> Option<(String, String)> {
+        let git = &self.git;
+        let branch = git.out(&["symbolic-ref", "--short", "HEAD"]).ok()?;
+        let ask = |what| git.out(&["config", "--get", &format!("branch.{branch}.{what}")]);
+        Some((ask("remote").ok()?, ask("merge").ok()?))
+    }
+
+    /// Fetches the branch that this one follows, or else all branches of the forge. Never the locked ones: with an archive in them that would take hours.
+    pub fn fetch(&self, forge: &str) -> Result<()> {
+        let all = format!("+refs/heads/*:refs/remotes/{forge}/*");
+        let one = self.follows();
+        let what = match &one {
+            Some((from, one)) => vec![from.as_str(), one],
+            None => vec![forge, &all, "^refs/heads/cflk/*"],
+        };
+        let how = ["fetch", "-q", "--no-tags"];
+        self.git.out(&[&how[..], &what].concat()).map(drop)
+    }
+
+    /// Whether something was put openly at that place in what was fetched and is not joined here yet. Also when it is gone from there again by now, renamed or locked
+    /// anew: then nothing more comes, and nothing has to be waited for.
+    pub fn comes(&self, forge: &str) -> Result<bool> {
+        let git = &self.git;
+        let mut from = vec![];
+        // the second one: `git pull <where> <branch>`, without a branch that it follows always
+        for up in ["@{upstream}", "FETCH_HEAD"] {
+            let what = ["rev-parse", "-q", "--verify", &format!("{up}^{{commit}}")];
+            from.extend(git.out(&what));
+        }
+        if self.follows().is_none() {
+            // which one he will join cannot be known
+            from.push(format!("--exclude=refs/remotes/{forge}/cflk/*"));
+            from.push(format!("--glob=refs/remotes/{forge}"));
+        }
+        if from.is_empty() {
+            return Ok(false);
+        }
+        if git.there("HEAD")? {
+            from.push("^HEAD".into());
+        }
+        let mut ask = vec!["rev-list", "-1"];
+        ask.extend(from.iter().map(String::as_str));
+        ask.extend(["--", &self.inside]);
+        Ok(!git.out(&ask)?.is_empty())
     }
 
     /// Takes back a `git add -A` that came after something locked was moved there by hand. Not when its last version has something there too: that is another thing.
@@ -226,14 +276,14 @@ impl Outer {
         Ok(f)
     }
 
-    /// One `cflk open` or `cflk move` at a time in a working copy.
+    /// One `cflk open`, `cflk move` or `cflk unlock` at a time in a working copy.
     pub fn opening(&self) -> Result<File> {
         private(&self.common.join("cflk"))?;
         std::fs::create_dir_all(&self.home)?;
         let f = File::create(self.home.join("open.lock"))?;
         ensure!(
             f.try_lock().is_ok(),
-            "another `cflk open` or `cflk move` is at work here"
+            "another `cflk open`, `cflk move` or `cflk unlock` is at work here"
         );
         Ok(f)
     }
@@ -245,7 +295,9 @@ impl Outer {
 
     /// With each, whether the forge has something of it.
     fn read(&self) -> Result<Vec<(Unit, bool)>> {
-        copies::read(&self.common, &self.home, &self.store, |_| self.top.clone())
+        copies::read(&self.common, &self.home, &self.store, false, |_| {
+            self.top.clone()
+        })
     }
 
     /// The locked folders that are open here: without those whose first push never came to its end.
@@ -277,9 +329,14 @@ impl Outer {
 
     /// Everything that is locked inside this one and open here.
     pub fn within(&self, u: &Unit) -> Result<Vec<Unit>> {
-        let mut all = self.units()?;
-        all.retain(|i| !u.file && beneath(&i.place, &u.place));
-        Ok(all)
+        let mut out = Vec::new();
+        for i in self.units()? {
+            // one that is about to become a part of this one lies in it like every other folder
+            if !u.file && beneath(&i.place, &u.place) && !i.memo()?.ending {
+                out.push(i);
+            }
+        }
+        Ok(out)
     }
 
     /// The way of a path from the top of the repository; the top itself is an empty text.
@@ -401,6 +458,7 @@ impl Outer {
     /// Hides a place from what lies around it, and sets the guard up there: both before the first open file lies at that place. False: an ignore file brings it
     /// back in. Whoever calls this holds the lock of `alone`.
     pub fn hide(&self, place: &str, file: bool, id: &str) -> Result<bool> {
+        self.keep()?;
         let around = self.around(place, id)?;
         git::set_excluded(&around.list(), &git::hiding(&around.inside, file), true)?;
         guard::set_up(&around.dir)?;
@@ -521,7 +579,7 @@ impl Outer {
             !emergency.is_empty(),
             "no emergency key is named: `git config --global --add cflk.emergency age1pq…`"
         );
-        let id = begun.map_or_else(|| random_hex(8), |u| u.id);
+        let id = begun.map_or_else(|| self.new_number(), |u| u.id);
         let around = self.around(&place, &id)?;
         // now, and not after hours of sending
         if around.holds()? {
@@ -549,25 +607,12 @@ impl Outer {
         let tracked = tracked(&around, path)?;
         if making.is_none() {
             let at = self.where_is(&place, &id)?;
-            Unit::create(
-                self,
-                Memo {
-                    file: kind.is_file(),
-                    top: self.way_here(),
-                    at: at.clone(),
-                    renamed: false,
-                    wanted: None,
-                    moving: None,
-                    fitted: String::new(),
-                    former: vec![],
-                    locking: true,
-                    hidden: vec![],
-                    laying: Laying::Over,
-                    notes: false,
-                    commit: String::new(),
-                    head: Head::first(&id, at, kind.is_file(), emergency),
-                },
-            )?;
+            let head = Head::first(&id, at.clone(), kind.is_file(), emergency);
+            let memo = Memo {
+                locking: true,
+                ..Memo::new(self.way_here(), at, head)
+            };
+            Unit::create(self, memo)?;
         }
         let unit = self.all()?.into_iter().find(|u| u.id == id);
         let unit = unit.context("the new folder is gone")?;
@@ -654,10 +699,24 @@ impl Outer {
                 git::set_excluded(&list, &hidden, false)?;
             }
             let _ = std::fs::remove_dir_all(&unit.at); // only what was made here; the folder itself was not touched
+            let _ = std::fs::write(self.common.join(UNUSED), &unit.id);
             return Err(e);
         }
         self.end_lock(keys, &unit, false)?;
         Ok(unit.id)
+    }
+
+    /// The number for something that is locked for the first time. When the forge has refused the last one, there is a key for that at the server already, and who may
+    /// lock cannot delete it: so it is used now. Whoever calls this holds the lock of `alone`, or two would take the same.
+    fn new_number(&self) -> String {
+        let old = std::fs::read_to_string(self.common.join(UNUSED)).unwrap_or_default();
+        let _ = std::fs::remove_file(self.common.join(UNUSED));
+        // it may have arrived after all, late
+        let free = is_number(&old) && matches!(self.store.fetch(&old), Ok(None));
+        match free {
+            true => old,
+            false => random_hex(8),
+        }
     }
 
     /// Before an interrupted locking goes on: the repository around it may have been switched to another version meanwhile, and then git took files away.
@@ -700,7 +759,6 @@ impl Outer {
         u.change(|m| m.locking = false)?;
         // what is locked in it hangs on it from now on
         self.anchor(true)?;
-        self.keep()?;
         drop(one);
         let old = around
             .git
@@ -725,11 +783,37 @@ impl Outer {
         let units = self.units()?;
         if !units.is_empty() {
             guard::set_up(&self.common)?;
+            self.not_over_hidden()?;
         }
         for u in units.iter().filter(|u| !u.file) {
             if units.iter().any(|i| beneath(&i.place, &u.place)) {
                 guard::set_up(&u.git.dir)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Git writes over a file that an ignore list hides without asking, when a commit comes that has one of that name. All that is locked is hidden, and a commit may bring
+    /// it openly, by mistake or because somebody has unlocked it: what is not saved in there would be gone. With this `git pull` refuses. Git has it only for a pull that
+    /// just goes forward, not for a real merge or a rebase.
+    fn not_over_hidden(&self) -> Result<()> {
+        let head = std::fs::read_to_string(self.git.dir.join("HEAD"))?;
+        let Some(branch) = head.trim_end().strip_prefix("ref: refs/heads/") else {
+            return Ok(());
+        };
+        let ours = format!(
+            "[branch {}]\n\tmergeOptions = --no-overwrite-ignore\n",
+            git::quoted(branch)
+        );
+        let lacks = |text: &str| !text.contains(&ours);
+        let text = git::read_or_empty(&self.common.join("config"))?;
+        let own = || self.git.get_all(&format!("branch.{branch}.mergeOptions"));
+        // whoever has options of his own there knows what he wants
+        if lacks(&String::from_utf8_lossy(&text)) && own()?.is_empty() {
+            git::add_settings(&self.common, |text| match lacks(text) {
+                true => ours.clone(),
+                false => String::new(),
+            })?;
         }
         Ok(())
     }
@@ -757,6 +841,7 @@ impl Outer {
             }
         }
         failed.extend(self.take_over()?);
+        self.let_go_ended(true)?;
         let mut opened = 0;
         let mut here = self.units()?;
         here.retain(|u| !stay.contains(&u.id));
@@ -777,12 +862,20 @@ impl Outer {
         let here = self.units()?;
         let new: Vec<_> = at_forge
             .iter()
-            .filter(|(id, _)| !here.iter().any(|u| u.id == **id))
+            .filter(|(id, _)| !here.iter().any(|u| u.id == **id) && !self.is_over(id))
             .collect();
         let heads = side_by_side(&new, |(id, commit)| self.store.head(keys, id, commit));
         let (mut found, mut closed) = (Vec::new(), 0);
         for ((id, commit), head) in new.into_iter().zip(heads) {
             match head {
+                // an ordinary folder again since before this computer knew it; noted, so that it is not asked for each time
+                Ok(h) if h.ended => {
+                    let mut memo = Memo::new(self.way_here(), h.at.clone(), h);
+                    (memo.commit, memo.over) = (commit.clone(), true);
+                    let at = self.home.join(id);
+                    std::fs::create_dir_all(&at)?;
+                    memo.write(&at)?;
+                }
                 Ok(h) => found.push((h, commit)),
                 Err(e) => match e.downcast_ref::<KeyError>() {
                     Some(KeyError::NoRight(_)) => closed += 1,
@@ -919,7 +1012,9 @@ impl Outer {
             look = u.look()?; // `work` may have put something right, too
         }
         u.point()?; // somebody may have deleted it, see `Unit::save`
-        Ok((u.renew(keys, self, look)?, lay))
+        let waits = ending::waits(self, u, &look)?;
+        let said = u.renew(keys, self, look)?;
+        Ok((waits.unwrap_or(said), lay))
     }
 
     fn open_new(&self, keys: &dyn KeyServer, h: &Head, commit: &str, place: &str) -> Result<()> {
@@ -965,28 +1060,16 @@ impl Outer {
                 }
             }
         }
+        // The ignore list may name this place already, for another working copy of this repository: so not only with the lines of this one (`hide`).
+        self.keep()?;
         // the head only counts as taken in when all its blocks are here
         let mut first = Head::first(&h.unit, h.at.clone(), h.file, vec![]);
         first.name_key.clear();
-        Unit::create(
-            self,
-            Memo {
-                file: h.file,
-                top: self.way_here(),
-                at: h.at.clone(),
-                renamed: false,
-                wanted: None,
-                moving: None,
-                fitted: String::new(),
-                former: vec![],
-                locking: false,
-                hidden: vec![],
-                laying: Laying::Begun,
-                notes: false,
-                commit: String::new(),
-                head: first,
-            },
-        )?;
+        let memo = Memo {
+            laying: Laying::Begun,
+            ..Memo::new(self.way_here(), h.at.clone(), first)
+        };
+        Unit::create(self, memo)?;
         let unit = self.all()?.into_iter().find(|u| u.id == h.unit);
         let unit = unit.context("the new folder is gone")?;
         copies::from_next_door(&unit);

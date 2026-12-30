@@ -122,7 +122,7 @@ fn here(outer: &Outer, from: Option<&String>) -> Result<Here> {
         let me = units.iter().position(|u| u.id == *id);
         let me = units.swap_remove(me.context("this locked folder is not known here")?);
         for all in [&mut units, &mut others] {
-            all.retain(|u| beneath(&u.place, &me.place));
+            all.retain(|u| beneath(&u.place, &me.place) && !outer.is_over(&u.id));
         }
         return Ok(Here {
             git: me.open()?,

@@ -11,6 +11,7 @@ For whoever changes the code. What it does for people stands in the [README](REA
 | `src/unit.rs` | one locked folder: its state (`look`), commit, save, laying out its files |
 | `src/join.rs`, `src/exchange.rs` | joining what others have saved; many files change places, and a death in the middle is put right |
 | `src/moving.rs` | another name or place |
+| `src/ending.rs` | a locked folder becomes an ordinary one again |
 | `src/sync.rs`, `src/store.rs` | blocks to and from the forge; how a state lies there |
 | `src/seal.rs`, `src/keys.rs` | the lock on one block (`age`); the key server |
 | `src/lfs.rs` | big files |
@@ -32,7 +33,8 @@ In the `.git` of the ordinary repository:
 | `cflk/<number>/notes/` | only until a push has arrived: big files that are at the forge already |
 | `cflk/<number>/tmp-*/` | the blocks of one push or fetch, gone afterwards |
 | `cflk/store/` | what the forge holds, locked. Only a copy, it can be deleted at any time |
-| `info/exclude`, `config` | the lines that hide each locked place; two hooks (`cflk-commit`, `cflk-push`) |
+| `cflk/unused` | the number of a locking that the forge has refused. Its key is at the server already, so the next locking takes it |
+| `info/exclude`, `config` | the lines that hide each locked place; two hooks (`cflk-commit`, `cflk-push`), and `--no-overwrite-ignore` for pulls into the branch that lies open |
 
 And in the folder itself, only while files are written: `.cflk-new-<number>/`.
 
@@ -46,7 +48,7 @@ Files that are only locked, never read. They are waited for in this order only, 
 
 | Lock | Held by | For |
 |---|---|---|
-| `cflk/open.lock` | `open`, `move` | one of them at a time; the second one gives up |
+| `cflk/open.lock` | `open`, `move`, `unlock` | one of them at a time; the second one gives up |
 | `<number>/making` | the first locking of a folder | hours, for an archive. Never waited for: the second one gives up |
 | `<number>/work` | `save`, `open`, `git` after a death | the files of a folder and git's list of them |
 | `cflk/lock` | whoever changes places, ignore lists or the list of the ordinary repository | moments, never while something is sent |
@@ -76,6 +78,8 @@ Every git that is started under `work` or `lock` holds that lock too (`Repo::hol
 **Open:** the new state of all folders in one request → new blocks → new places → join, or lay out → big files last, all at once.
 
 **Join** (`join.rs`): git computes the tree and writes no file → the new files are written aside → journal → swap one after the other → git's list → branch → journal away. A death before the branch has moved: everything of ours goes back. After that: only the end is missing. Everything is known again by its number on the disk, size and time (`place::Mark`), not by its content: rules for line ends or big files change what git calls a content.
+
+**Unlock** (`ending.rs`): save and join, all big files here → the last state is sent, and its head says that it is the last one (`Head::ended`) → what is locked in it hangs on what lies around it → pointer and ignore lines away → its files into the list around it → over (`Memo::over`; the repository of the folder stays, with its older versions). `Memo::ending` stands during all of it: the guard lets these files through, and after a death the next command goes on. For everybody else the ended folder stays as it is, hidden and open, until the repository around it brings the ordinary one: git would write over hidden files, so `cflk open` takes them away just before, and only when each of them is saved. A head that has ended has the form 2, because 0.2 would not see the word and go on saving.
 
 ## Big files
 

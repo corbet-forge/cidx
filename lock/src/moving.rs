@@ -10,6 +10,7 @@
 
 use crate::{
     copies::spot,
+    ending::still_locked,
     git::{self, lies},
     keys::KeyServer,
     memo::{Laying, Moving, Where},
@@ -163,6 +164,7 @@ impl Outer {
 
     fn carry(&self, u: &Unit, to: &str, at: Where, own: bool) -> Result<()> {
         let from = &u.place;
+        still_locked(u)?;
         check_place(to)?;
         ensure!(from != to, "{to} is where it lies already");
         ensure!(!beneath(to, from), "{from} cannot be moved into itself");
@@ -329,10 +331,19 @@ impl Outer {
             let fits = m.fitted == u.place && m.top == top;
             Ok((m.moving.is_some(), laid && !fits))
         };
-        let mut any = false;
+        let (mut any, mut ended) = (false, false);
         for u in self.all()? {
             let (moving, unfit) = open(&u)?;
             any |= moving || unfit;
+            let m = u.memo()?;
+            ended |= m.head.ended || m.ending;
+        }
+        // A pull may have brought the ordinary folder; and what was killed in the middle of that goes on. Not while a `cflk unlock` is at work here: it holds this lock, and
+        // when it saves something, git asks the guard, which comes by here too and would wait for it for ever.
+        if let (true, Ok(_one)) = (ended, self.opening()) {
+            if let Err(e) = self.let_go_ended(false) {
+                eprintln!("cflk: {e:#}");
+            }
         }
         if !any {
             return Ok(());
