@@ -537,9 +537,14 @@ fn an_ordinary_folder_again() {
     // without the program: first git refuses, and without the guard it does not
     anna.write("c.txt", "three\n");
     anna.run("git", &["add", "c.txt"]);
+    // A computer without cflk. Not simply the PATH this test was started with: cflk may be installed there. And git lies in /usr/bin on some systems only,
+    // so it gets a folder of its own; the others hold `sh` everywhere.
     let mut bare = w.person("bare");
     bare.repo = anna.repo.clone();
-    bare.more = vec![("PATH".into(), "/usr/bin:/bin".into())];
+    let only = bare.home.join("only-git");
+    fs::create_dir(&only).unwrap();
+    std::os::unix::fs::symlink(world::program("git").unwrap(), only.join("git")).unwrap();
+    bare.more = vec![("PATH".into(), format!("{}:/usr/bin:/bin", only.display()))];
     bare.fails("git", &["commit", "-qm", "x"]);
     for h in ["hook.cflk-commit", "hook.cflk-push"] {
         bare.run("git", &["config", "--remove-section", h]);
