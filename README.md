@@ -94,7 +94,7 @@ It does not see a paraphrase, a picture made from the content, issues or release
 
 ### What a private repository holds
 
-`cidx-guard holds --root DIRECTORY < LIST` asks every repository of the list (one `<owner>/<repository>` a line, looked for as `DIRECTORY/<owner>/<repository>.git`) for its two answers in `.ci/holds.toml`:
+`cidx-guard holds --root DIRECTORY < LIST` asks every repository of the list (one `<owner>/<repository>` a line, looked for as `DIRECTORY/<owner>/<repository>.git`) for its two answers in `.holds.toml`:
 
 ```toml
 clean = false                             # is there a clean public version, `cln-<repository>`?
