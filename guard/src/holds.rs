@@ -57,7 +57,7 @@ fn read_answers(text: &str) -> Result<Answers, String> {
 fn judge(root: &Path, name: &str) -> Option<Vec<String>> {
     let Some((owner, repo)) = name
         .split_once('/')
-        .filter(|(o, r)| !o.starts_with('.') && !r.starts_with('.') && !r.contains('/'))
+        .filter(|(o, r)| !o.starts_with('.') && !matches!(*r, "" | "." | "..") && !r.contains('/'))
     else {
         return Some(vec!["is not <owner>/<repository>".into()]);
     };

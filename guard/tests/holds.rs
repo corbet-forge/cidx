@@ -175,7 +175,18 @@ fn empty_repositories_wait_and_what_cannot_be_judged_is_red() {
     fs::create_dir_all(f.dir("new")).unwrap();
     git(&f.dir("new"), &["init", "-q", "--bare"]);
     assert_eq!(f.ask("own/new").0, 0);
-    for odd in ["own/gone", "../own/new", "own", "own/new/x"] {
+    // An organisation's profile is a repository like any other.
+    fs::create_dir_all(f.dir(".github")).unwrap();
+    git(&f.dir(".github"), &["init", "-q", "--bare"]);
+    assert_eq!(f.ask("own/.github").0, 0);
+    for odd in [
+        "own/gone",
+        "../own/new",
+        "own",
+        "own/",
+        "own/..",
+        "own/new/x",
+    ] {
         assert_eq!(f.ask(odd).0, 1, "{odd}");
     }
     assert_eq!(f.ask("").0, 1, "an empty list is no proof");
