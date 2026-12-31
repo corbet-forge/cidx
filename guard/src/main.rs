@@ -26,10 +26,10 @@ fn main() -> ExitCode {
     if hook == "patterns" {
         return ExitCode::from(guard::patterns_command(rest) as u8);
     }
-    if hook == "holds" {
+    // with arguments these two judge by hand; the hook has none
+    if hook == "holds" && !rest.is_empty() {
         return ExitCode::from(guard::holds::by_hand(rest) as u8);
     }
-    // with arguments it judges two repositories by hand; the hook has none
     if hook == "clean-copy" && !rest.is_empty() {
         return ExitCode::from(guard::cleancopy::by_hand(rest) as u8);
     }

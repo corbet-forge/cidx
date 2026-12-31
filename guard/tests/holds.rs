@@ -160,7 +160,7 @@ fn locked_places_are_counted_and_every_version_of_them_is_encrypted() {
     let (code, out) = f.ask("own/a");
     assert_eq!(code, 1);
     assert!(
-        out.contains("1 files in its locked branches are not encrypted"),
+        out.contains("has 1 open files in its locked branches"),
         "{out}"
     );
     assert!(

@@ -58,7 +58,7 @@ The scan is a text scan, not an information-flow proof: a value that is split, e
 
 ## cidx-guard
 
-Forgejo runs `hooks/pre-receive.d/*` of every repository. The program is linked there under the name of each hook (`secret-scan`, `ai-attribution`, `forbidden-commits`, `credential-paths`, `clean-copy`) and decides from its own name; `cidx-guard <hook>` does the same by hand. The push arrives on stdin (`<old> <new> <ref>` per updated ref); exit 1 and a message on stderr refuse it, exit 0 accepts. A hook that cannot decide refuses (fail closed).
+Forgejo runs `hooks/pre-receive.d/*` of every repository. The program is linked there under the name of each hook (`secret-scan`, `ai-attribution`, `forbidden-commits`, `credential-paths`, `clean-copy`, `holds`) and decides from its own name; `cidx-guard <hook>` does the same by hand. The push arrives on stdin (`<old> <new> <ref>` per updated ref); exit 1 and a message on stderr refuse it, exit 0 accepts. A hook that cannot decide refuses (fail closed).
 
 | Hook | Refuses a push whose new commits |
 |---|---|
@@ -67,6 +67,7 @@ Forgejo runs `hooks/pre-receive.d/*` of every repository. The program is linked 
 | `forbidden-commits` | have a commit of the generated list as an ancestor |
 | `credential-paths` | add or change a file inside a runner credential directory |
 | `clean-copy` | carry something of a private repository into its public twin (below) |
+| `holds` | (a push to the default branch of a private repository) leave it without a true `.holds` (below) |
 
 The policy is data beside the program, read when a hook runs (`$GUARD_DIR`, else the directory of the program): `patterns.sh` (plain `name='value'` assignments, POSIX extended regular expressions), `secret-scan-allow.list`, `moved-from.list`, `forbidden-commits.list`, and the log `findings.log` that `secret-scan` appends to. `cidx-guard patterns ai|ai-branch [--file patterns.sh]` prints one pattern, so a program outside the forge uses the same source instead of a copy. `GUARD_FORBIDDEN_LIST` points `forbidden-commits` at another list (tests only; the installed hook reads the fixed default list path, and refuses every push while that file is missing, so the installer must deliver it before it links the hook).
 
@@ -94,7 +95,7 @@ It does not see a paraphrase, a picture made from the content, issues or release
 
 ### What a private repository holds
 
-`cidx-guard holds --root DIRECTORY < LIST` asks every repository of the list (one `<owner>/<repository>` a line, looked for as `DIRECTORY/<owner>/<repository>.git`) for its two answers in `.holds`:
+Every private repository says in the file `.holds`, in its top folder, what it holds. A push to its default branch is refused until the file is there and true, so no answer is forgotten and none grows old, and nothing has to run at night to find out:
 
 ```toml
 clean = false                             # is there a clean public version, `cln-<repository>`?
@@ -102,7 +103,11 @@ clean_why = "it holds nothing but letters"   # a no needs its reason
 locked = 1                                # how many places in it are encrypted with cflk
 ```
 
-A missing file is an error, so nothing is forgotten; `locked = 0` needs `locked_why`. A yes is checked (the clean version is there; so many locked branches exist, and every file in every version of them is encrypted), a no only for being true. Empty repositories wait. The file and the messages never name a locked place. Not checked here: whether the clean version is as new as the private one, and whether what git-lfs keeps for a locked place is encrypted too.
+`locked = 0` needs its reason too, in `locked_why`. A yes is checked (the clean version is there; so many locked branches exist, and every file in every version of them is encrypted), a no only for being true. The file and the messages never name a locked place.
+
+Side branches may lack the file: they get it with the default branch. A public repository needs none: when an answer is missing or untrue, the hook asks the forge the way a stranger would, without a login, and lets pass what the forge shows him. Clean versions (`cln-`) and wikis have nothing to declare. When a clean version appears or a place is locked, the next push has to bring the new answer; both may come in one push.
+
+By hand, over many repositories: `cidx-guard holds --root DIRECTORY < LIST` (one `<owner>/<repository>` a line, looked for as `DIRECTORY/<owner>/<repository>.git`; empty repositories wait). Not checked: whether the clean version is as new as the private one, and whether what git-lfs keeps for a locked place is encrypted too.
 
 ## Deliberate differences from the shell hooks
 
