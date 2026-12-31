@@ -82,7 +82,7 @@ const NO: &str =
 #[test]
 fn a_true_answer_is_silent_and_a_missing_one_is_an_error() {
     let f = Forge::new();
-    f.commit("a", "main", &[(".holds.toml", NO)]);
+    f.commit("a", "main", &[(".holds", NO)]);
     f.commit("b", "main", &[("README.md", "x")]);
     assert_eq!(
         f.ask("own/a\n"),
@@ -93,7 +93,7 @@ fn a_true_answer_is_silent_and_a_missing_one_is_an_error() {
     );
     let (code, out) = f.ask("own/a\nown/b\n");
     assert_eq!(code, 1);
-    assert!(out.contains("own/b: has no .holds.toml"), "{out}");
+    assert!(out.contains("own/b: has no .holds"), "{out}");
     assert!(!out.contains("own/a:"), "{out}");
 }
 
@@ -105,9 +105,9 @@ fn a_no_needs_its_reason_and_unknown_words_are_refused() {
         ("b", "clean = false\nclean_why = \" \"\nlocked = 0\nlocked_why = \"x\"\n", "clean_why"),
         ("c", "clean = false\nclean_why = \"x\"\nlocked = 0\n", "locked_why"),
         ("d", "clean = false\nclean_why = \"x\"\nlocked = 0\nlocked_why = \"x\"\nplace = \"secret\"\n", "unknown field"),
-        ("e", "clean = \"no\"\n", ".holds.toml:"),
+        ("e", "clean = \"no\"\n", ".holds:"),
     ] {
-        f.commit(name, "main", &[(".holds.toml", text)]);
+        f.commit(name, "main", &[(".holds", text)]);
         let (code, out) = f.ask(&format!("own/{name}"));
         assert_eq!(code, 1);
         assert!(out.contains(want), "{name}: {out}");
@@ -122,7 +122,7 @@ fn the_clean_version_must_exist_when_declared_and_only_then() {
         "clean = false\nclean_why = \"letters only\"",
         "clean = true",
     );
-    f.commit("a", "main", &[(".holds.toml", &yes)]);
+    f.commit("a", "main", &[(".holds", &yes)]);
     assert!(f.ask("own/a").1.contains("and there is none"));
     // an empty one is not there yet
     fs::create_dir_all(f.dir("cln-a")).unwrap();
@@ -130,7 +130,7 @@ fn the_clean_version_must_exist_when_declared_and_only_then() {
     assert_eq!(f.ask("own/a").0, 1);
     f.commit("cln-a", "main", &[("README.md", "x")]);
     assert_eq!(f.ask("own/a").0, 0);
-    f.commit("a", "main", &[(".holds.toml", NO)]);
+    f.commit("a", "main", &[(".holds", NO)]);
     assert!(f.ask("own/a").1.contains("and there is one"));
 }
 
@@ -141,7 +141,7 @@ fn locked_places_are_counted_and_every_version_of_them_is_encrypted() {
         "locked = 0\nlocked_why = \"nothing personal\"",
         "locked = 1",
     );
-    f.commit("a", "main", &[(".holds.toml", &one)]);
+    f.commit("a", "main", &[(".holds", &one)]);
     assert!(f.ask("own/a").1.contains("says 1 locked, and there are 0"));
     f.commit(
         "a",

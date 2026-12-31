@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 //! `cidx-guard holds --root DIR < list`: does every private repository say what it holds, and is it true?
 //!
-//! A private repository answers two questions in `.holds.toml`: is there a clean public version of it, and is
+//! A private repository answers two questions in `.holds`: is there a clean public version of it, and is
 //! something in it locked (encrypted, `cflk`)? A no needs its reason, so that a "no" is a decision and not something
 //! forgotten; a missing file is an error for the same reason.
 //!
@@ -21,9 +21,10 @@ use crate::git;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
-/// Where the answers stand: the top folder, because ccid owns `.ci/` and refuses a file it does not know there. No
-/// clean version lets the file out (its type stands in no `clean.toml`), so the reasons stay private.
-pub const FILE: &str = ".holds.toml";
+/// Where the answers stand (TOML). In the top folder, because ccid owns `.ci/` and refuses a file it does not know there.
+/// Without an ending, because a clean version lets files out by their ending: no `clean.toml` names this one, so the
+/// answers stay private.
+pub const FILE: &str = ".holds";
 
 /// What a file in a locked place begins with: the encrypted file itself, or git-lfs' note of where it lies.
 const ENCRYPTED: [&[u8]; 2] = [b"age-encryption.org/v1", b"version https://git-lfs"];
