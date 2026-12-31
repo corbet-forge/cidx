@@ -767,9 +767,10 @@ dependencies = [
 
 [[package]]
 name = "guard"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "regex",
+ "serde",
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
  "unicode-normalization",

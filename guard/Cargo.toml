@@ -1,6 +1,6 @@
 [package]
 name = "guard"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.85"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
@@ -19,6 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 regex = "1"
+serde = { version = "1", features = ["derive"] }
 toml = "1"
 unicode-normalization = "0.1"
 

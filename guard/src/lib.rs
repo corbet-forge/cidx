@@ -2,7 +2,7 @@
 //! The forge's pre-receive guards: what a push may not bring in, decided before the content is
 //! on the forge. Five hooks (`secret-scan`, `ai-attribution`, `forbidden-commits`,
 //! `credential-paths`, `clean-copy`) in one program; the policy data (`patterns.sh`, the lists) stays beside
-//! it as files, read when the hook runs.
+//! it as files, read when the hook runs. Beside them `holds`, which is no hook: it asks all private repositories what they hold.
 
 pub mod aiattr;
 pub mod cleancopy;
@@ -10,6 +10,7 @@ pub mod credpaths;
 pub mod ere;
 pub mod forbidden;
 pub mod git;
+pub mod holds;
 pub mod secretscan;
 pub mod shdata;
 

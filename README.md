@@ -92,6 +92,18 @@ By hand, over a whole history and before anything is published: `cidx-guard clea
 
 It does not see a paraphrase, a picture made from the content, issues or releases.
 
+### What a private repository holds
+
+`cidx-guard holds --root DIRECTORY < LIST` asks every repository of the list (one `<owner>/<repository>` a line, looked for as `DIRECTORY/<owner>/<repository>.git`) for its two answers in `.ci/holds.toml`:
+
+```toml
+clean = false                             # is there a clean public version, `cln-<repository>`?
+clean_why = "it holds nothing but letters"   # a no needs its reason
+locked = 1                                # how many places in it are encrypted with cflk
+```
+
+A missing file is an error, so nothing is forgotten; `locked = 0` needs `locked_why`. A yes is checked (the clean version is there; so many locked branches exist, and every file in every version of them is encrypted), a no only for being true. Empty repositories wait. The file and the messages never name a locked place. Not checked here: whether the clean version is as new as the private one, and whether what git-lfs keeps for a locked place is encrypted too.
+
 ## Deliberate differences from the shell hooks
 
 The programs reproduce the old shell guards byte for byte on every case the old ones could judge (see below). Where an old guard let a push pass because it could not judge it, this one refuses: a guard that cannot judge must reject.
