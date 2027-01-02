@@ -34,8 +34,8 @@ const HOUSE: [&str; 2] = [
 /// Shorter names ("a", "v2") are in every text.
 const SHORTEST_NAME: usize = 3;
 /// Pictures and fonts are no UTF-8; any other file that is not would hide its text (UTF-16) from this check.
-const PICTURES: [&str; 9] = [
-    "png", "jpg", "jpeg", "gif", "webp", "ico", "woff", "woff2", "ttf",
+const PICTURES: [&str; 10] = [
+    "png", "jpg", "jpeg", "gif", "webp", "ico", "woff", "woff2", "ttf", "otf",
 ];
 
 type Judged<T> = Result<T, String>;
@@ -61,7 +61,15 @@ impl Rules {
                     .collect()
             });
             match items {
-                Some(i) if !i.is_empty() && Some(i.len()) == values.map(Vec::len) => Ok(i),
+                // `works = []` says that there are none; without folders or types nothing could ever be public, so an
+                // empty list of those is a mistake. A folder of works that was taken off the list is private as every
+                // folder that `folders` does not name.
+                Some(i)
+                    if (!i.is_empty() || key == "works")
+                        && Some(i.len()) == values.map(Vec::len) =>
+                {
+                    Ok(i)
+                }
                 _ => Err(format!("its clean.toml needs `{key}`, a list of names")),
             }
         };

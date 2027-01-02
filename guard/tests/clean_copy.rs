@@ -276,6 +276,59 @@ fn disguised_private_content_is_refused() {
     assert_eq!(o.code, 1);
 }
 
+/// Gives the private repository these rules, and `files` with them.
+fn with_rules(p: &Pair, rules: &str, files: &[(&str, &[u8])]) {
+    let source = p.forge.tmp.path().join("private");
+    for (path, bytes) in [&[("clean.toml", rules.as_bytes())], files].concat() {
+        fs::create_dir_all(source.join(path).parent().unwrap()).unwrap();
+        fs::write(source.join(path), bytes).unwrap();
+    }
+    git(&source, &["add", "-A"]);
+    git(&source, &["commit", "-qm", "rules"]);
+    let to = p.private.to_str().unwrap();
+    git(&source, &["push", "-q", to, "main"]);
+}
+
+/// A repository may hold no works at all. It says so; leaving the list out says nothing and is refused.
+#[test]
+fn an_empty_list_of_works_is_an_answer_and_a_missing_one_is_not() {
+    let rules = "folders = [\".\", \"src\"]\ntypes = [\"rs\", \"md\", \"toml\"]\n";
+    let p = pair();
+    with_rules(&p, &format!("{rules}works = []\n"), &[]);
+    let o = p.push("x", &[("src/a.rs", "pub fn ask() {}\n")]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    // the folder that held works is now one the rules do not name, and its name is private too
+    p.refused(
+        &[("works/README.md", "x")],
+        "a name of the private repository",
+    );
+    p.refused(
+        &[("src/a.rs", SENTENCE)],
+        "src/a.rs:1: a text of the private",
+    );
+    p.refused(
+        &[(
+            "src/a.rs",
+            "pub fn ask() {}\nThe reason nobody outside should ever read about.",
+        )],
+        "src/a.rs:2: a text of the private",
+    );
+    for list in ["", "works = [\"\"]\n", "works = [1]\n", "works = \"\"\n"] {
+        let p = pair();
+        with_rules(&p, &format!("{rules}{list}"), &[]);
+        p.refused(&[("src/a.rs", "x")], "needs `works`");
+    }
+    for key in ["folders", "types"] {
+        let p = pair();
+        let none = RULES.lines().map(|l| match l.starts_with(key) {
+            true => format!("{key} = []\n"),
+            false => format!("{l}\n"),
+        });
+        with_rules(&p, &none.collect::<String>(), &[]);
+        p.refused(&[("src/a.rs", "x")], &format!("needs `{key}`"));
+    }
+}
+
 /// What the private repository has in public places as well, or in every repository, is no secret.
 #[test]
 fn common_ground_is_not_private() {

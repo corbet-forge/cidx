@@ -315,6 +315,26 @@ fn stopped_same_blob_at_two_paths_normal() {
     p.assert_stopped(&o2, &[]);
 }
 
+/// A font is no text. Its type must be allowed like any other, and a font of the private repository stays there.
+#[test]
+fn a_font_passes_where_its_type_is_allowed_and_a_private_one_does_not() {
+    for ending in ["otf", "ttf", "woff2"] {
+        let rules = format!(
+            "folders = [\".\", \"src\", \"works\"]\ntypes = [\"rs\", \"{ending}\"]\nworks = [\"works\"]\n"
+        );
+        let (open, own): (&[u8], &[u8]) = (b"OTTO\0\xff\xfeopen", b"OTTO\0\xff\xfeown");
+        let p = make_pair(&rules, &[(&format!("house/own.{ending}"), own)]);
+        let path = format!("src/a.{ending}");
+        let o = p.push_bytes("open", &[(path.as_bytes(), open)]);
+        assert_eq!(o.code, 0, "{ending}: {}", o.stderr);
+        let o = p.push_bytes("own", &[(path.as_bytes(), own)]);
+        p.assert_stopped(&o, &[]);
+        // the same bytes under an ending that is text
+        let o = p.push_bytes("text", &[(b"src/a.rs", open)]);
+        p.assert_stopped(&o, &[]);
+    }
+}
+
 #[test]
 fn stopped_paths_with_odd_bytes_newlines_quotes_non_utf8() {
     let p = default_pair();

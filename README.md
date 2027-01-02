@@ -80,7 +80,7 @@ A public repository `cln-<name>` holds the tools of the private `<name>` beside 
 ```toml
 folders = [".", "src", "docs", "works"]   # "." = files at the root; the others with everything below them
 types = ["rs", "toml", "md", "LICENSE"]   # endings, or whole file names
-works = ["works"]                         # empty in the public one: only README.md or .gitkeep directly in it
+works = ["works"]                         # empty in the public one: only README.md or .gitkeep directly in it; [] = there are none
 ```
 
 Everything in the private repository, now or ever, at a path these rules keep out of the public one is private: a folder nobody thought of too. Outside the `works` folders, what the private repository also has at a public path (a licence line, the word "styles") is public; a work is private wherever else it stands. The push is refused when a new commit has a path outside the rules, a symbolic link, a submodule, a Git LFS file, a file that is neither UTF-8 text nor a picture or font, a file identical to a private one, text copied from one (a whole line of 40 or more characters, or any 60 in a row, however wrapped or indented), or the name of a private file or folder as whole words (in a file, a path, a message, a tag; neither case nor accents count; paths that start with a dot give no names). Every new commit is judged, not only the last state. A wiki push is refused, and every push while the private repository or its `clean.toml` cannot be read.
